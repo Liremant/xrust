@@ -10,28 +10,32 @@
 | `prototype/proto/`, `build.rs` | gRPC-схемы API (handler/stats/router/log/reload/reflection), генерация через tonic. |
 | `prototype/abi_tests/` | Go-тесты паритета с Xray-core через C ABI (`src/abi.rs`); `go.mod` закрепляет эталонную версию Xray-core. |
 | `prototype/compat/` | Инвентарь совместимости (`inventory.json`) и дифференциальные фикстуры конфигов (`fixtures/`), см. [СОВМЕСТИМОСТЬ.md](СОВМЕСТИМОСТЬ.md). |
-| `prototype/test_*.py` | Интеграционные тесты (interop с Xray, Remnawave, ноды); нужны Docker/Xray, в `cargo test` не входят. |
-| `prototype/reality-xray.patch` | Патч для ручной сборки `reality-rs` (используют `install.py`, `build-release.bat`, CI). |
+| `prototype/test_*.py` | Интеграционные тесты вне `cargo test`. В CI идёт `test_interop.py --smoke` (Xray-core → XRUST, loopback); тест ноды требует Docker. |
+| `prototype/reality-xray.patch` | Справочный патч; CI, установщик и релизная сборка его не применяют. |
 | `crates/xcommon/` | Код, общий с ядром crust: IP-наборы, finalmask, VLESS Encryption, Gecko, QUIC-отпечатки. Свой `[workspace]`; копия в crust сверяется `sync.py --check`. |
 | `fingerprints/` | `profiles.json` и генератор `sync_fingerprints.py` (пишет `crates/xcommon/src/quic_fingerprint.rs`). |
-| `vendor/` | Патченные h3, quinn, quinn-proto (`[patch.crates-io]` в `prototype/Cargo.toml`), см. `vendor/README.md`. |
+| `vendor/` | Патченные h2, h3, quinn, quinn-proto (`[patch.crates-io]` в `prototype/Cargo.toml`), см. `vendor/README.md`. |
 | `deploy/` | systemd-юниты и патч панели Remnawave (`patch-remnawave-xrust.sh`). |
 | `install.py`, `build-release.bat` | Установка на ноду Remnawave и релизная сборка. `tests/test_installer.py` тестирует установщик. |
 | `licenses/reality-rs/` | Лицензии зависимости reality-rs. |
 | `docs/` | Русские руководства (установка, протоколы, проверки), бенчмарки. |
 
-`rustls` и `rustls-aws-lc-rs` берутся Cargo с GitHub (`mironPrivet/reality-rs`, rev закреплён); локальный `reality-rs/` в репо не входит (в `.gitignore`).
+`rustls`, `rustls-aws-lc-rs` и `rustls-ring` Cargo берёт из `mironPrivet/reality-rs`. Ревизия закреплена в `prototype/Cargo.toml` и `prototype/Cargo.lock`. Для сборки локальный `reality-rs/` не нужен. Он остаётся в `.gitignore`: `fingerprints/sync_fingerprints.py --check` читает из него исходники `rustls` и сверяет профили также с репозиторием crust.
 
-## Сборка и тесты (из `prototype/`)
+## Сборка и тесты (из корня репозитория)
 ```sh
-export PATH=$HOME/.local/go/bin:$HOME/.cargo/bin:$PATH
-cd prototype
-cargo build --release --offline          # бинарник: target/release/xrust
-cargo test --offline --lib               # юнит-тесты, включая compat_tests (фикстуры и инвентарь)
-cargo build --offline && cd abi_tests && go test -count=1 ./...   # Go ABI-тесты и фикстуры против эталона Xray (в CI: job xray-compat)
-cargo test --manifest-path ../crates/xcommon/Cargo.toml          # общий crate
-python3 -m unittest discover -s tests    # из корня: установщик
+cargo build --manifest-path prototype/Cargo.toml --locked --release  # prototype/target/release/xrust
+cargo fmt --manifest-path prototype/Cargo.toml -p xrust -- --check
+cargo test --manifest-path prototype/Cargo.toml --locked --release
+cargo fmt --manifest-path crates/xcommon/Cargo.toml -- --check
+cargo clippy --manifest-path crates/xcommon/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path crates/xcommon/Cargo.toml
+python3 -m py_compile install.py prototype/test_interop.py prototype/test_node_client.py prototype/test_remnawave.py
+python3 -m unittest discover -s tests -v
 ```
+
+Для `--offline` нужен заполненный кэш Cargo, включая git-зависимости. Команды для Go ABI и loopback-теста с закреплённым Xray-core: [СОВМЕСТИМОСТЬ.md](СОВМЕСТИМОСТЬ.md#команды). Полный набор проверок, включая статическую сборку musl: [rust.yml](../.github/workflows/rust.yml).
+
 `target/` и `target-musl/` (по несколько ГБ) в git не входят; не чистить без нужды: пересборка 6+ минут.
 
 ## Модули `prototype/src` (по темам)
@@ -54,4 +58,4 @@ python3 -m unittest discover -s tests    # из корня: установщик
 - `src/`, корневые `Cargo.toml`/`Cargo.lock`, `crates/rr-{crypto,linux,session}`: прежнее ядро xrust 2.4.1; бинарник его не использует.
 - `tools/` (`cargo dev`), `fuzz/`, `benches/`, `benchmarks/`, `tests/*.rs`, `examples/`, `deny.toml`, `.config/`, `.cargo/`: инструменты и проверки только того ядра.
 - `docs/en/`, `docs/adr/`, `docs/zh-CN/`: документация того ядра (adr и zh-CN убраны владельцем).
-- Устаревшие ссылки на `cargo dev`, `docs/en`, ADR в `AGENTS.md`, `CONTRIBUTING.md` относятся к нему.
+- Устаревшие ссылки на `cargo dev`, `docs/en`, ADR в `AGENTS.md` относятся к нему.

@@ -31,12 +31,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends musl-tools
           rustup target add x86_64-unknown-linux-musl
-      - name: Получить закреплённую зависимость REALITY
-        run: |
-          git clone https://github.com/ssrlive/reality-rs.git reality-rs
-          git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
-          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace --check ../prototype/reality-xray.patch
-          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
       - name: Проверить форматирование
         working-directory: prototype
         run: cargo fmt -p xrust -- --check
@@ -60,8 +54,13 @@ jobs:
         run: |
           binary=prototype/target/x86_64-unknown-linux-musl/release/xrust
           test -x "$binary"
-          ! readelf -l "$binary" | grep -F 'Requesting program interpreter'
-          ! readelf -d "$binary" | grep -F '(NEEDED)'
+          export LC_ALL=C
+          headers=$(readelf -l "$binary") || exit 1
+          dynamic=$(readelf -d "$binary") || exit 1
+          if [[ $headers == *INTERP* || $headers == *'Requesting program interpreter'* || $dynamic == *'(NEEDED)'* ]]; then
+            echo "::error::$binary содержит интерпретатор ELF или динамические зависимости"
+            exit 1
+          fi
       - name: Сохранить статический пилотный бинарник
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -77,8 +76,8 @@ jobs:
   # Совместимость с эталонным Xray-core (docs/СОВМЕСТИМОСТЬ.md): Go-тесты
   # prototype/abi_tests вызывают ядро через C ABI (cdylib) и разбирают те же
   # фикстуры prototype/compat/fixtures эталонным парсером Xray, версия которого
-  # закреплена в prototype/abi_tests/go.mod. Только быстрые детерминированные
-  # проверки в памяти: без сети, Docker и бенчмарков.
+  # закреплена в prototype/abi_tests/go.mod. Из того же модуля собираем
+  # немодифицированный клиент для проверки трафика только через loopback.
   xray-compat:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -95,15 +94,9 @@ jobs:
         with:
           go-version-file: prototype/abi_tests/go.mod
           cache-dependency-path: prototype/abi_tests/go.sum
-      - name: Получить закреплённую зависимость REALITY
-        run: |
-          git clone https://github.com/ssrlive/reality-rs.git reality-rs
-          git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
-          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace --check ../prototype/reality-xray.patch
-          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
-      - name: Собрать cdylib для C ABI
+      - name: Собрать cdylib для C ABI и сервер XRUST
         working-directory: prototype
-        run: cargo build --locked --lib
+        run: cargo build --locked --lib --bin xrust
       - name: Проверить go.mod/go.sum и форматирование Go
         working-directory: prototype/abi_tests
         run: |
@@ -114,3 +107,10 @@ jobs:
       - name: Go ABI-тесты и фикстуры против эталонного Xray-core
         working-directory: prototype/abi_tests
         run: go test -count=1 ./...
+      - name: Собрать эталонный клиент Xray-core из go.mod
+        working-directory: prototype/abi_tests
+        run: go build -mod=readonly -o "$RUNNER_TEMP/xray-go" github.com/xtls/xray-core/main
+      - name: Проверить Xray-core → XRUST (VLESS + REALITY + Vision, loopback)
+        working-directory: prototype
+        timeout-minutes: 2
+        run: XRAY="$RUNNER_TEMP/xray-go" XRUST=target/debug/xrust python3 -u test_interop.py --smoke
