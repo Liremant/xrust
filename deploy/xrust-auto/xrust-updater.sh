@@ -166,30 +166,21 @@ in_use() { # тег занят как good/prev/pending
     [ "$1" = "$(rd "$S/good")" ] || [ "$1" = "$(rd "$S/prev")" ] || [ "$1" = "$(rd "$S/pending")" ]
 }
 
-# Recovers the queue after a crash between mv bin and writing pending, and
-# re-adopts an unchanged downloaded candidate. Must run after every start and
-# before network work. Never steals an already valid pending candidate.
+# Only the updater's interrupted publication is eligible for recovery.
+# Retained binaries are rollback history, not an update queue.
 reconcile_pending() {
     lock_state || { log "не удалось взять state/state.lock"; return 1; }
     cur=$(rd "$S/pending")
     if valid_id "$cur" && [ ! -e "$D/bad/$cur" ] && verified_bin "$cur"; then
+        rm -f "$D/installing"
         unlock_state
         return 0
     fi
     [ -n "$cur" ] && log "снимаю невалидный/непроверенный pending '$cur'"
     rc=0
-    chosen=
-    for id in $(ls -1t "$D/bin" 2>/dev/null); do
-        valid_id "$id" || continue
-        [ -e "$D/bad/$id" ] && continue
-        verified_bin "$id" || continue
-        p=$(rd "$S/good"); [ "$p" = "$id" ] && continue
-        p=$(rd "$S/prev"); [ "$p" = "$id" ] && continue
-        p=$(rd "$S/running"); [ "$p" = "$D/bin/$id" ] && continue
-        chosen=$id
-        break
-    done
-    if [ -n "$chosen" ]; then
+    chosen=$(rd "$D/installing")
+    if valid_id "$chosen" && [ ! -e "$D/bad/$chosen" ] && ! in_use "$chosen" &&
+        [ "$(rd "$S/running")" != "$D/bin/$chosen" ] && verified_bin "$chosen"; then
         if wr "$S/pending" "$chosen"; then
             log "reconcile: $chosen возвращён в очередь pending"
         else
@@ -198,6 +189,7 @@ reconcile_pending() {
     elif [ -n "$cur" ]; then
         rm -f "$S/pending" || rc=1
     fi
+    if [ "$rc" = 0 ]; then rm -f "$D/installing" || rc=1; fi
     unlock_state
     return $rc
 }
@@ -207,6 +199,7 @@ prune() {
     n=0
     for f in $(ls -1t "$D/bin" 2>/dev/null); do
         in_use "$f" && continue
+        [ "$(rd "$D/installing")" = "$f" ] && continue
         run=$(rd "$S/running"); [ "$D/bin/$f" = "$run" ] && continue
         n=$((n + 1))
         [ "$n" -gt "$KEEP" ] && { rm -f "$D/bin/$f"; rm -f "$D/trusted/$f"; log "удалён старый бинарь $f"; }
@@ -229,7 +222,7 @@ install_candidate() {
         log "$id: не записать доверенный sha256"
         return 1
     fi
-    if ! mv -f "$src" "$D/bin/$id"; then
+    if ! wr "$D/installing" "$id" || ! mv -f "$src" "$D/bin/$id"; then
         unlock_state; rm -f "$src"
         log "$id: не переместить бинарь в bin"
         return 1
@@ -240,6 +233,7 @@ install_candidate() {
         log "$id: бинарь установлен, но pending не записан; reconcile повторит"
         return 1
     fi
+    rm -f "$D/installing"
     unlock_state
     return 0
 }
@@ -429,7 +423,6 @@ esac
 
 rm -f "$S/ready"
 sync_stock
-reconcile_pending || log "reconcile завершился с ошибкой"
 update_once
 prune
 FIRST=0
