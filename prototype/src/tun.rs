@@ -38,6 +38,11 @@ const MAX_PENDING_TX: usize = 1024;
 const PACKET_POOL_LIMIT: usize = 256;
 const PENDING_SYN_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(unix)]
+pub(crate) use unix::Device;
+#[cfg(not(unix))]
+pub(crate) enum Device {}
+
 pub struct Inbound {
     pub tag: String,
     pub name: String,
@@ -224,25 +229,48 @@ impl Inbound {
         (fingerprint, self.mtu, self.tun_fd)
     }
 
-    pub fn start_handle(
+    pub(crate) fn prepare(&self) -> Result<Device> {
+        #[cfg(unix)]
+        {
+            unix::prepare(self)
+        }
+        #[cfg(not(unix))]
+        bail!("native TUN inbound is not yet supported on this OS")
+    }
+
+    pub(crate) fn start_bound(
+        self: &Arc<Self>,
+        device: Device,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        #[cfg(unix)]
+        {
+            tokio::spawn(unix::serve_tun(
+                device,
+                self.clone(),
+                backend,
+                traffic,
+                shutdown,
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (backend, traffic, shutdown);
+            match device {}
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn start_handle(
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        #[cfg(unix)]
-        {
-            let fd = unix::open_tun_fd(&self)?;
-            let inbound = Arc::new(self);
-            Ok(tokio::spawn(unix::serve_tun(
-                fd, inbound, backend, traffic, shutdown,
-            )))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (backend, traffic, shutdown);
-            bail!("native TUN inbound is not yet supported on this OS")
-        }
+        let device = self.prepare()?;
+        Ok(Arc::new(self).start_bound(device, backend, traffic, shutdown))
     }
 }
 
@@ -305,7 +333,36 @@ mod unix {
     use tokio::io::Interest;
     use tokio::io::unix::AsyncFd;
 
-    pub(super) fn open_tun_fd(inbound: &Inbound) -> Result<OwnedFd> {
+    // A raw fd belongs to the process, not to an individual embedded runtime.
+    // Keep the reservation until the reactor registration and OwnedFd are dropped.
+    static OWNED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+    struct Claim(i32);
+
+    impl Claim {
+        fn acquire(fd: i32) -> Result<Self> {
+            let mut owned = OWNED.lock().unwrap();
+            ensure!(
+                !owned.contains(&fd),
+                "tunFd is already in use; supply a new descriptor"
+            );
+            owned.push(fd);
+            Ok(Self(fd))
+        }
+    }
+
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            OWNED.lock().unwrap().retain(|fd| *fd != self.0);
+        }
+    }
+
+    pub(crate) struct Device {
+        io: AsyncFd<OwnedFd>,
+        _claim: Claim,
+    }
+
+    fn open_tun_fd(inbound: &Inbound) -> Result<OwnedFd> {
         if let Some(raw_fd) = inbound.tun_fd {
             ensure!(raw_fd >= 0, "invalid tunFd: {raw_fd}");
             set_nonblocking(raw_fd).context("set O_NONBLOCK on provided tunFd")?;
@@ -383,17 +440,28 @@ mod unix {
         Some(out)
     }
 
+    pub(super) fn prepare(inbound: &Inbound) -> Result<Device> {
+        let supplied = inbound.tun_fd.map(Claim::acquire).transpose()?;
+        let fd = open_tun_fd(inbound)?;
+        let claim = match supplied {
+            Some(claim) => claim,
+            None => Claim::acquire(fd.as_raw_fd())?,
+        };
+        // SAFETY: AsyncFd owns the descriptor for the whole registration.
+        let io =
+            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE) }
+                .context("register TUN fd with tokio reactor")?;
+        Ok(Device { io, _claim: claim })
+    }
+
     pub(super) async fn serve_tun(
-        fd: OwnedFd,
+        tun: Device,
         inbound: Arc<Inbound>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        // SAFETY: `fd` is an `OwnedFd` moved into `AsyncFd`, so it stays open and valid for the lifetime of `async_fd`.
-        let async_fd =
-            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE) }
-                .context("register TUN fd with tokio reactor")?;
+        let async_fd = &tun.io;
         let raw_fd = async_fd.as_raw_fd();
         let mtu = usize::from(inbound.mtu);
         let max_frame = mtu + if inbound.packet_info { 4 } else { 0 } + 64;

@@ -407,54 +407,49 @@ struct ProfileClient {
     port: u16,
 }
 
-/// Shadowsocks listeners whose sockets are already bound. Used by reload to
-/// validate a replacement listener before stopping the current one; sockets
-/// for addresses still owned by the old listener are bound in `start`.
-pub(crate) struct PreparedInbound {
-    inbound: Arc<Inbound>,
-    tcp: HashMap<SocketAddr, TcpListener>,
-    udp: HashMap<SocketAddr, UdpSocket>,
-}
-
-impl PreparedInbound {
-    pub(crate) fn inbound(&self) -> &Arc<Inbound> {
-        &self.inbound
+impl Inbound {
+    pub(crate) fn bind_tcp(&self, address: SocketAddr) -> Result<TcpListener> {
+        let socket = self.bind_socket(address, socket2::Type::STREAM, socket2::Protocol::TCP)?;
+        socket.listen(crate::LISTEN_BACKLOG)?;
+        Ok(TcpListener::from_std(socket.into())?)
     }
 
-    fn bind_address(&mut self, address: SocketAddr) -> Result<()> {
-        let inbound = self.inbound.clone();
-        if inbound.tcp && !self.tcp.contains_key(&address) {
-            let socket =
-                inbound.bind_socket(address, socket2::Type::STREAM, socket2::Protocol::TCP)?;
-            socket.listen(crate::LISTEN_BACKLOG)?;
-            self.tcp
-                .insert(address, TcpListener::from_std(socket.into())?);
-        }
-        if inbound.udp && !self.udp.contains_key(&address) {
-            let socket =
-                inbound.bind_socket(address, socket2::Type::DGRAM, socket2::Protocol::UDP)?;
-            self.udp
-                .insert(address, UdpSocket::from_std(socket.into())?);
-        }
-        Ok(())
+    pub(crate) fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
+        let socket = self.bind_socket(address, socket2::Type::DGRAM, socket2::Protocol::UDP)?;
+        Ok(UdpSocket::from_std(socket.into())?)
     }
 
-    pub(crate) fn start(
-        mut self,
+    pub(crate) fn start_bound(
+        self: &Arc<Self>,
+        tcp: Vec<TcpListener>,
+        udp: Vec<UdpSocket>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        let inbound = self.inbound.clone();
-        // Bind addresses that were retained by the old listener after it has
-        // stopped. Do this for every address before spawning even one loop.
-        for address in &inbound.addresses {
-            self.bind_address(*address)?;
-        }
+    ) -> Vec<tokio::task::JoinHandle<Result<()>>> {
+        let inbound = self;
         let mut handles = Vec::new();
-        for address in &inbound.addresses {
-            if let Some(listener) = self.tcp.remove(address) {
-                handles.push(tokio::spawn(serve_tcp(
+        for listener in tcp {
+            handles.push(tokio::spawn(serve_tcp(
+                listener,
+                inbound.clone(),
+                backend.clone(),
+                traffic.clone(),
+                shutdown.clone(),
+            )));
+        }
+        for listener in udp {
+            let listener = Arc::new(listener);
+            if inbound.modern.is_some() {
+                handles.push(tokio::spawn(serve_modern_udp(
+                    listener,
+                    inbound.clone(),
+                    backend.clone(),
+                    traffic.clone(),
+                    shutdown.clone(),
+                )));
+            } else {
+                handles.push(tokio::spawn(serve_udp(
                     listener,
                     inbound.clone(),
                     backend.clone(),
@@ -462,32 +457,11 @@ impl PreparedInbound {
                     shutdown.clone(),
                 )));
             }
-            if let Some(listener) = self.udp.remove(address) {
-                let listener = Arc::new(listener);
-                if inbound.modern.is_some() {
-                    handles.push(tokio::spawn(serve_modern_udp(
-                        listener,
-                        inbound.clone(),
-                        backend.clone(),
-                        traffic.clone(),
-                        shutdown.clone(),
-                    )));
-                } else {
-                    handles.push(tokio::spawn(serve_udp(
-                        listener,
-                        inbound.clone(),
-                        backend.clone(),
-                        traffic.clone(),
-                        shutdown.clone(),
-                    )));
-                }
-            }
         }
-        Ok(handles)
-    }
-}
 
-impl Inbound {
+        handles
+    }
+
     pub fn parse(value: serde_json::Value) -> Result<Self> {
         let profile: Profile =
             serde_json::from_value(value).context("unsupported Shadowsocks inbound")?;
@@ -722,25 +696,6 @@ impl Inbound {
         }
         socket.bind(&address.into())?;
         Ok(socket)
-    }
-
-    /// Binds the sockets that are free now. Addresses in `deferred` belong to
-    /// the old listener and are bound by [`PreparedInbound::start`] after it
-    /// has stopped.
-    pub(crate) fn prepare(self, deferred: &HashSet<SocketAddr>) -> Result<PreparedInbound> {
-        let inbound = Arc::new(self);
-        let mut prepared = PreparedInbound {
-            inbound,
-            tcp: HashMap::new(),
-            udp: HashMap::new(),
-        };
-        let addresses = prepared.inbound.addresses.clone();
-        for address in addresses {
-            if !deferred.contains(&address) {
-                prepared.bind_address(address)?;
-            }
-        }
-        Ok(prepared)
     }
 }
 

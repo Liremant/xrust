@@ -2348,7 +2348,6 @@ pub(crate) enum ParsedInbound {
 }
 
 impl ParsedInbound {
-    #[cfg(test)]
     pub(crate) fn tag(&self) -> &str {
         match self {
             Self::Vless(inbound) => &inbound.tag,

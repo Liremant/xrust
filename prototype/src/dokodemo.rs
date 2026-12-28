@@ -189,31 +189,44 @@ impl Inbound {
         })
     }
 
-    pub(crate) fn bind_key(&self) -> (Vec<SocketAddr>, bool, bool) {
-        (self.addresses.clone(), self.tcp, self.udp)
+    pub(crate) fn networks(&self) -> (bool, bool) {
+        (
+            self.tcp,
+            self.udp && !(self.follow_redirect && self.target_host.is_none()),
+        )
     }
 
-    pub fn start_handles(
-        self,
+    pub(crate) fn bind_tcp(&self, address: SocketAddr) -> Result<TcpListener> {
+        crate::bind_tcp_listener(address, &self.socket_options)
+            .with_context(|| format!("bind dokodemo-door TCP {address}"))
+    }
+
+    pub(crate) fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
+        let sock = socket2::Socket::new(
+            socket2::Domain::for_address(address),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        if address.is_ipv6() {
+            sock.set_only_v6(self.socket_options.v6only)?;
+        }
+        crate::address::apply_udp_socket_options(&sock, &self.socket_options)?;
+        sock.set_nonblocking(true)?;
+        sock.bind(&address.into())
+            .with_context(|| format!("bind dokodemo-door UDP {address}"))?;
+        Ok(UdpSocket::from_std(sock.into())?)
+    }
+
+    pub(crate) fn start_bound(
+        self: &Arc<Self>,
+        tcp_listeners: Vec<TcpListener>,
+        udp_sockets: Vec<UdpSocket>,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        let inbound = Arc::new(self);
-        // Bind every socket before spawning any accept loop: a range that is
-        // only partially free must not leave half its ports listening.
-        let mut tcp_listeners = Vec::new();
-        if inbound.tcp {
-            for address in &inbound.addresses {
-                tcp_listeners.push(
-                    crate::bind_tcp_listener(*address, &inbound.socket_options)
-                        .with_context(|| format!("bind dokodemo-door TCP {address}"))?,
-                );
-            }
-        }
-        let udp_enabled =
-            inbound.udp && !(inbound.follow_redirect && inbound.target_host.is_none());
-        if inbound.udp && !udp_enabled {
+    ) -> Vec<tokio::task::JoinHandle<Result<()>>> {
+        let inbound = self;
+        if inbound.udp && !inbound.networks().1 {
             // UDP has no TPROXY/original-destination support: without a fixed target
             // the socket would swallow datagrams silently, so do not bind it at all.
             crate::log::emit_inbound(
@@ -225,25 +238,6 @@ impl Inbound {
                     crate::state::display_tag(&inbound.tag)
                 ),
             );
-        }
-        let mut udp_sockets = Vec::new();
-        if udp_enabled {
-            for address in &inbound.addresses {
-                let sock = socket2::Socket::new(
-                    socket2::Domain::for_address(*address),
-                    socket2::Type::DGRAM,
-                    Some(socket2::Protocol::UDP),
-                )
-                .with_context(|| format!("bind dokodemo-door UDP {address}"))?;
-                if address.is_ipv6() {
-                    sock.set_only_v6(inbound.socket_options.v6only)?;
-                }
-                crate::address::apply_udp_socket_options(&sock, &inbound.socket_options)?;
-                sock.set_nonblocking(true)?;
-                sock.bind(&(*address).into())
-                    .with_context(|| format!("bind dokodemo-door UDP {address}"))?;
-                udp_sockets.push(Arc::new(UdpSocket::from_std(sock.into())?));
-            }
         }
         let mut handles = Vec::new();
         for listener in tcp_listeners {
@@ -257,14 +251,14 @@ impl Inbound {
         }
         for socket in udp_sockets {
             handles.push(tokio::spawn(serve_udp(
-                socket,
+                Arc::new(socket),
                 inbound.clone(),
                 backend.clone(),
                 traffic.clone(),
                 shutdown.clone(),
             )));
         }
-        Ok(handles)
+        handles
     }
 
     /// Target for the non-redirect case (Xray `Process`, `!FollowRedirect` branch):

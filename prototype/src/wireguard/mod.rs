@@ -1274,26 +1274,39 @@ impl Inbound {
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        // Bind every socket before spawning any actor: a range that is only
-        // partially free must not leave half its ports listening.
-        let mut sockets = Vec::new();
-        for address in &self.addresses {
-            sockets.push(bind_inbound_udp(*address, &self.socket_options)?);
-        }
+        let sockets = self
+            .addresses
+            .iter()
+            .map(|&a| self.bind_udp(a))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(self).start_bound(sockets, backend, traffic, shutdown))
+    }
+
+    pub(crate) fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
+        bind_inbound_udp(address, &self.socket_options)
+    }
+
+    pub(crate) fn start_bound(
+        self: &Arc<Self>,
+        sockets: Vec<UdpSocket>,
+        backend: Arc<Backend>,
+        traffic: Arc<Traffic>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Vec<tokio::task::JoinHandle<Result<()>>> {
         let handshake = Arc::new(InboundHandshakeState::new(
             self.config.peers.len(),
             Instant::now(),
         ));
-        let inbound = Arc::new(self);
+        let inbound = self;
         let mut handles = Vec::new();
         for socket in sockets {
-            let local_addr = socket.local_addr()?;
             let inbound = inbound.clone();
             let backend = backend.clone();
             let traffic = traffic.clone();
             let shutdown = shutdown.clone();
             let handshake = handshake.clone();
             handles.push(tokio::spawn(async move {
+                let local_addr = socket.local_addr()?;
                 crate::log::info(
                     "proxy/wireguard/inbound",
                     &format!(
@@ -1304,7 +1317,7 @@ impl Inbound {
                 run_inbound_actor(inbound, socket, backend, traffic, shutdown, handshake).await
             }));
         }
-        Ok(handles)
+        handles
     }
 }
 
