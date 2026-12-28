@@ -224,19 +224,46 @@ class AutoUpdateTests(unittest.TestCase):
         update()
         self.assertFalse(pending.exists())
 
+    def test_apply_reports_failed_or_unconfirmed_update(self):
+        apply = self.x / 'xrust-apply.sh'
+        shutil.copyfile(self.scripts / apply.name, apply)
+        (self.x / 'policy.conf').write_text(
+            f'PROJECT_DIR={self.root}\nSERVICE=node\nUPDATER_SERVICE=updater\nCOMPOSE_ARGS=\n')
+        self.stub('docker', '''case "$*" in
+            'compose ps -a -q '*) echo container ;;
+            'inspect '*Running*) echo true ;;
+            'inspect '*) if [ -f restarted ]; then echo after; else echo before; fi ;;
+            'exec '*) [ "$RESULT" != rejected ] || exit 1 ;;
+            'restart '*) touch restarted
+                if [ "$RESULT" != timeout ]; then rm "$XRUST_DIR/state/pending"; fi
+                if [ "$RESULT" = good ]; then echo v44 > "$XRUST_DIR/state/good"; fi ;;
+            *) exit 99 ;;
+        esac''')
+        for result in ('rejected', 'timeout', 'rollback', 'good'):
+            with self.subTest(result=result):
+                (self.state / 'pending').write_text('v44\n')
+                restarted = self.root / 'restarted'
+                restarted.unlink(missing_ok=True)
+                proc = subprocess.run(['sh', apply, '--force'], cwd=self.root, timeout=10,
+                                      env=dict(self.env, RESULT=result, XRUST_APPLY_WAIT='0'))
+                self.assertEqual(proc.returncode, 0 if result == 'good' else 1)
+                self.assertEqual(restarted.exists(), result != 'rejected')
+
     def test_purge_requires_confirmed_unmount(self):
         (self.x / 'policy.conf').write_text('SERVICE=node\n')
         (self.root / 'compose.yml').touch()
         self.stub('docker', '''case "$*" in
+            'ps -aq --no-trunc') echo extra ;;
             'ps -aq '*) echo node ;;
+            'inspect '*extra) if [ "$RESULT" = external ]; then echo "${XRUST_DIR}/bin"; fi ;;
             'inspect '*)
                 [ "$RESULT" != unknown ] || exit 1
                 [ -f "$DIR_RECREATED" ] || echo '/opt/xrust-auto/bin' ;;
             'compose up -d node')
                 [ "$RESULT" != failed ] || exit 1
-                if [ "$RESULT" = detached ]; then touch "$DIR_RECREATED"; fi ;;
+                if [ "$RESULT" = detached ] || [ "$RESULT" = external ]; then touch "$DIR_RECREATED"; fi ;;
         esac''')
-        for result in ('declined', 'failed', 'still-mounted', 'unknown', 'detached'):
+        for result in ('declined', 'failed', 'still-mounted', 'unknown', 'external', 'detached'):
             with self.subTest(result=result):
                 args = ['sh', self.scripts / 'install.sh', '--uninstall', '--dir', self.root, '--yes', '--purge']
                 if result != 'declined':

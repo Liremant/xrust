@@ -84,15 +84,15 @@ good=$(read_state_id "$S/good" || :)
 [ -n "$pending" ] || { [ "$recreate" = 1 ] && [ -n "$good" ]; } || exit 0
 
 upd=$(cid "$UPDATER_SERVICE")
-running "$upd" || { log "контейнер $UPDATER_SERVICE не запущен, пропускаю"; exit 0; }
+running "$upd" || { log "контейнер $UPDATER_SERVICE не запущен, пропускаю"; exit 1; }
 
 if [ -n "$pending" ]; then
     out=$(docker exec "$upd" sh /xrust-updater.sh selftest "$pending" 2>&1); rc=$?
     case $rc in
         0) log "selftest: $out" ;;
         2) log "selftest недостоверен ($out), это не приговор бинарю" ;;
-        1) log "кандидат $pending не прошёл -test, перезапуск не выполняется: $out"; exit 0 ;;
-        *) log "selftest не выполнился (код $rc): $out"; exit 0 ;;
+        1) log "кандидат $pending не прошёл -test, перезапуск не выполняется: $out"; exit 1 ;;
+        *) log "selftest не выполнился (код $rc): $out"; exit 1 ;;
     esac
 fi
 
@@ -135,7 +135,8 @@ else
         log "docker restart не удался"
         exit 1
     fi
-    if running "$node" && [ -n "$before" ] && [ "$(identity "$node")" != "$before" ]; then
+    after=$(identity "$node")
+    if running "$node" && [ -n "$before" ] && [ -n "$after" ] && [ "$after" != "$before" ]; then
         restarted=1
     fi
 fi
@@ -166,8 +167,9 @@ if [ "$cur_pending" = "$pending" ]; then
     log "через ${WAIT}с $pending всё ещё не снят с испытания (ещё работает, завис, или конфиг не принят), good=${good:-нет}"
 elif [ "$good" = "$pending" ]; then
     log "готово: $pending прошёл испытание и стал good (прежний: ${old_good:-нет})"
+    exit 0
 else
     # last-failure is container-writable; do not copy its text into the host log.
     log "кандидат $pending снят с испытания без успеха, проверьте причину в state/last-failure. good=${good:-нет}"
 fi
-exit 0
+exit 1

@@ -405,12 +405,14 @@ unschedule() {
     for u in "$UNIT" xrust-apply; do   # xrust-apply: имя из первых версий установщика
         unit_is_ours "$u" || continue
         [ "$(id -u)" = 0 ] || die "для отключения расписания $u нужен root"
-        if [ -f "/etc/systemd/system/$u.service" ]; then
+        if grep -Fqs "$X/xrust-apply.sh" "/etc/systemd/system/$u.service"; then
             systemctl disable --now "$u.timer" || die "не отключить $u.timer"
             rm -f "/etc/systemd/system/$u.timer" "/etc/systemd/system/$u.service" || die "не удалить $u"
             systemctl daemon-reload || die "не перечитать юниты systemd"
         fi
-        rm -f "/etc/cron.d/$u" || die "не удалить расписание $u"
+        if grep -Fqs "$X/xrust-apply.sh" "/etc/cron.d/$u"; then
+            rm -f "/etc/cron.d/$u" || die "не удалить расписание $u"
+        fi
     done
 }
 
@@ -443,6 +445,12 @@ if [ "$ACTION" = uninstall ]; then
     fi
     if [ "$PURGE" = 1 ]; then
         [ "$mounted" = 0 ] || die "контейнер всё ещё использует $X; повторите --uninstall --purge после пересоздания"
+        # A bind source can also be used outside this Compose project.
+        ids=$(docker ps -aq --no-trunc) || die "не проверить все контейнеры, оставляю $X"
+        for id in $ids; do
+            sources=$(docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$id") || die "не проверить тома $id, оставляю $X"
+            case " $sources " in *" $X/"*|*" $X "*) die "контейнер $id использует $X" ;; esac
+        done
         rm -rf "$X" 2>/dev/null
         if [ -e "$X" ]; then die "не всё удалено в $X (файлы создал контейнер от root): запустите от root или 'sudo rm -rf $X'"
         else say "удалён $X"; fi
