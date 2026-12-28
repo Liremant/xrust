@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -144,7 +144,7 @@ impl BanTable {
 
 pub struct BanRegistry {
     table: RwLock<BanTable>,
-    state: RwLock<Weak<State>>,
+    states: Mutex<Vec<Weak<State>>>,
     has_ip_bans: AtomicBool,
     has_user_bans: AtomicBool,
 }
@@ -153,14 +153,19 @@ impl BanRegistry {
     fn new() -> Self {
         Self {
             table: RwLock::new(BanTable::default()),
-            state: RwLock::new(Weak::new()),
+            states: Mutex::new(Vec::new()),
             has_ip_bans: AtomicBool::new(false),
             has_user_bans: AtomicBool::new(false),
         }
     }
 
     pub fn attach_state(&self, state: &Arc<State>) {
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(state);
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.retain(|entry| entry.strong_count() != 0);
+        let weak = Arc::downgrade(state);
+        if !states.iter().any(|entry| entry.ptr_eq(&weak)) {
+            states.push(weak);
+        }
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, BanTable> {
@@ -272,13 +277,20 @@ impl BanRegistry {
                 self.has_user_bans.store(true, Ordering::Release);
             }
         }
-        // Immediately terminate active sessions belonging to the banned user.
-        if let Some(state) = self
-            .state
-            .read()
+        // Bans are process-wide. Release the registry lock before taking user locks.
+        let mut live = Vec::new();
+        self.states
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .upgrade()
-        {
+            .retain(|entry| {
+                if let Some(state) = entry.upgrade() {
+                    live.push(state);
+                    true
+                } else {
+                    false
+                }
+            });
+        for state in live {
             cancel_user_sessions(&state, email, id);
         }
         let label = if email.is_empty() {
@@ -356,6 +368,41 @@ pub fn registry() -> &'static BanRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ban_reaches_both_instances_and_prunes_stopped_ones() {
+        use crate::state::{User, Users};
+
+        let registry = BanRegistry::new();
+        let first = crate::config::load_json("{}").await.unwrap().state;
+        let second = crate::config::load_json("{}").await.unwrap().state;
+        let attach = |state: &Arc<State>| {
+            let user = User::new("session@test".into(), "").unwrap();
+            let users = Arc::new(Users::default());
+            users.write().unwrap().insert(Uuid::new_v4(), user.clone());
+            state.inbounds.write().unwrap().insert("test".into(), users);
+            registry.attach_state(state);
+            user
+        };
+        let user_a = attach(&first);
+        let user_b = attach(&second);
+        registry.attach_state(&first);
+        assert_eq!(registry.states.lock().unwrap().len(), 2);
+        let mut a = Box::pin(user_a.revoked());
+        let mut b = Box::pin(user_b.revoked());
+        assert!(futures_util::poll!(&mut a).is_pending());
+        assert!(futures_util::poll!(&mut b).is_pending());
+        registry.ban_user("session@test", Uuid::nil(), DEFAULT_BAN_DURATION);
+        assert!(futures_util::poll!(&mut a).is_ready());
+        assert!(futures_util::poll!(&mut b).is_ready());
+
+        drop(first);
+        registry.ban_user("session@test", Uuid::nil(), DEFAULT_BAN_DURATION);
+        assert_eq!(registry.states.lock().unwrap().len(), 1);
+        drop(second);
+        registry.ban_user("session@test", Uuid::nil(), DEFAULT_BAN_DURATION);
+        assert!(registry.states.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn parses_ban_durations_with_s_m_h_d() {
