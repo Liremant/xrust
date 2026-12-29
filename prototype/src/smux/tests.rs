@@ -99,6 +99,76 @@ async fn fin_drains_upload_and_bad_sibling_is_isolated() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn authenticated_carrier_shares_user_limit_and_kick_closes_children() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let ctx = test_mux_context(addr);
+    let account = ctx.user.clone().with_id(ctx.id);
+    ctx.inbound
+        .users
+        .write()
+        .unwrap()
+        .insert(crate::state::user_key(ctx.id), account.clone());
+    let limit = ctx.traffic.user_limiter.clone();
+    limit.set_max_per_user(2);
+
+    let mut startup = vec![0];
+    startup.extend(ctx.id.as_bytes());
+    startup.extend([0, 1]);
+    crate::vless::put_target(&mut startup, &carrier_target());
+    startup.extend(hello(false)?);
+    let (mut client, server) = tokio::io::duplex(8192);
+    let session = tokio::spawn(async move {
+        crate::vless_session(
+            server,
+            ctx.peer,
+            ctx.listener,
+            &ctx.inbound,
+            &ctx.backend,
+            ctx.traffic,
+            None,
+        )
+        .await
+    });
+    timeout(Duration::from_secs(3), async {
+        client.write_all(&startup).await?;
+        assert_eq!(client.read_u16().await?, 0);
+        let mut req = vec![0, 0];
+        put_socks_target(&mut req, &Target::socket(addr))?;
+        req.extend(b"data");
+        let (r, mut w) = tokio::io::split(client);
+        let mut frames = Frames::new(r, false);
+        let mut peers = Vec::new();
+        for id in [3, 5, 7] {
+            w.write_all(&[encode(OPEN, id, &[]), encode(DATA, id, &req)].concat())
+                .await?;
+            let (cmd, sid, status) = frames.next().await?;
+            assert_eq!((cmd, sid), (DATA, id));
+            if id == 7 {
+                assert_eq!(status[0], 1);
+                break;
+            }
+            assert_eq!(status, [0]);
+            let (mut peer, _) = listener.accept().await?;
+            let mut buf = [0; 4];
+            peer.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"data");
+            peers.push(peer);
+        }
+        assert_eq!(limit.active_for(&account.email), 2);
+        account.kick();
+        session.await??;
+        assert_eq!(limit.active_for(&account.email), 0);
+        for mut peer in peers {
+            assert_eq!(peer.read(&mut [0]).await?, 0);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn carrier_and_stream_handshakes_expire() -> Result<()> {
     for preface in [false, true] {
