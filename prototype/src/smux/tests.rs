@@ -120,6 +120,111 @@ async fn carrier_and_stream_handshakes_expire() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn config_rejects_unsupported_options_and_conflicts() -> Result<()> {
+    use crate::egress::Egress;
+    use serde_json::json;
+    let compile = |smux, mux, protocol| -> Result<_> {
+        Egress::compile(serde_json::from_value(json!({
+            "protocol":protocol, "settings":{"address":"127.0.0.1","port":1,
+            "id":Uuid::new_v4().to_string(),"encryption":"none"},
+            "smux":smux, "mux":{"enabled":mux}
+        }))?)
+    };
+    let enabled = json!({"enabled":true, "protocol":"smux","maxConnections":1,"padding":true});
+    assert!(
+        matches!(compile(enabled.clone(), false, "vless")?, Egress::Vless(v) if v.smux.is_some())
+    );
+    assert!(compile(enabled.clone(), true, "vless").is_err());
+    assert!(compile(enabled, false, "freedom").is_err());
+    for bad in [
+        json!({"enabled":true, "protocol":"h2mux"}),
+        json!({"enabled":true, "logicalHalfClose":"auto"}),
+        json!({"enabled":true, "brutal-opts":{"enabled":true}}),
+        json!({"enabled":true, "minStreams":1, "maxStreams":2}),
+        json!({"enabled":true, "maxConnections":1, "maxStreams":2}),
+        json!({"enabled":true, "maxConnections":9}),
+        json!({"enabled":true, "maxStreams":65}),
+        json!({"enabled":true, "minStreams":-1}),
+        json!({"enabled":true, "onlyTCP":true}),
+    ] {
+        assert!(compile(bad.clone(), false, "vless").is_err(), "{bad}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pool_isolates_rejection_delivers_before_eof_and_resets() -> Result<()> {
+    let settings: Settings = serde_json::from_str(r#"{"enabled":true,"maxConnections":1}"#)?;
+    let client = settings.compile()?.unwrap();
+    let target = Target::socket("127.0.0.1:123".parse()?);
+    let (a, mut b) = tokio::io::duplex(8192);
+    let mut rejected = client
+        .open(&target, false, async {
+            Ok(Box::new(a) as Box<dyn crate::backend::Tunnel>)
+        })
+        .await?;
+    let mut accepted = client
+        .open(&target, false, async { panic!("unexpected redial") })
+        .await?;
+    let mut waiting = client
+        .open(&target, false, async { panic!("unexpected redial") })
+        .await?;
+    accepted.write_all(b"before status").await?;
+    timeout(Duration::from_secs(2), async {
+        assert!(!preface(&mut b).await?);
+        let mut frames = Frames::new(&mut b, false);
+        for id in [3, 5, 7] {
+            assert_eq!(frames.next().await?, (OPEN, id, vec![]));
+            let (cmd, sid, bytes) = frames.next().await?;
+            assert_eq!((cmd, sid), (DATA, id));
+            assert_eq!(request(&mut bytes.as_slice()).await?, (0, target.clone()));
+        }
+        assert_eq!(frames.next().await?, (DATA, 5, b"before status".to_vec()));
+        b.write_all(
+            &[
+                encode(DATA, 3, b"\x01\x03bad"),
+                encode(DATA, 5, b"\0ok"),
+                encode(FIN, 5, &[]),
+            ]
+            .concat(),
+        )
+        .await?;
+        assert!(rejected.read_u8().await.is_err());
+        let mut data = vec![];
+        accepted.read_to_end(&mut data).await?;
+        assert_eq!(data, b"ok");
+        assert!(accepted.write_all(b"late").await.is_err());
+        client.reset_connections();
+        assert!(waiting.read_u8().await.is_err());
+        assert!(waiting.write_all(b"late").await.is_err());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn overloaded_stream_does_not_block_its_neighbor() -> Result<()> {
+    let (a, mut b) = tokio::io::duplex(8192);
+    let (session, queue) = Session::new();
+    let mut slow = session.open(3, &[0, 0])?;
+    let mut other = session.open(5, &[0, 0])?;
+    let (r, w) = tokio::io::split(a);
+    let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
+    for _ in 0..130 {
+        b.write_all(&encode(DATA, 3, b"\0")).await?;
+    }
+    b.write_all(&encode(DATA, 5, b"\0alive")).await?;
+    let mut data = [0; 5];
+    timeout(Duration::from_secs(2), other.read_exact(&mut data)).await??;
+    assert_eq!(&data, b"alive");
+    assert!(slow.write_all(b"overflow").await.is_err());
+    drop(b);
+    assert!(task.await?.is_err());
+    Ok(())
+}
+
 // Standalone stdin target for a byte mutator. No production hooks or extra workspace.
 #[tokio::test]
 #[ignore = "bounded fuzz input on stdin"]
@@ -133,8 +238,10 @@ async fn fuzz_wire() {
     let mut input = data.as_slice();
     if let Ok(pad) = preface(&mut input).await {
         let mut frames = Frames::new(input, pad);
-        while let Ok((DATA, _, payload)) = frames.next().await {
-            let _ = request(&mut payload.as_slice()).await;
+        while let Ok((cmd, _, payload)) = frames.next().await {
+            if cmd == DATA {
+                let _ = request(&mut payload.as_slice()).await;
+            }
         }
     }
     let _ = Frames::new(data.as_slice(), false).next().await;

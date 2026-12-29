@@ -2245,6 +2245,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
             stream: serde_json::Value::Null,
             send_through: None,
             mux: None,
+            smux: None,
             _target_strategy: None,
             _proxy_settings: None,
         }],
@@ -2707,6 +2708,10 @@ fn lowercase_protocol(value: &mut serde_json::Value) {
 }
 
 fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
+    ensure!(
+        value.get("smux").is_none(),
+        "inbound smux options are unsupported; VLESS detects SMUX automatically"
+    );
     warn_vless_inbound_fields(&value);
     // A unix listener has no port; Xray profiles often still write `"port": 0`.
     // It must not fail PortSpec's positive-port check before `listen` is read.

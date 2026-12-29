@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! VLESS command 1, sing-mux carrier v0/v1, SMUX v1 (not Mux.Cool).
+mod client;
 mod engine;
+pub(crate) use client::{Client, Settings};
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -17,7 +19,7 @@ use crate::backend::Backend;
 use crate::routing::Target;
 use crate::{half_close, mux, udp};
 use engine::{Session, Stream};
-pub(crate) use wire::sentinel;
+pub(crate) use wire::{carrier_target, datagram, packet, sentinel};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 

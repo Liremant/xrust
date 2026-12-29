@@ -8,7 +8,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
@@ -43,6 +43,7 @@ pub(super) struct Stream {
     id: u32,
     input: mpsc::Receiver<Chunk>,
     current: Option<Chunk>,
+    status: Option<Pin<Box<tokio::time::Sleep>>>,
     output: PollSender<Vec<u8>>,
     close: Option<mpsc::OwnedPermit<Vec<u8>>>,
     pub(super) fin: CancellationToken,
@@ -70,6 +71,31 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        // A peer may not send status until the application writes. Never
+        // wait for it in open(), or let the status leak into the payload.
+        if let Some(deadline) = &mut self.status {
+            if deadline.as_mut().poll(cx).is_ready() {
+                self.finish();
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            let Some((mut bytes, permit)) = ready!(self.input.poll_recv(cx)) else {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            };
+            // Nonempty by deliver(). Decline errors without reading, allocating
+            // or logging any untrusted length-prefixed diagnostics.
+            if bytes.get_ref()[0] != 0 {
+                self.finish();
+                return Poll::Ready(Err(io::Error::other("SMUX stream rejected")));
+            }
+            self.status = None;
+            if bytes.get_ref().len() > 1 {
+                bytes.set_position(1);
+                self.current = Some((bytes, permit));
+            }
+        }
         if self.current.is_none() {
             self.current = ready!(self.input.poll_recv(cx));
         }
@@ -113,6 +139,25 @@ impl AsyncWrite for Stream {
         self.finish();
         Poll::Ready(Ok(()))
     }
+}
+
+// Erase the recursive server -> backend -> SMUX client future at the
+// per-stream boundary. Children are owned by the reader, never detached.
+fn handle<'a>(
+    stream: Stream,
+    context: &'a mux::Context,
+    first: &'a Semaphore,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let abort = stream.abort.clone();
+        let fin = stream.fin.clone();
+        tokio::select! {
+            _ = super::serve_stream(stream, context, first) => (),
+            _ = abort.cancelled() => (),
+            // Let a request immediately followed by FIN drain to its backend.
+            _ = async { fin.cancelled().await; tokio::time::sleep(WRITE_TIMEOUT).await } => (),
+        }
+    })
 }
 
 impl Session {
@@ -162,11 +207,29 @@ impl Session {
             id,
             input,
             current: None,
+            status: None,
             output: PollSender::new(self.output.clone()),
             close: Some(close),
             fin,
             abort,
         }))
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.streams.lock().unwrap().len()
+    }
+
+    pub(super) fn open(self: &Arc<Self>, id: u32, request: &[u8]) -> Result<Stream> {
+        let mut stream = self
+            .admit(id)?
+            .ok_or_else(|| anyhow::anyhow!("duplicate SMUX id"))?;
+        let mut frames = encode(OPEN, id, &[]);
+        frames.extend(encode(DATA, id, request));
+        self.output
+            .try_send(frames)
+            .map_err(|_| anyhow::anyhow!("SMUX writer busy"))?;
+        stream.status = Some(Box::pin(tokio::time::sleep(super::HANDSHAKE)));
+        Ok(stream)
     }
 
     fn deliver(&self, id: u32, cmd: u8, data: Vec<u8>) {
@@ -202,7 +265,7 @@ impl Session {
         server: Option<&mux::Context>,
     ) -> Result<()> {
         let first = Semaphore::new(1);
-        let mut children = FuturesUnordered::new();
+        let mut children = FuturesUnordered::<BoxFuture<'_, ()>>::new();
         loop {
             // Keep the partial read pinned while reaping completed handlers.
             let mut next = std::pin::pin!(frames.next());
@@ -224,17 +287,7 @@ impl Session {
             if let Some(context) = server {
                 match self.admit(id) {
                     Ok(Some(stream)) => {
-                        let abort = stream.abort.clone();
-                        let fin = stream.fin.clone();
-                        let first = &first;
-                        children.push(Box::pin(async move {
-                            tokio::select! {
-                                _ = super::serve_stream(stream, context, first) => (),
-                                _ = abort.cancelled() => (),
-                                // Let a request immediately followed by FIN drain to its backend.
-                                _ = async { fin.cancelled().await; tokio::time::sleep(WRITE_TIMEOUT).await } => (),
-                            }
-                        }));
+                        children.push(handle(stream, context, &first));
                         continue;
                     }
                     Ok(None) => continue,

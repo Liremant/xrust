@@ -13,8 +13,29 @@ pub(super) const DATA: u8 = 2;
 const PING: u8 = 3;
 pub(super) const PAD_RECORDS: usize = 16;
 
+const DOMAIN: &str = "sp.mux.sing-box.arpa";
+const PORT: u16 = 444;
+
 pub(crate) fn sentinel(target: &Target) -> bool {
-    target.port == 444 && matches!(&target.host, Host::Name(name) if name == "sp.mux.sing-box.arpa")
+    target.port == PORT && matches!(&target.host, Host::Name(name) if name == DOMAIN)
+}
+
+pub(crate) fn carrier_target() -> Target {
+    Target {
+        host: Host::Name(DOMAIN.into()),
+        port: PORT,
+    }
+}
+
+pub(super) fn hello(pad: bool) -> Result<Vec<u8>> {
+    if !pad {
+        return Ok(vec![0, 0]);
+    }
+    let bytes = padding()?;
+    let mut buf = vec![1, 0, 1];
+    buf.extend((bytes.len() as u16).to_be_bytes());
+    buf.extend(bytes);
+    Ok(buf)
 }
 
 pub(super) async fn preface(r: &mut (impl AsyncRead + Unpin)) -> Result<bool> {
@@ -130,7 +151,7 @@ pub(super) async fn request(r: &mut (impl AsyncRead + Unpin)) -> Result<(u16, Ta
     Ok((flags, destination(r).await?))
 }
 
-pub(super) async fn packet(
+pub(crate) async fn packet(
     r: &mut (impl AsyncRead + Unpin),
     fixed: Option<&Target>,
 ) -> Result<Packet> {
@@ -143,7 +164,7 @@ pub(super) async fn packet(
     Ok(Packet { target, data })
 }
 
-pub(super) fn datagram(target: Option<&Target>, data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn datagram(target: Option<&Target>, data: &[u8]) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(data.len() + 24);
     if let Some(target) = target {
         put_socks_target(&mut buf, target)?;
