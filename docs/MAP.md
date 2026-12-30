@@ -10,8 +10,8 @@
 | `prototype/proto/`, `build.rs` | gRPC-схемы API (handler/stats/router/log/reload/reflection), генерация через tonic. |
 | `prototype/abi_tests/` | Go-тесты паритета с Xray-core через C ABI (`src/abi.rs`); `go.mod` закрепляет эталонную версию Xray-core. |
 | `prototype/compat/` | Инвентарь совместимости (`inventory.json`) и дифференциальные фикстуры конфигов (`fixtures/`), см. [СОВМЕСТИМОСТЬ.md](СОВМЕСТИМОСТЬ.md). |
-| `prototype/test_*.py` | Интеграционные тесты (interop с Xray, Remnawave, ноды); нужны Docker/Xray, в `cargo test` не входят. |
-| `prototype/reality-xray.patch` | Патч для ручной сборки `reality-rs` (используют `install.py`, `build-release.bat`, CI). |
+| `prototype/test_*.py` | Интеграционные тесты вне `cargo test`. В CI идёт `test_interop.py` (Xray → XRUST, loopback); тест ноды требует Docker. |
+| `prototype/reality-xray.patch` | Патч для ручной сборки `reality-rs` (используют `install.py`, `build-release.bat`; CI собирает по Cargo.lock). |
 | `crates/xcommon/` | Код, общий с ядром crust: IP-наборы, finalmask, VLESS Encryption, Gecko, QUIC-отпечатки. Свой `[workspace]`; копия в crust сверяется `sync.py --check`. |
 | `fingerprints/` | `profiles.json` и генератор `sync_fingerprints.py` (пишет `crates/xcommon/src/quic_fingerprint.rs`). |
 | `vendor/` | Патченные h3, quinn, quinn-proto (`[patch.crates-io]` в `prototype/Cargo.toml`), см. `vendor/README.md`. |

@@ -1,116 +1,218 @@
 name: Rust проверки
 
 on:
-  push:
   pull_request:
+  merge_group:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  # Merge queue, main, manual runs and tags keep the production profile.
+  PROFILE: ${{ github.event_name == 'pull_request' && 'ci' || 'release' }}
 
 jobs:
-  test:
+  checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 12
     steps:
-      - name: Загрузить исходники
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # Теги vN нужны build.rs: по ним считается номер билда ядра (git describe).
-          fetch-depth: 0
-      - name: Установить Rust
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: rustfmt
-          targets: x86_64-unknown-linux-musl
-      - name: Установить musl linker
+          components: rustfmt, clippy
+      - name: Форматирование и установщик
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends musl-tools
-          rustup target add x86_64-unknown-linux-musl
-      - name: Получить закреплённую зависимость REALITY
-        run: |
-          git clone https://github.com/ssrlive/reality-rs.git reality-rs
-          git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
-          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace --check ../prototype/reality-xray.patch
-          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
-      - name: Проверить форматирование
-        working-directory: prototype
-        run: cargo fmt -p xrust -- --check
-      - name: Собрать и выполнить Rust-тесты
-        working-directory: prototype
-        run: cargo test --locked --release
-      # crates/xcommon общий с crust и имеет собственный пустой [workspace],
-      # поэтому тесты prototype/ его не покрывают. Сверка с копией в crust
-      # (crates/xcommon/sync.py --check) требует обоих репозиториев и входит
-      # в чек-лист сборки/выкатки.
-      - name: Проверить общий крейт xcommon (fmt, clippy, тесты)
-        run: |
-          rustup component add clippy
+          cargo fmt --manifest-path prototype/Cargo.toml -p xrust -- --check
           cargo fmt --manifest-path crates/xcommon/Cargo.toml -- --check
+          python3 -m py_compile install.py prototype/test_*.py
+          python3 -m unittest discover -s tests -v
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          workspaces: crates/xcommon
+      - name: Общий крейт xcommon
+        run: |
           cargo clippy --manifest-path crates/xcommon/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path crates/xcommon/Cargo.toml
-      - name: Собрать статический пилотный бинарник
-        working-directory: prototype
-        run: cargo build --locked --release --target x86_64-unknown-linux-musl
-      - name: Проверить статическую линковку
-        run: |
-          binary=prototype/target/x86_64-unknown-linux-musl/release/xrust
-          test -x "$binary"
-          ! readelf -l "$binary" | grep -F 'Requesting program interpreter'
-          ! readelf -d "$binary" | grep -F '(NEEDED)'
-      - name: Сохранить статический пилотный бинарник
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: remnanode-prototype-musl-${{ github.event.pull_request.head.sha || github.sha }}
-          path: prototype/target/x86_64-unknown-linux-musl/release/xrust
-          if-no-files-found: error
-          retention-days: 7
-      - name: Проверить синтаксис Python-тестов
-        run: python3 -m py_compile install.py prototype/test_interop.py prototype/test_node_client.py prototype/test_remnawave.py
-      - name: Проверить установщик без работающей ноды
-        run: python3 -m unittest discover -s tests -v
 
-  # Совместимость с эталонным Xray-core (docs/СОВМЕСТИМОСТЬ.md): Go-тесты
-  # prototype/abi_tests вызывают ядро через C ABI (cdylib) и разбирают те же
-  # фикстуры prototype/compat/fixtures эталонным парсером Xray, версия которого
-  # закреплена в prototype/abi_tests/go.mod. Только быстрые детерминированные
-  # проверки в памяти: без сети, Docker и бенчмарков.
+  rust-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          workspaces: prototype
+          key: ${{ env.PROFILE }}
+      - name: Все тесты XRUST
+        working-directory: prototype
+        run: cargo test --locked --profile "$PROFILE"
+
   xray-compat:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
-      - name: Загрузить исходники
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # Теги vN нужны build.rs: по ним считается номер билда ядра (git describe).
           fetch-depth: 0
-      - name: Установить Rust
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Установить Go из abi_tests/go.mod
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          workspaces: prototype
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: prototype/abi_tests/go.mod
           cache-dependency-path: prototype/abi_tests/go.sum
-      - name: Получить закреплённую зависимость REALITY
-        run: |
-          git clone https://github.com/ssrlive/reality-rs.git reality-rs
-          git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
-          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace --check ../prototype/reality-xray.patch
-          git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
       - name: Собрать cdylib для C ABI
         working-directory: prototype
         run: cargo build --locked --lib
-      - name: Проверить go.mod/go.sum и форматирование Go
+      - name: Проверить Go и ABI, собрать закреплённый клиент Xray
         working-directory: prototype/abi_tests
         run: |
           go mod verify
           go mod tidy -diff
           test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
           go vet ./...
-      - name: Go ABI-тесты и фикстуры против эталонного Xray-core
-        working-directory: prototype/abi_tests
-        run: go test -count=1 ./...
+          go test -count=1 ./...
+          go build -mod=readonly -o "$RUNNER_TEMP/xray-go" github.com/xtls/xray-core/main
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reference-client
+          path: ${{ runner.temp }}/xray-go
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  musl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.elf.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          workspaces: prototype
+          key: ${{ env.PROFILE }}-musl
+      - name: Собрать статическое ядро
+        working-directory: prototype
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+          cargo build --locked --profile "$PROFILE" --target x86_64-unknown-linux-musl --bin xrust
+      - name: Проверить ELF и сохранить SHA-256
+        id: elf
+        run: |
+          export LC_ALL=C
+          binary="prototype/target/x86_64-unknown-linux-musl/$PROFILE/xrust"
+          test -x "$binary"
+          headers=$(readelf -l "$binary")
+          dynamic=$(readelf -d "$binary")
+          if [[ $headers == *INTERP* || $dynamic == *'(NEEDED)'* ]]; then
+            echo '::error::Binary is not statically linked'; exit 1
+          fi
+          digest=$(sha256sum "$binary")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unverified-musl
+          path: prototype/target/x86_64-unknown-linux-musl/${{ env.PROFILE }}/xrust
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  runtime:
+    needs: [musl, xray-compat]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: reference-client
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unverified-musl
+          path: ${{ runner.temp }}
+      - name: Xray → XRUST, матрица реального трафика
+        timeout-minutes: 5
+        env:
+          XRUST: ${{ runner.temp }}/xrust
+          XRAY: ${{ runner.temp }}/xray-go
+          EXPECTED: ${{ needs.musl.outputs.sha256 }}
+        run: |
+          echo "$EXPECTED  $XRUST" | sha256sum --strict -c -
+          chmod +x "$XRUST" "$XRAY"
+          "$XRUST" version
+          "$XRAY" version
+          args=()
+          if [[ $PROFILE == release ]]; then args+=(--release); fi
+          python3 -u prototype/test_interop.py "${args[@]}"
+          if [[ $PROFILE == release ]]; then
+            XRUST_TEST_CANDIDATE="$XRUST" python3 -m unittest discover -s tests -k ReleaseTests -v
+          fi
+          echo "$EXPECTED  $XRUST" | sha256sum --strict -c -
+
+  # Keep the existing required check name. Skipped or cancelled dependencies fail closed.
+  test:
+    if: always()
+    needs: [checks, rust-tests, xray-compat, musl, runtime]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Проверить все результаты
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: test "$RESULTS" = success,success,success,success,success
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unverified-musl
+          path: candidate
+      - name: Подготовить проверенный бинарник без пересборки
+        env:
+          EXPECTED: ${{ needs.musl.outputs.sha256 }}
+        working-directory: candidate
+        run: |
+          echo "$EXPECTED  xrust" | sha256sum --strict -c -
+          name=xrust
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v[0-9]+$ ]]
+            name="xrust-$GITHUB_REF_NAME-linux-x86_64"
+            mv xrust "$name"
+          fi
+          sha256sum "$name" | tee "$name.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: remnanode-prototype-musl-${{ github.sha }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7

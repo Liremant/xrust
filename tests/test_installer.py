@@ -1,4 +1,8 @@
+import functools
+import http.server
 import json
+import os
+import threading
 import shutil
 import subprocess
 import tempfile
@@ -169,6 +173,81 @@ class InstallerTests(unittest.TestCase):
             volumes = json.loads(proc.stdout)['services']['remnanode']['volumes']
             self.assertTrue(any(v['target'] == '/usr/local/bin/xray' and v['read_only']
                                 for v in volumes))
+
+
+@unittest.skipUnless(os.environ.get('XRUST_TEST_CANDIDATE'), 'requires an explicit local candidate')
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.binary = Path(os.environ['XRUST_TEST_CANDIDATE']).resolve(strict=True)
+        self.digest = install.sha256(self.binary)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_candidate_install_and_rollback(self):
+        # Exercise the actual staging and rollback, never a live Docker daemon.
+        project = self.root / 'node'
+        project.mkdir()
+        (project / 'compose.yaml').write_text('services:\n  remnanode:\n    image: remnawave/node:3.4.3\n')
+        target = self.root / 'installed' / self.digest / 'xray'
+        real_run = install.run
+
+        def local_command(args, **kwargs):
+            if args[0] != 'docker':
+                return real_run(args, **kwargs)
+            if args[1:3] == ['compose', 'ps']:
+                return 'fixture'
+            if args[1:3] == ['exec', 'fixture']:
+                if args[-1] == 'version':
+                    return real_run([str(target), 'version'])
+                if 'readlink' in args:
+                    return '/usr/local/bin/xray'
+            raise AssertionError(args)
+
+        with patch.object(install, 'INSTALL_ROOT', self.root / 'installed'), \
+             patch.object(install.os, 'geteuid', return_value=0), \
+             patch.object(install, 'preflight', return_value={'image': 'fixture', 'files': ['compose.yaml']}), \
+             patch.object(install, 'run', side_effect=local_command), \
+             patch.object(install, 'compose_check'), patch.object(install, 'restart'), \
+             patch('builtins.input', side_effect=['УСТАНОВИТЬ', 'ОТКАТ']):
+            install.install(project, self.binary)
+            self.assertEqual(install.sha256(target), self.digest)
+            self.assertIn(str(target), (project / install.OVERRIDE).read_text())
+            install.rollback(project)
+            self.assertFalse((project / install.OVERRIDE).exists())
+            self.assertFalse((project / '.env').exists())
+
+    def test_signed_update_and_selftest_on_loopback(self):
+        deploy = Path(install.__file__).parent / 'deploy'
+        updater = deploy / 'xrust-auto/xrust-updater.sh'
+        data = self.root / 'data'
+        public = self.root / 'public'
+        tag = 'v999'
+        asset = public / tag / f'xrust-{tag}-linux-x86_64'
+        asset.parent.mkdir(parents=True)
+        shutil.copyfile(self.binary, asset)
+        (public / 'releases').mkdir()
+        (public / 'releases/latest').write_text(json.dumps({
+            'tag_name': tag, 'assets': [{'name': asset.name, 'size': asset.stat().st_size}]}))
+        key, pub = self.root / 'fixture.key', self.root / 'fixture.pem'
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-out', key],
+                       check=True, capture_output=True, timeout=20)
+        subprocess.run(['openssl', 'pkey', '-in', key, '-pubout', '-out', pub], check=True, timeout=5)
+        subprocess.run(['sh', deploy / 'sign-xrust-release.sh', '--tag', tag, '--key', key, asset],
+                       env={'PATH': os.environ['PATH'], 'XRUST_RELEASE_PUBLIC_KEY': str(pub)},
+                       check=True, timeout=10)
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=public)
+        server = self.enterContext(http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}'
+        env = {'PATH': os.environ['PATH'], 'HOME': str(self.root), 'XRUST_DIR': str(data),
+               'XRUST_API_BASE': url, 'XRUST_DL_BASE': url, 'XRUST_ONCE': '1',
+               'XRUST_RELEASE_PUBKEY_FILE': str(pub)}
+        subprocess.run(['sh', updater], env=env, check=True, timeout=30)
+        pending = (data / 'state/pending').read_text().strip()
+        self.assertEqual(pending, f'{tag}-{self.digest[:12]}')
+        self.assertEqual(install.sha256(data / 'bin' / pending), self.digest)
+        shutil.copy(os.environ['XRAY'], data / 'stock/xray')
+        subprocess.run(['sh', updater, 'selftest'], env=env, check=True, timeout=45)
 
 
 if __name__ == '__main__':
