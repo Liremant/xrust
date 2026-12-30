@@ -301,6 +301,37 @@ async fn pool_isolates_rejection_delivers_before_eof_and_resets() -> Result<()> 
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn ready_carrier_yields_to_reader_across_multiple_windows() -> Result<()> {
+    // All frames are ready before the session starts: no socket wakeup
+    // accidentally gives the consumer a chance to release its credits.
+    let (a, mut b) = tokio::io::duplex(3 * 1024 * 1024);
+    let (session, queue) = Session::new();
+    let mut bulk = session.open(3, &[0, 0])?;
+    let mut other = session.open(5, &[0, 0])?;
+    b.write_all(&encode(DATA, 3, &[0])).await?;
+    for n in 0..128 {
+        b.write_all(&encode(DATA, 3, &[n; 16384])).await?;
+        if n == 64 {
+            b.write_all(&encode(DATA, 5, b"\0ok")).await?;
+        }
+    }
+    b.write_all(&encode(FIN, 3, &[])).await?;
+    let (r, w) = tokio::io::split(a);
+    let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
+    let mut buf = vec![0; 16384];
+    for n in 0..128 {
+        bulk.read_exact(&mut buf).await?;
+        assert!(buf.iter().all(|&b| b == n));
+    }
+    assert_eq!(bulk.read(&mut buf).await?, 0);
+    other.read_exact(&mut buf[..2]).await?;
+    assert_eq!(&buf[..2], b"ok");
+    drop(b);
+    assert!(task.await?.is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn overloaded_stream_does_not_block_its_neighbor() -> Result<()> {
     let (a, mut b) = tokio::io::duplex(8192);

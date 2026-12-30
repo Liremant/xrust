@@ -232,28 +232,36 @@ impl Session {
         Ok(stream)
     }
 
-    fn deliver(&self, id: u32, cmd: u8, data: Vec<u8>) {
-        let mut streams = self.streams.lock().unwrap();
-        let Some(stream) = streams.get_mut(&id) else {
-            return;
-        };
-        let Some(sender) = &stream.sender else { return };
-        if cmd == FIN {
-            stream.fin.cancel();
-            stream.sender = None;
-        } else if !data.is_empty() {
-            // v1 has no per-stream credit updates. Fail just the laggard rather
-            // than block the carrier or silently skip bytes within a stream.
-            if let Ok(credit) = stream
-                .window
-                .clone()
-                .try_acquire_many_owned(data.len() as u32)
-                && sender
-                    .try_send((std::io::Cursor::new(data), credit))
-                    .is_ok()
-            {
+    async fn deliver(&self, id: u32, cmd: u8, data: Vec<u8>) {
+        let (sender, window) = {
+            let mut streams = self.streams.lock().unwrap();
+            let Some(stream) = streams.get_mut(&id) else {
+                return;
+            };
+            let Some(sender) = &stream.sender else { return };
+            if cmd == FIN {
+                stream.fin.cancel();
+                stream.sender = None;
                 return;
             }
+            if data.is_empty() {
+                return;
+            }
+            (sender.clone(), stream.window.clone())
+        };
+
+        // A ready carrier can fill the entire window in one Tokio turn.
+        // Give the consumer one timer tick to return credit for this frame.
+        // Never grow the window or wait indefinitely for a stalled stream.
+        let enqueue = async {
+            let credit = window.acquire_many_owned(data.len() as u32).await.ok()?;
+            sender.send((io::Cursor::new(data), credit)).await.ok()
+        };
+        if !matches!(
+            timeout(Duration::from_millis(1), enqueue).await,
+            Ok(Some(()))
+        ) && let Some(stream) = self.streams.lock().unwrap().get_mut(&id)
+        {
             stream.abort.cancel();
             stream.sender = None;
         }
@@ -267,17 +275,23 @@ impl Session {
         let first = Semaphore::new(1);
         let mut children = FuturesUnordered::<BoxFuture<'_, ()>>::new();
         loop {
-            // Keep the partial read pinned while reaping completed handlers.
-            let mut next = std::pin::pin!(frames.next());
-            let (cmd, id, data) = loop {
+            // Keep both the partial read and credit wait pinned while polling
+            // the handlers that can release credit.
+            let mut next = std::pin::pin!(async {
+                let (cmd, id, data) = frames.next().await?;
+                self.activity.touch();
+                if cmd != OPEN {
+                    self.deliver(id, cmd, data).await;
+                }
+                Ok::<_, anyhow::Error>((cmd, id))
+            });
+            let (cmd, id) = loop {
                 tokio::select! {
                     result = &mut next => break result?,
                     _ = children.next(), if !children.is_empty() => (),
                 }
             };
-            self.activity.touch();
             if cmd != OPEN {
-                self.deliver(id, cmd, data);
                 continue;
             }
             ensure!(
