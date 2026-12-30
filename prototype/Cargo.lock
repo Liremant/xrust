@@ -2599,6 +2599,7 @@ dependencies = [
  "libc",
  "md5",
  "pem",
+ "percent-encoding",
  "pin-project-lite",
  "prost",
  "protoc-bin-vendored",
