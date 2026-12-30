@@ -191,6 +191,33 @@ async fn carrier_and_stream_handshakes_expire() -> Result<()> {
 }
 
 #[test]
+fn proxy_protocol_requires_an_unshared_vless_connection() -> Result<()> {
+    use crate::egress::Egress;
+    use serde_json::json;
+
+    let mut outbound = json!({
+        "protocol": "vless",
+        "settings": {"address":"127.0.0.1", "port":443, "id":Uuid::new_v4().to_string(), "encryption":"none"},
+        "streamSettings": {"network":"raw", "finalmask":{"tcp":[
+            {"type":"proxy-protocol", "settings":{"version":1}}
+        ]}}
+    });
+    Egress::compile(serde_json::from_value(outbound.clone())?)?;
+    outbound["smux"] = json!({"enabled":false});
+    Egress::compile(serde_json::from_value(outbound.clone())?)?;
+    outbound["smux"]["enabled"] = json!(true);
+    let error = Egress::compile(serde_json::from_value(outbound)?)
+        .err()
+        .expect("shared carrier must reject PROXY");
+    assert!(
+        error
+            .to_string()
+            .contains("smux conflicts with finalmask proxy-protocol")
+    );
+    Ok(())
+}
+
+#[test]
 fn config_rejects_unsupported_options_and_conflicts() -> Result<()> {
     use crate::egress::Egress;
     use serde_json::json;

@@ -340,6 +340,13 @@ impl Egress {
                         matches!(proxy.transport, Transport::Raw) && proxy.encryption.is_none(),
                         "smux requires raw VLESS with encryption none"
                     );
+                    ensure!(
+                        !proxy
+                            .fragment
+                            .as_deref()
+                            .is_some_and(crate::finalmask::Fragment::has_proxy_protocol),
+                        "smux conflicts with finalmask proxy-protocol: a shared carrier cannot preserve each client's source address"
+                    );
                 }
                 proxy.smux = smux;
                 Self::Vless(proxy)
