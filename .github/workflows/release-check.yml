@@ -25,10 +25,17 @@ jobs:
           name="xrust-$TAG-linux-x86_64"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP" \
             -p "$name" -p "$name.sha256" -p "$name.sha256.sig"
-      - name: Проверить подпись, имя файла и SHA-256 до запуска
+      - name: Проверить комплект релиза, подпись, имя файла и SHA-256 до запуска
         working-directory: ${{ runner.temp }}
         run: |
           name="xrust-$TAG-linux-x86_64"
+          # gh release download может вернуть успех, если совпала лишь часть шаблонов.
+          for file in "$name" "$name.sha256" "$name.sha256.sig"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::В релизе $TAG отсутствует или пуст файл $file. Проверьте комплект по docs/ПРОВЕРКИ.md и повторите задание."
+              exit 1
+            fi
+          done
           openssl dgst -sha256 -verify "$GITHUB_WORKSPACE/deploy/xrust-release-pub.pem" \
             -signature "$name.sha256.sig" "$name.sha256"
           sha256sum "$name" | cmp - "$name.sha256"
