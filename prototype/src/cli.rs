@@ -42,6 +42,7 @@ pub fn print_help_for(topic: Option<&str>) {
                 "{} (Rust native core)\n\
                  Usage:\n\
                  \txrust [run] [-c config.json ...] [-confdir dir] [-format json] [-test] [-dump]\n\
+                 \txrust check [-c config.json ...] [-confdir dir]\n\
                  \txrust version\n\
                  \txrust api <command> [arguments]\n\
                  \txrust tls <command> [arguments]\n\

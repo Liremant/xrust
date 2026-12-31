@@ -694,14 +694,16 @@ mod imp {
         let (mut a_read, mut a_write) = a.split();
         let (mut b_read, mut b_write) = b.split();
         let progress = crate::half_close::Progress::default();
+        let up_progress = progress.clone();
         let up = async {
-            let mut reader = progress.reader(&mut a_read);
+            let mut reader = up_progress.reader(&mut a_read);
             crate::half_close::copy(&mut reader, &mut b_write).await?;
             let _ = b_write.shutdown().await;
             Ok::<_, io::Error>(())
         };
+        let down_progress = progress.clone();
         let down = async {
-            let mut reader = progress.reader(&mut b_read);
+            let mut reader = down_progress.reader(&mut b_read);
             crate::half_close::copy(&mut reader, &mut a_write).await?;
             let _ = a_write.shutdown().await;
             Ok::<_, io::Error>(())

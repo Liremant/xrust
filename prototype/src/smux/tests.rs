@@ -16,12 +16,12 @@ async fn padding_can_split_headers_and_end_mid_frame() -> Result<()> {
     let mut frames = Frames::new(&encoded[..], true);
     assert_eq!(frames.next().await?, (OPEN, 3, vec![]));
     assert_eq!(frames.next().await?, (DATA, 3, b"payload".to_vec()));
-    assert!(!preface(&mut &[1, 0, 0][..]).await?);
-    for header in [[2, 0, 0], [0, 2, 0], [1, 0, 2]] {
+    assert!(!preface(&mut &[1, 0, 0][..]).await?.padding);
+    for header in [[3, 0, 0], [0, 1, 0], [1, 0, 2]] {
         assert!(preface(&mut &header[..]).await.is_err());
     }
     for invalid in [
-        encode(4, 3, &[]),
+        encode(5, 3, &[]),
         encode(OPEN, 3, b"x"),
         encode(DATA, 0, &[]),
         encode(3, 3, &[]),
@@ -234,16 +234,25 @@ fn config_rejects_unsupported_options_and_conflicts() -> Result<()> {
     );
     assert!(compile(enabled.clone(), true, "vless").is_err());
     assert!(compile(enabled, false, "freedom").is_err());
-    for bad in [
+    for ok in [
         json!({"enabled":true, "protocol":"h2mux"}),
         json!({"enabled":true, "logicalHalfClose":"auto"}),
+        json!({"enabled":true, "logicalHalfClose":"require"}),
+        json!({"enabled":true, "onlyTCP":true}),
+        json!({"enabled":true, "brutal-opts":{"enabled":true, "up":"100Mbps", "down":"100Mbps"}}),
+    ] {
+        assert!(compile(ok.clone(), false, "vless").is_ok(), "{ok}");
+    }
+    for bad in [
+        json!({"enabled":true, "protocol":"yamux"}),
+        json!({"enabled":true, "protocol":"h2mux", "logicalHalfClose":"auto"}),
+        json!({"enabled":true, "logicalHalfClose":"invalid"}),
         json!({"enabled":true, "brutal-opts":{"enabled":true}}),
         json!({"enabled":true, "minStreams":1, "maxStreams":2}),
         json!({"enabled":true, "maxConnections":1, "maxStreams":2}),
         json!({"enabled":true, "maxConnections":9}),
         json!({"enabled":true, "maxStreams":65}),
         json!({"enabled":true, "minStreams":-1}),
-        json!({"enabled":true, "onlyTCP":true}),
     ] {
         assert!(compile(bad.clone(), false, "vless").is_err(), "{bad}");
     }
@@ -256,20 +265,27 @@ async fn pool_isolates_rejection_delivers_before_eof_and_resets() -> Result<()> 
     let client = settings.compile()?.unwrap();
     let target = Target::socket("127.0.0.1:123".parse()?);
     let (a, mut b) = tokio::io::duplex(8192);
+    let mut first = Some(a);
     let mut rejected = client
-        .open(&target, false, async {
-            Ok(Box::new(a) as Box<dyn crate::backend::Tunnel>)
+        .open(&target, false, || {
+            let a = first.take();
+            async move {
+                Ok((
+                    Box::new(a.expect("unexpected redial")) as Box<dyn crate::backend::Tunnel>,
+                    None,
+                ))
+            }
         })
         .await?;
     let mut accepted = client
-        .open(&target, false, async { panic!("unexpected redial") })
+        .open(&target, false, || async { panic!("unexpected redial") })
         .await?;
     let mut waiting = client
-        .open(&target, false, async { panic!("unexpected redial") })
+        .open(&target, false, || async { panic!("unexpected redial") })
         .await?;
     accepted.write_all(b"before status").await?;
     timeout(Duration::from_secs(2), async {
-        assert!(!preface(&mut b).await?);
+        assert!(!preface(&mut b).await?.padding);
         let mut frames = Frames::new(&mut b, false);
         for id in [3, 5, 7] {
             assert_eq!(frames.next().await?, (OPEN, id, vec![]));
@@ -363,7 +379,7 @@ async fn overloaded_stream_does_not_block_its_neighbor() -> Result<()> {
     let mut other = session.open(5, &[0, 0])?;
     let (r, w) = tokio::io::split(a);
     let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
-    for _ in 0..130 {
+    for _ in 0..135 {
         b.write_all(&encode(DATA, 3, b"\0")).await?;
     }
     b.write_all(&encode(DATA, 5, b"\0alive")).await?;
@@ -387,8 +403,8 @@ async fn fuzz_wire() {
         .read_to_end(&mut data)
         .unwrap();
     let mut input = data.as_slice();
-    if let Ok(pad) = preface(&mut input).await {
-        let mut frames = Frames::new(input, pad);
+    if let Ok(pref) = preface(&mut input).await {
+        let mut frames = Frames::new(input, pref.padding);
         while let Ok((cmd, _, payload)) = frames.next().await {
             if cmd == DATA {
                 let _ = request(&mut payload.as_slice()).await;
@@ -398,4 +414,279 @@ async fn fuzz_wire() {
     let _ = Frames::new(data.as_slice(), false).next().await;
     let _ = request(&mut data.as_slice()).await;
     let _ = packet(&mut data.as_slice(), None).await;
+}
+
+
+#[tokio::test]
+async fn h2mux_tcp_udp_and_padding_round_trip() -> Result<()> {
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tcp_addr = tcp_listener.local_addr()?;
+    let tcp_echo = tokio::spawn(async move {
+        let (mut sock, _) = tcp_listener.accept().await?;
+        let mut buf = [0u8; 11];
+        sock.read_exact(&mut buf).await?;
+        sock.write_all(&buf).await?;
+        sock.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let udp_addr = udp_sock.local_addr()?;
+    let udp_echo = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        let (n, peer) = udp_sock.recv_from(&mut buf).await?;
+        udp_sock.send_to(&buf[..n], peer).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let server = tokio::spawn(relay_with_config(
+        sr,
+        sw,
+        crate::mux::tests::test_mux_context_addrs(vec![tcp_addr, udp_addr]),
+        None,
+        Some(InboundConfig {
+            brutal: None,
+            h2mux_max_read_frame_size: 32_768,
+        }),
+        None,
+    ));
+
+    let settings: Settings =
+        serde_json::from_str(r#"{"enabled":true,"protocol":"h2mux","padding":true}"#)?;
+    let client = settings.compile()?.unwrap();
+    let mut carrier = Some(client_io);
+
+    timeout(Duration::from_secs(5), async {
+        // TCP round-trip over padded H2MUX
+        let mut tcp_stream = client
+            .open(&Target::socket(tcp_addr), false, || {
+                let io = carrier.take();
+                async move {
+                    Ok((
+                        Box::new(io.expect("unexpected redial")) as Box<dyn crate::backend::Tunnel>,
+                        None,
+                    ))
+                }
+            })
+            .await?;
+        tcp_stream.write_all(b"hello h2mux").await?;
+        let mut reply = [0u8; 11];
+        tcp_stream.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"hello h2mux");
+        drop(tcp_stream);
+
+        // UDP round-trip on the same padded H2MUX carrier
+        let udp_target = Target::socket(udp_addr);
+        let mut udp_stream = client
+            .open(&udp_target, true, || async { panic!("unexpected redial") })
+            .await?;
+        udp_stream
+            .write_all(&datagram(Some(&udp_target), b"ping-udp")?)
+            .await?;
+        let got = packet(&mut udp_stream, None).await?;
+        assert_eq!(got.data, b"ping-udp");
+        drop(udp_stream);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    client.reset_connections();
+    tcp_echo.await??;
+    udp_echo.await??;
+    let _ = timeout(Duration::from_secs(2), server).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logical_half_close_require_and_auto_fallback() -> Result<()> {
+    // 1. `require`: directional half-close allows server to reply after client shutdown.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let origin = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await?;
+        let mut req = Vec::new();
+        sock.read_to_end(&mut req).await?;
+        assert_eq!(req, b"half-close-req");
+        sock.write_all(b"half-close-resp").await?;
+        sock.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let server = tokio::spawn(relay(sr, sw, test_mux_context(addr), None));
+
+    let settings: Settings =
+        serde_json::from_str(r#"{"enabled":true,"logicalHalfClose":"require"}"#)?;
+    let client = settings.compile()?.unwrap();
+    let mut first = Some(client_io);
+
+    timeout(Duration::from_secs(3), async {
+        let mut stream = client
+            .open(&Target::socket(addr), false, || {
+                let io = first.take();
+                async move {
+                    Ok((
+                        Box::new(io.expect("unexpected redial")) as Box<dyn crate::backend::Tunnel>,
+                        None,
+                    ))
+                }
+            })
+            .await?;
+        stream.write_all(b"half-close-req").await?;
+        stream.shutdown().await?;
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await?;
+        assert_eq!(resp, b"half-close-resp");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    client.reset_connections();
+    origin.await??;
+    let _ = timeout(Duration::from_secs(2), server).await;
+
+    // 2. `auto`: falls back to legacy SMUX v0/v1 when server closes on v2 preface.
+    let auto_settings: Settings =
+        serde_json::from_str(r#"{"enabled":true,"logicalHalfClose":"auto"}"#)?;
+    let auto_client = auto_settings.compile()?.unwrap();
+    let (c1, s1) = tokio::io::duplex(4096);
+    let (c2, mut s2) = tokio::io::duplex(8192);
+    // First dial: legacy server rejects v2 preface by closing immediately.
+    drop(s1);
+    let mut dials = vec![Some(c1), Some(c2)].into_iter();
+    let target = Target::socket("127.0.0.1:8080".parse()?);
+    let mut stream = auto_client
+        .open(&target, false, || {
+            let io = dials.next().flatten();
+            async move {
+                Ok((
+                    Box::new(io.expect("unexpected dial")) as Box<dyn crate::backend::Tunnel>,
+                    None,
+                ))
+            }
+        })
+        .await?;
+
+    timeout(Duration::from_secs(2), async {
+        let pref = preface(&mut s2).await?;
+        assert_eq!(pref.protocol, PROTO_SMUX);
+        assert!(!pref.logical_half_close);
+        assert!(pref.v2_response.is_none());
+        let mut frames = Frames::new(&mut s2, false);
+        assert_eq!(frames.next().await?, (OPEN, 3, vec![]));
+        let (cmd, sid, payload) = frames.next().await?;
+        assert_eq!((cmd, sid), (DATA, 3));
+        assert_eq!(request(&mut payload.as_slice()).await?, (0, target));
+        s2.write_all(&encode(DATA, 3, b"\0fallback")).await?;
+        s2.write_all(&encode(FIN, 3, &[])).await?;
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await?;
+        assert_eq!(got, b"fallback");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn brutal_parse_rate_and_wire_exchange() -> Result<()> {
+    assert_eq!(brutal::parse_rate("")?, 0);
+    assert_eq!(brutal::parse_rate("100")?, 12_500_000);
+    assert_eq!(brutal::parse_rate("100Mbps")?, 12_500_000);
+    assert_eq!(brutal::parse_rate("1Gbps")?, 125_000_000);
+    assert_eq!(brutal::parse_rate("65536Bps")?, 65_536);
+    assert_eq!(brutal::parse_rate("524288bps")?, 65_536);
+    assert!(brutal::parse_rate(" 100Mbps").is_err());
+    assert!(brutal::parse_rate("100Xbps").is_err());
+    assert!(brutal::parse_rate("Mbps").is_err());
+
+    let cfg = BrutalConfig {
+        send_bps: 12_500_000,
+        recv_bps: 25_000_000,
+    };
+
+    // Server with brutal disabled rejects cleanly with diagnostic message.
+    let (mut c_io, mut s_io) = tokio::io::duplex(4096);
+    let flag = AtomicBool::new(false);
+    let srv = tokio::spawn(async move {
+        let close = brutal::server_exchange(&mut s_io, 0, None, None, &flag).await?;
+        assert!(!close);
+        Ok::<_, anyhow::Error>(())
+    });
+    let err = brutal::client_exchange(&mut c_io, cfg, None)
+        .await
+        .expect_err("disabled server must reject brutal");
+    assert!(err.to_string().contains("not enabled"));
+    srv.await??;
+
+    // InboundSettings validation for h2muxMaxReadFrameSize
+    let valid: InboundSettings = serde_json::from_str(
+        r#"{"h2muxMaxReadFrameSize":32768,"brutal-opts":{"enabled":true,"up":"100Mbps","down":"100Mbps"}}"#,
+    )?;
+    let compiled = valid.compile()?;
+    assert_eq!(compiled.h2mux_max_read_frame_size, 32_768);
+    assert_eq!(compiled.brutal.unwrap().send_bps, 12_500_000);
+
+    let invalid: InboundSettings = serde_json::from_str(r#"{"h2muxMaxReadFrameSize":1024}"#)?;
+    assert!(invalid.compile().is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_slow_client_smux_stress_zero_stall() -> Result<()> {
+    let (a, mut b) = tokio::io::duplex(4 * 1024 * 1024);
+    let (session, queue) = Session::new();
+
+    // 4 slow streams that never read, plus 4 fast sibling streams.
+    let slow_ids = [3u32, 5, 7, 9];
+    let fast_ids = [11u32, 13, 15, 17];
+    let mut slow_streams = Vec::new();
+    for id in slow_ids {
+        slow_streams.push(session.open(id, &[0, 0])?);
+    }
+    let mut fast_streams = Vec::new();
+    for id in fast_ids {
+        fast_streams.push(session.open(id, &[0, 0])?);
+    }
+
+    let (r, w) = tokio::io::split(a);
+    let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
+
+    let start = tokio::time::Instant::now();
+
+    // Flood all 4 slow streams past their 256 KiB receive windows, interleaved
+    // with fast sibling frames.
+    for &id in &slow_ids {
+        b.write_all(&encode(DATA, id, &[0])).await?;
+        for _ in 0..20 {
+            b.write_all(&encode(DATA, id, &[0xAA; 16_384])).await?;
+        }
+    }
+    for &id in &fast_ids {
+        b.write_all(&encode(DATA, id, b"\0fast-ok")).await?;
+    }
+
+    // All fast siblings must complete immediately with zero 125ms stalls!
+    for s in &mut fast_streams {
+        let mut buf = [0u8; 7];
+        timeout(Duration::from_millis(50), s.read_exact(&mut buf)).await??;
+        assert_eq!(&buf, b"fast-ok");
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "fast siblings stalled for {elapsed:?} (expected < 50ms, zero 125ms stalls)"
+    );
+
+    // Slow streams were aborted due to overload.
+    for s in &mut slow_streams {
+        assert!(s.write_all(b"after-abort").await.is_err());
+    }
+
+    drop(b);
+    assert!(task.await?.is_err());
+    Ok(())
 }

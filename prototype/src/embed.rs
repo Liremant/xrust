@@ -765,15 +765,14 @@ mod tests {
     fn tun_fd_start_accepts_null_inbounds() -> Result<()> {
         let _serial = serial();
         let mut fds = [0i32; 2];
-        let rc = unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                0,
-                fds.as_mut_ptr(),
-            )
-        };
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
         assert_eq!(rc, 0);
+        for fd in fds {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+            }
+        }
         let cfg = r#"{"inbounds": null, "outbounds": [{"tag": "direct", "protocol": "freedom"}]}"#;
         let inst = Instance::start_json_with_tun_fd(cfg, fds[1])?;
         inst.reload_json(cfg)?;

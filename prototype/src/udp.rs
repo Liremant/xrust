@@ -906,11 +906,14 @@ async fn open(
                         }
                         if let Some(client) = proxy.smux.as_ref().filter(|c| !c.only_tcp) {
                             let stream = client
-                                .open(
-                                    &route.target,
-                                    true,
-                                    proxy.open_smux_transport(router, Some(flow.peer)),
-                                )
+                                .open(&route.target, true, || async {
+                                    Ok((
+                                        proxy
+                                            .open_smux_transport(router, Some(flow.peer))
+                                            .await?,
+                                        None,
+                                    ))
+                                })
                                 .await?;
                             let (mut reader, writer) = tokio::io::split(stream);
                             let meter = meter.clone();
