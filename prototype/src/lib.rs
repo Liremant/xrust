@@ -2295,7 +2295,18 @@ async fn vless_session_inner(
             }
             .with_context(|| format!("VLESS reverse portal {reverse_tag:?} not found"))?;
             reply(&mut stream, server_hint).await?;
-            let bridge = portal.accept_bridge().await?;
+            let bridge = Metered::new(
+                portal.accept_bridge().await?,
+                Meter::new_with_id_level(
+                    traffic.clone(),
+                    flow.inbound,
+                    Some(reverse_tag.as_str()),
+                    flow.email,
+                    flow.id,
+                    flow.peer.ip(),
+                    user.level,
+                ),
+            );
             return if vision {
                 Box::pin(relay_vision_tcp(
                     stream,

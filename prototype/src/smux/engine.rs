@@ -163,7 +163,8 @@ impl AsyncWrite for Stream {
                     return Poll::Ready(Ok(()));
                 }
                 if ready!(self.output.poll_reserve(cx)).is_ok() {
-                    let _ = self.output.send_item(encode(HALF_CLOSE, self.id, &[]));
+                    let frame = encode(HALF_CLOSE, self.id, &[]);
+                    let _ = self.output.send_item(frame);
                 }
                 self.write_closed = true;
             }
@@ -308,6 +309,7 @@ impl Session {
             while let Some(item) = ov_rx.recv().await {
                 match item {
                     OverflowItem::Data(data) => {
+                        let window = window.clone();
                         let enqueue = async {
                             let credit = window.acquire_many_owned(data.len() as u32).await.ok()?;
                             sender.send((io::Cursor::new(data), credit)).await.ok()
@@ -409,13 +411,37 @@ impl Session {
             }
         };
 
-        if let Some((ov_tx, item)) = pending_retry {
-            // Single cooperative yield (0ms) so an actively draining reader on a ready
-            // carrier can free credit without ever awaiting CREDIT_TIMEOUT inline.
-            tokio::task::yield_now().await;
-            if ov_tx.try_send(item).is_err()
-                && let Some(stream) = self.streams.lock().unwrap().get_mut(&id)
-            {
+        if let Some((ov_tx, mut item)) = pending_retry {
+            // Cooperative yields (0ms) so an actively draining reader on a ready
+            // carrier and its grace task can free credit without ever awaiting
+            // CREDIT_TIMEOUT inline.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+                match ov_tx.try_send(item) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Full(returned)) => item = returned,
+                    Err(mpsc::error::TrySendError::Closed(returned)) => {
+                        // The grace task may have drained cleanly and exited while we yielded.
+                        let aborted = self
+                            .streams
+                            .lock()
+                            .unwrap()
+                            .get(&id)
+                            .is_none_or(|s| s.abort.is_cancelled());
+                        if !aborted {
+                            let (cmd, data) = match returned {
+                                OverflowItem::Data(d) => (DATA, d),
+                                OverflowItem::Fin => (FIN, Vec::new()),
+                                OverflowItem::HalfClose => (HALF_CLOSE, Vec::new()),
+                            };
+                            Box::pin(self.deliver(id, cmd, data)).await;
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some(stream) = self.streams.lock().unwrap().get_mut(&id) {
                 stream.abort.cancel();
                 stream.sender = None;
                 stream.overflow = None;

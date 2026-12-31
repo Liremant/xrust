@@ -296,14 +296,27 @@ where
             dest.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
+        let download = async {
+            half_close::copy(&mut source, &mut write).await?;
+            let _ = write.shutdown().await;
+            Ok::<_, anyhow::Error>(())
+        };
         tokio::pin!(upload);
+        tokio::pin!(download);
         tokio::select! {
-            result = &mut upload => result,
-            result = half_close::copy(&mut source, &mut write) => {
+            result = &mut upload => {
+                result?;
+                if fin.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    Ok(())
+                } else {
+                    download.await
+                }
+            }
+            result = &mut download => {
+                result?;
                 if fin.as_ref().is_some_and(CancellationToken::is_cancelled) {
                     upload.await
                 } else {
-                    result?;
                     Ok(())
                 }
             }

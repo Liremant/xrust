@@ -1062,7 +1062,7 @@ impl Router {
 
     pub fn reverse_portal(&self, tag: &str) -> Option<Arc<crate::reverse::Portal>> {
         let policy = self.policy.read().unwrap();
-        match policy.handlers.get(tag)?.as_ref() {
+        match policy.outbounds.get(tag)?.as_ref() {
             Egress::ReversePortal(portal) => Some(portal.clone()),
             _ => None,
         }

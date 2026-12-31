@@ -41,6 +41,7 @@ pub(crate) struct Settings {
     enabled: bool,
     protocol: String,
     padding: bool,
+    #[serde(rename = "onlyTCP")]
     only_tcp: bool,
     max_connections: usize,
     min_streams: usize,
@@ -281,26 +282,30 @@ impl Client {
                             let mut nonce = [0u8; 16];
                             aws_lc_rs::rand::fill(&mut nonce)
                                 .map_err(|_| anyhow::anyhow!("SMUX nonce RNG failed"))?;
-                            tunnel
-                                .write_all(&wire::hello_v2(
-                                    self.padding,
-                                    wire::FEATURE_LOGICAL_HALF_CLOSE,
-                                    nonce,
-                                )?)
-                                .await?;
-                            tunnel.flush().await?;
-                            match timeout(
-                                HANDSHAKE,
-                                wire::read_v2_response(
-                                    &mut tunnel,
-                                    nonce,
-                                    wire::FEATURE_LOGICAL_HALF_CLOSE,
-                                ),
-                            )
-                            .await
-                            .map_err(anyhow::Error::from)
-                            .and_then(|res| res)
-                            {
+                            let v2_res: Result<()> = async {
+                                tunnel
+                                    .write_all(&wire::hello_v2(
+                                        self.padding,
+                                        wire::FEATURE_LOGICAL_HALF_CLOSE,
+                                        nonce,
+                                    )?)
+                                    .await?;
+                                tunnel.flush().await?;
+                                timeout(
+                                    HANDSHAKE,
+                                    wire::read_v2_response(
+                                        &mut tunnel,
+                                        nonce,
+                                        wire::FEATURE_LOGICAL_HALF_CLOSE,
+                                    ),
+                                )
+                                .await
+                                .map_err(anyhow::Error::from)
+                                .and_then(|res| res)?;
+                                Ok(())
+                            }
+                            .await;
+                            match v2_res {
                                 Ok(_) => {
                                     if self.half_close == HalfCloseMode::Auto {
                                         self.negotiation.store(NEG_ENHANCED, Ordering::Release);

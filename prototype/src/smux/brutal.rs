@@ -208,7 +208,7 @@ pub(super) async fn server_exchange(
         return Ok(false);
     }
 
-    let Some(cfg) = cfg else {
+    let Some(_cfg) = cfg else {
         write_brutal_failure(stream, "TCP Brutal is not enabled").await?;
         return Ok(false);
     };

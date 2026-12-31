@@ -1585,6 +1585,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_mux_context(allow_addr: SocketAddr) -> Context {
+        test_mux_context_addrs(vec![allow_addr])
+    }
+
+    pub(crate) fn test_mux_context_addrs(allow_addrs: Vec<SocketAddr>) -> Context {
         let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([
             {"tag": "direct", "protocol": "freedom"}
         ]))
@@ -1592,7 +1596,7 @@ pub(crate) mod tests {
         let router = crate::routing::Router::new(
             crate::routing::RoutingConfig::default(),
             outbounds,
-            Some(vec![allow_addr]),
+            Some(allow_addrs),
             None,
         )
         .unwrap();
@@ -1607,6 +1611,7 @@ pub(crate) mod tests {
             socket_options: crate::config::SocketOptions::default(),
             sniffing: crate::sniff::Sniffing::default(),
             decryption: None,
+            smux: None,
         });
         let traffic = Arc::new(Traffic::default());
         Context {

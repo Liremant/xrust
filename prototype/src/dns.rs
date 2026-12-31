@@ -1225,8 +1225,8 @@ impl Resolver {
         v4: bool,
         v6: bool,
         fake: bool,
-        allow_udp: &(impl Fn(&str, SocketAddr) -> bool),
-        allow_tcp: &(impl Fn(&str, SocketAddr) -> bool),
+        allow_udp: &impl Fn(&str, SocketAddr) -> bool,
+        allow_tcp: &impl Fn(&str, SocketAddr) -> bool,
     ) -> Result<Option<(Vec<IpAddr>, u32)>> {
         let (sv4, sv6) = match server.query_strategy {
             Some(Strategy::UseIP) => (v4, v6),

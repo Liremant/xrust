@@ -379,7 +379,7 @@ async fn overloaded_stream_does_not_block_its_neighbor() -> Result<()> {
     let mut other = session.open(5, &[0, 0])?;
     let (r, w) = tokio::io::split(a);
     let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
-    for _ in 0..130 {
+    for _ in 0..135 {
         b.write_all(&encode(DATA, 3, b"\0")).await?;
     }
     b.write_all(&encode(DATA, 5, b"\0alive")).await?;
@@ -444,7 +444,7 @@ async fn h2mux_tcp_udp_and_padding_round_trip() -> Result<()> {
     let server = tokio::spawn(relay_with_config(
         sr,
         sw,
-        test_mux_context(tcp_addr),
+        crate::mux::tests::test_mux_context_addrs(vec![tcp_addr, udp_addr]),
         None,
         Some(InboundConfig {
             brutal: None,
