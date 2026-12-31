@@ -177,6 +177,7 @@ jobs:
           if [[ $PROFILE == release ]]; then args+=(--release); fi
           python3 -u prototype/test_interop.py "${args[@]}"
           if [[ $PROFILE == release ]]; then
+            python3 -u prototype/test_online.py xrust
             XRUST_TEST_CANDIDATE="$XRUST" python3 -m unittest discover -s tests -k ReleaseTests -v
           fi
           echo "$EXPECTED  $XRUST" | sha256sum --strict -c -
