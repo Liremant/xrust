@@ -1289,6 +1289,7 @@ fn event_from_proto(ctx: routing::RoutingContext) -> RoutingEvent {
         target_domain: ctx.target_domain,
         protocol: ctx.protocol,
         user: ctx.user,
+        user_level: 0,
         attributes: ctx.attributes,
         outbound_group_tags: ctx.outbound_group_tags,
         outbound_tag: ctx.outbound_tag,
@@ -3163,12 +3164,7 @@ impl StatsService for Api {
                     .query_stats(request)
                     .await?
                     .into_inner();
-            stat.extend(
-                output
-                    .stat
-                    .into_iter()
-                    .filter(|entry| entry.name.starts_with("outbound>>>")),
-            );
+            stat = merge_query_stats(stat, output.stat);
         }
         Ok(Response::new(QueryStatsResponse { stat }))
     }
@@ -3178,11 +3174,21 @@ impl StatsService for Api {
         _: Request<SysStatsRequest>,
     ) -> Result<Response<SysStatsResponse>, Status> {
         let uptime = self.state.started.elapsed().as_secs().min(u32::MAX as u64) as u32;
-        let (alloc, sys) = process_memory_bytes();
+        let (alloc, sys, threads) = process_sys_stats();
+        let num_goroutine = if threads > 0 {
+            threads
+        } else {
+            self.state
+                .stats
+                .metrics
+                .total_active_connections()
+                .min(u32::MAX as i64) as u32
+        };
         Ok(Response::new(SysStatsResponse {
             uptime,
             alloc,
             sys,
+            num_goroutine,
             ..Default::default()
         }))
     }
@@ -3242,7 +3248,6 @@ impl StatsService for Api {
             );
         }
         if request.include_traffic {
-            // Only online users are reported, and only their counters reset.
             let counters = &self.state.stats.counters;
             for (email, user) in &mut users {
                 let traffic = user.traffic.get_or_insert_default();
@@ -3251,6 +3256,45 @@ impl StatsService for Api {
                 traffic.uplink = read("uplink").unwrap_or_default();
                 traffic.downlink = read("downlink").unwrap_or_default();
             }
+            // Also include offline users who still have unread traffic so short-lived
+            // sessions are not lost between panel polls.
+            let mut offline_traffic: std::collections::HashMap<String, (i64, i64)> =
+                std::collections::HashMap::new();
+            counters.for_each(|name, counter| {
+                let Some(rest) = name.strip_prefix("user>>>") else {
+                    return;
+                };
+                let (email, is_uplink) =
+                    if let Some(email) = rest.strip_suffix(">>>traffic>>>uplink") {
+                        (email, true)
+                    } else if let Some(email) = rest.strip_suffix(">>>traffic>>>downlink") {
+                        (email, false)
+                    } else {
+                        return;
+                    };
+                if email.is_empty() || users.contains_key(email) {
+                    return;
+                }
+                let value = read_counter(counter, request.reset);
+                if value != 0 {
+                    let entry = offline_traffic.entry(email.to_owned()).or_default();
+                    if is_uplink {
+                        entry.0 = value;
+                    } else {
+                        entry.1 = value;
+                    }
+                }
+            });
+            for (email, (uplink, downlink)) in offline_traffic {
+                users.insert(
+                    email.clone(),
+                    UserStat {
+                        email,
+                        ips: Vec::new(),
+                        traffic: Some(stats::TrafficUserStat { uplink, downlink }),
+                    },
+                );
+            }
         }
         Ok(Response::new(GetUsersStatsResponse {
             users: users.into_values().collect(),
@@ -3258,21 +3302,66 @@ impl StatsService for Api {
     }
 }
 
-fn process_memory_bytes() -> (u64, u64) {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            let mut fields = statm.split_whitespace();
-            let size_pages: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let rss_pages: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-            return (
-                rss_pages.saturating_mul(page_size),
-                size_pages.saturating_mul(page_size),
-            );
+/// Merges `outbound>>>` entries from the Go routing companion into `local`,
+/// replacing any local `outbound>>>` entry with the same name so no duplicate
+/// counter is returned.
+fn merge_query_stats(mut local: Vec<Stat>, remote: Vec<Stat>) -> Vec<Stat> {
+    let remote_outbound: Vec<Stat> = remote
+        .into_iter()
+        .filter(|entry| entry.name.starts_with("outbound>>>"))
+        .collect();
+    if !remote_outbound.is_empty() {
+        let remote_names: std::collections::HashSet<&str> = remote_outbound
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        local.retain(|entry| !remote_names.contains(entry.name.as_str()));
+        local.extend(remote_outbound);
+    }
+    local
+}
+
+/// Parses `/proc/self/status` for resident memory (`VmRSS`), swapped memory
+/// (`VmSwap`), and OS thread count (`Threads`). Returns `(alloc, sys, threads)`
+/// where `alloc = VmRSS` and `sys = VmRSS + VmSwap` (avoiding `VmSize`).
+fn parse_proc_status(status: &str) -> (u64, u64, u32) {
+    let mut rss_kib: u64 = 0;
+    let mut swap_kib: u64 = 0;
+    let mut threads: u32 = 0;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("VmSwap:") {
+            swap_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            threads = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
         }
     }
-    (0, 0)
+    let rss = rss_kib.saturating_mul(1024);
+    let swap = swap_kib.saturating_mul(1024);
+    (rss, rss.saturating_add(swap), threads)
+}
+
+fn process_sys_stats() -> (u64, u64, u32) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            return parse_proc_status(&status);
+        }
+    }
+    (0, 0, 0)
 }
 
 #[cfg(test)]
@@ -5955,8 +6044,9 @@ mod tests {
             .into_inner();
         assert_eq!(all.users, ["user>>>alice>>>online"]);
 
-        // Bulk GetUsersStats with include_traffic + reset only reports and resets online users.
-        let bulk = client
+        // Bulk GetUsersStats with include_traffic + reset reports and resets online users
+        // as well as offline users who still have unread traffic.
+        let mut bulk = client
             .get_users_stats(GetUsersStatsRequest {
                 include_traffic: true,
                 reset: true,
@@ -5964,14 +6054,21 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(bulk.users.len(), 1);
+        bulk.users.sort_by(|a, b| a.email.cmp(&b.email));
+        assert_eq!(bulk.users.len(), 2);
         assert_eq!(bulk.users[0].email, "alice");
         assert_eq!(bulk.users[0].ips.len(), 2);
         let traffic = bulk.users[0].traffic.as_ref().unwrap();
         assert_eq!(traffic.uplink, 1024);
         assert_eq!(traffic.downlink, 2048);
 
-        // Bob (offline because loopback) must still have untouched traffic counter.
+        assert_eq!(bulk.users[1].email, "bob");
+        assert!(bulk.users[1].ips.is_empty());
+        let bob_traffic = bulk.users[1].traffic.as_ref().unwrap();
+        assert_eq!(bob_traffic.uplink, 512);
+        assert_eq!(bob_traffic.downlink, 0);
+
+        // Bob's traffic counter was reset by the bulk GetUsersStats call.
         let bob_up = client
             .get_stats(GetStatsRequest {
                 name: "user>>>bob>>>traffic>>>uplink".into(),
@@ -5982,7 +6079,7 @@ mod tests {
             .into_inner()
             .stat
             .unwrap();
-        assert_eq!(bob_up.value, 512);
+        assert_eq!(bob_up.value, 0);
 
         // Dropping one of the two IPv4 sessions keeps both IPs online.
         drop(a_v4_1);
@@ -6082,5 +6179,107 @@ mod tests {
     fn user_added_through_the_api_is_dynamic() {
         let user = Client::new("d@test".into(), "").unwrap().with_dynamic();
         assert!(user.is_dynamic());
+    }
+
+    #[test]
+    fn parse_proc_status_uses_rss_swap_and_threads_not_vmsize() {
+        let sample = "\
+Name:\txrust
+VmSize:\t104857600 kB
+VmRSS:\t   51200 kB
+VmSwap:\t    1024 kB
+Threads:\t16
+";
+        let (alloc, sys, threads) = parse_proc_status(sample);
+        assert_eq!(alloc, 51200 * 1024);
+        assert_eq!(sys, (51200 + 1024) * 1024);
+        assert_eq!(threads, 16);
+    }
+
+    #[test]
+    fn merge_query_stats_deduplicates_outbound_entries() {
+        let local = vec![
+            Stat {
+                name: "user>>>a@test>>>traffic>>>uplink".into(),
+                value: 100,
+            },
+            Stat {
+                name: "outbound>>>direct>>>traffic>>>uplink".into(),
+                value: 10,
+            },
+            Stat {
+                name: "outbound>>>native-only>>>traffic>>>uplink".into(),
+                value: 25,
+            },
+        ];
+        let remote = vec![
+            Stat {
+                name: "outbound>>>direct>>>traffic>>>uplink".into(),
+                value: 999,
+            },
+            Stat {
+                name: "user>>>ignored>>>traffic>>>uplink".into(),
+                value: 555,
+            },
+        ];
+        let merged = merge_query_stats(local, remote);
+        assert_eq!(merged.len(), 3);
+        let map: HashMap<String, i64> = merged.into_iter().map(|s| (s.name, s.value)).collect();
+        assert_eq!(map.get("user>>>a@test>>>traffic>>>uplink"), Some(&100));
+        assert_eq!(map.get("outbound>>>direct>>>traffic>>>uplink"), Some(&999));
+        assert_eq!(
+            map.get("outbound>>>native-only>>>traffic>>>uplink"),
+            Some(&25)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_users_stats_includes_offline_users_with_unread_traffic() {
+        let service = test_api(HashMap::new());
+        let stats = service.state.stats.clone();
+        // Offline user: meter is dropped before polling GetUsersStats.
+        {
+            let meter = crate::state::Meter::new(
+                stats.clone(),
+                "vless-in",
+                Some("direct"),
+                "offline@test",
+                "198.51.100.7".parse().unwrap(),
+            );
+            meter.add(123, true);
+            meter.add(456, false);
+        }
+        assert!(stats.online_users().is_empty());
+
+        let resp = StatsService::get_users_stats(
+            &service,
+            Request::new(GetUsersStatsRequest {
+                include_traffic: true,
+                reset: true,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(resp.users.len(), 1);
+        let user = &resp.users[0];
+        assert_eq!(user.email, "offline@test");
+        assert!(user.ips.is_empty());
+        let traffic = user.traffic.as_ref().unwrap();
+        assert_eq!(traffic.uplink, 123);
+        assert_eq!(traffic.downlink, 456);
+
+        // After reset, offline user with 0 traffic is no longer returned.
+        let resp2 = StatsService::get_users_stats(
+            &service,
+            Request::new(GetUsersStatsRequest {
+                include_traffic: true,
+                reset: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(resp2.users.is_empty());
     }
 }

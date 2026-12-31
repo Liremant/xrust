@@ -27,9 +27,13 @@ pub struct Encoder {
     direct_allowed: bool,
     cipher: u16,
     remaining_server_hello: i64,
-    /// Remaining bytes of a fragmented inner TLS Application Data record started
-    /// in an earlier read chunk.
-    app_record_remaining: usize,
+    /// Partial 5-byte TLS record header carried across writes.
+    tls_header_buf: [u8; 5],
+    tls_header_len: usize,
+    /// Remaining payload bytes of the current TLS record across writes.
+    tls_record_remaining: usize,
+    /// Whether the current TLS record being tracked is Application Data (`0x17 0x03 0x03`).
+    tls_record_is_app_data: bool,
 }
 
 pub struct Output {
@@ -53,7 +57,10 @@ impl Encoder {
             direct_allowed: false,
             cipher: 0,
             remaining_server_hello: -1,
-            app_record_remaining: 0,
+            tls_header_buf: [0; 5],
+            tls_header_len: 0,
+            tls_record_remaining: 0,
+            tls_record_is_app_data: false,
         }
     }
 
@@ -89,41 +96,19 @@ impl Encoder {
             };
         }
         if self.is_tls {
-            if self.app_record_remaining > 0 {
-                if data.len() < self.app_record_remaining {
-                    self.app_record_remaining -= data.len();
-                    let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
-                    for_each_reshaped(data, |buffer, _| {
-                        self.pad(&mut bytes, buffer, CONTINUE, true);
-                    });
-                    return Output {
-                        bytes,
-                        switch_to_direct: false,
-                        raw_tail_start: data.len(),
-                    };
-                }
-                let split = self.app_record_remaining;
-                self.app_record_remaining = 0;
+            if let Some(split) = self.scan_tls_records(data) {
                 return self.finish_tls_padding(data, split);
             }
-            if data.len() >= 5 && data.starts_with(APPLICATION_DATA) {
-                let complete_prefix = complete_record_prefix(data);
-                if complete_prefix > 0 {
-                    return self.finish_tls_padding(data, complete_prefix);
-                }
-                let rec_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
-                if rec_len > 0 && 5 + rec_len > data.len() {
-                    self.app_record_remaining = 5 + rec_len - data.len();
-                    let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
-                    for_each_reshaped(data, |buffer, _| {
-                        self.pad(&mut bytes, buffer, CONTINUE, true);
-                    });
-                    return Output {
-                        bytes,
-                        switch_to_direct: false,
-                        raw_tail_start: data.len(),
-                    };
-                }
+            if self.tls_record_remaining > 0 && self.tls_record_is_app_data {
+                let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
+                for_each_reshaped(data, |buffer, _| {
+                    self.pad(&mut bytes, buffer, CONTINUE, true);
+                });
+                return Output {
+                    bytes,
+                    switch_to_direct: false,
+                    raw_tail_start: data.len(),
+                };
             }
         }
         let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
@@ -153,6 +138,69 @@ impl Encoder {
             switch_to_direct: false,
             raw_tail_start: data.len(),
         }
+    }
+
+    /// Tracks TLS record boundaries across writes. Returns `Some(prefix_len)` when
+    /// one or more complete Application Data (`0x17 0x03 0x03`) records finish inside `data`.
+    fn scan_tls_records(&mut self, data: &[u8]) -> Option<usize> {
+        let mut pos = 0;
+        while pos < data.len() {
+            if self.tls_record_remaining > 0 {
+                let take = self.tls_record_remaining.min(data.len() - pos);
+                pos += take;
+                self.tls_record_remaining -= take;
+                if self.tls_record_remaining == 0 && self.tls_record_is_app_data {
+                    self.tls_record_is_app_data = false;
+                    pos += complete_record_prefix(&data[pos..]);
+                    return Some(pos);
+                }
+                continue;
+            }
+
+            let header = if self.tls_header_len > 0 {
+                let need = 5 - self.tls_header_len;
+                let take = need.min(data.len() - pos);
+                self.tls_header_buf[self.tls_header_len..self.tls_header_len + take]
+                    .copy_from_slice(&data[pos..pos + take]);
+                self.tls_header_len += take;
+                pos += take;
+                if self.tls_header_len < 5 {
+                    break;
+                }
+                self.tls_header_len = 0;
+                self.tls_header_buf
+            } else {
+                let rem = data.len() - pos;
+                if rem < 5 {
+                    if is_tls_header_prefix(&data[pos..]) {
+                        self.tls_header_buf[..rem].copy_from_slice(&data[pos..]);
+                        self.tls_header_len = rem;
+                    }
+                    break;
+                }
+                let h = [
+                    data[pos],
+                    data[pos + 1],
+                    data[pos + 2],
+                    data[pos + 3],
+                    data[pos + 4],
+                ];
+                if !is_tls_record_header(&h) {
+                    break;
+                }
+                pos += 5;
+                h
+            };
+
+            if !is_tls_record_header(&header) {
+                break;
+            }
+            let rec_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            let is_app = header[..3] == *APPLICATION_DATA;
+            self.tls_record_remaining = rec_len;
+            self.tls_record_is_app_data = is_app;
+        }
+        None
     }
 
     fn finish_tls_padding(&mut self, data: &[u8], prefix_len: usize) -> Output {
@@ -245,6 +293,19 @@ fn random(bound: usize) -> usize {
     // Padding length only hides sizes; a failed draw just means minimal padding.
     let _ = aws_lc_rs::rand::fill(&mut bytes);
     u32::from_ne_bytes(bytes) as usize % bound
+}
+
+fn is_tls_record_header(h: &[u8; 5]) -> bool {
+    matches!(h[0], 0x14..=0x17) && h[1] == 0x03 && h[2] <= 0x04
+}
+
+fn is_tls_header_prefix(prefix: &[u8]) -> bool {
+    match prefix.len() {
+        1 => matches!(prefix[0], 0x14..=0x17),
+        2 => matches!(prefix[0], 0x14..=0x17) && prefix[1] == 0x03,
+        3 | 4 => matches!(prefix[0], 0x14..=0x17) && prefix[1] == 0x03 && prefix[2] <= 0x04,
+        _ => false,
+    }
 }
 
 /// Length of the longest prefix consisting of complete `0x17 0x03 0x03` TLS records.
@@ -569,5 +630,43 @@ mod tests {
         assert!(part2.switch_to_direct);
         assert_eq!(part2.raw_tail_start, 22);
         assert!(encoder.finished());
+    }
+
+    #[test]
+    fn split_non_appdata_tls_record_does_not_falsely_trigger_direct() {
+        let user = Uuid::from_u128(7);
+        let mut encoder = Encoder::new(user, true);
+        let _ = encoder.encode(&server_hello(0x1301, true));
+        // A 12-byte Handshake record (0x16 0x03 0x03) split across two writes.
+        // The second write starts with bytes 0x17 0x03 0x03 0x00 0x02 inside the handshake body.
+        let mut hs_part1 = vec![0x16, 0x03, 0x03, 0x00, 0x0c];
+        hs_part1.extend_from_slice(&[0xaa; 5]);
+        let hs_part2 = vec![0x17, 0x03, 0x03, 0x00, 0x02, 0xbb, 0xcc];
+        let out1 = encoder.encode(&hs_part1);
+        assert!(!out1.switch_to_direct);
+        let out2 = encoder.encode(&hs_part2);
+        assert!(
+            !out2.switch_to_direct,
+            "bytes inside a split handshake record must not trigger direct copy"
+        );
+        // Now a real Application Data record switches to direct.
+        let app = application_data(16);
+        let out3 = encoder.encode(&app);
+        assert!(out3.switch_to_direct);
+        assert_eq!(out3.raw_tail_start, app.len());
+    }
+
+    #[test]
+    fn split_tls_record_header_across_writes_switches_to_direct() {
+        let user = Uuid::from_u128(8);
+        let mut encoder = Encoder::new(user, true);
+        let _ = encoder.encode(&server_hello(0x1301, true));
+        let app = application_data(10);
+        // Split the 5-byte TLS record header across two writes (2 bytes + rest).
+        let out1 = encoder.encode(&app[..2]);
+        assert!(!out1.switch_to_direct);
+        let out2 = encoder.encode(&app[2..]);
+        assert!(out2.switch_to_direct);
+        assert_eq!(out2.raw_tail_start, app.len() - 2);
     }
 }

@@ -1034,6 +1034,19 @@ impl HeaderCustomUdp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Seals `plain` into `buf` for `peer`. Drops the packet and returns `Ok(0)`
+    /// if the evaluated header plus payload exceeds `buf.len()`, never writing or
+    /// returning more bytes than `buf.len()`.
+    pub fn seal_into(&self, peer: SocketAddr, plain: &[u8], buf: &mut [u8]) -> Result<usize> {
+        let sealed = self.seal_at(peer, plain, Instant::now())?;
+        if sealed.wire.len() > buf.len() {
+            return Ok(0);
+        }
+        let n = sealed.wire.len();
+        buf[..n].copy_from_slice(&sealed.wire);
+        Ok(n)
+    }
+
     /// The datagram for `plain` to `peer`. A standalone client's handshake
     /// request is dropped here: use [`Self::seal_datagrams`].
     pub fn seal(&self, peer: SocketAddr, plain: &[u8]) -> Result<Vec<u8>> {
@@ -1095,6 +1108,13 @@ impl HeaderCustomUdp {
         ensure!(
             header.len() == self.send_len,
             "header-custom udp header size mismatch"
+        );
+        ensure!(
+            header
+                .len()
+                .checked_add(plain.len())
+                .is_some_and(|n| n <= usize::from(u16::MAX)),
+            "header-custom udp packet too large"
         );
         inner.state.set(&key, &ctx.vars, now);
         drop(inner);
@@ -3276,5 +3296,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn header_custom_udp_drops_packets_exceeding_buf_len() {
+        let cfg = serde_json::json!({
+            "client": [{"type": "hex", "packet": "deadbeef"}],
+            "server": [{"type": "hex", "packet": "cafebabe"}]
+        });
+        let hc = custom_udp(cfg, true);
+        let mut buf = [0xaa_u8; 8];
+        // Header (4 bytes) + payload (4 bytes) == buf.len() (8) -> fits.
+        let n = hc.seal_into(peer(1), b"1234", &mut buf).unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(&buf[..n], b"\xde\xad\xbe\xef1234");
+
+        // Header (4 bytes) + payload (5 bytes) > buf.len() (8) -> dropped, returns 0, never exceeds buf.len().
+        buf.fill(0x55);
+        let n = hc.seal_into(peer(1), b"12345", &mut buf).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(buf, [0x55_u8; 8]);
+
+        // Oversized UDP datagram (> u16::MAX) is rejected by seal().
+        let huge = vec![0u8; usize::from(u16::MAX)];
+        assert!(hc.seal(peer(1), &huge).is_err());
     }
 }

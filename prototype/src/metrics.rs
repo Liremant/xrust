@@ -89,15 +89,38 @@ impl MetricsRegistry {
     pub fn inbound_counters(&self, inbound: &str, transport: &'static str) -> Arc<InboundCounters> {
         let inbound = crate::state::display_tag(inbound);
         let key = (inbound.to_owned(), transport);
-        if let Some(existing) = self.inbounds.read().unwrap().get(&key) {
+        if let Some(existing) = self
+            .inbounds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return existing.clone();
         }
         self.inbounds
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(key)
             .or_insert_with(|| Arc::new(InboundCounters::default()))
             .clone()
+    }
+
+    /// Removes all metric series registered for `inbound` (e.g. when a dynamic
+    /// inbound is removed).
+    pub fn remove_inbound(&self, inbound: &str) {
+        let inbound = crate::state::display_tag(inbound);
+        self.inbounds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(tag, _), _| tag != inbound);
+    }
+
+    /// Retains only inbound metric series whose tag is in `active_tags`.
+    pub fn prune_inbounds(&self, active_tags: &std::collections::HashSet<&str>) {
+        self.inbounds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(tag, _), _| active_tags.contains(tag.as_str()));
     }
 
     /// Records a newly accepted connection and returns an RAII guard that decrements
@@ -176,7 +199,7 @@ impl MetricsRegistry {
         let mut out = String::with_capacity(1024);
 
         let snapshot: Vec<(String, &'static str, i64, u64)> = {
-            let guard = self.inbounds.read().unwrap();
+            let guard = self.inbounds.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
                 .map(|((inbound, transport), c)| {
@@ -548,5 +571,25 @@ mod tests {
             drained,
             "drain should return true once active connections reach 0"
         );
+    }
+
+    #[test]
+    fn remove_and_prune_inbounds_drop_stale_series() {
+        let reg = MetricsRegistry::new();
+        let _ = reg.inbound_counters("in-a", "raw");
+        let _ = reg.inbound_counters("in-b", "tls");
+        let _ = reg.inbound_counters("in-c", "reality");
+
+        reg.remove_inbound("in-b");
+        let rendered = reg.render();
+        assert!(rendered.contains("inbound=\"in-a\""));
+        assert!(!rendered.contains("inbound=\"in-b\""));
+        assert!(rendered.contains("inbound=\"in-c\""));
+
+        let active: std::collections::HashSet<&str> = ["in-c"].into_iter().collect();
+        reg.prune_inbounds(&active);
+        let rendered2 = reg.render();
+        assert!(!rendered2.contains("inbound=\"in-a\""));
+        assert!(rendered2.contains("inbound=\"in-c\""));
     }
 }
