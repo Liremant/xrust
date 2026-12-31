@@ -145,17 +145,9 @@ pub(crate) async fn relay_with_config(
             let brutal_done = Arc::clone(&brutal_done);
             let close = close_for_handler.clone();
             async move {
-                let _ = serve_stream_io(
-                    stream,
-                    None,
-                    &ctx,
-                    &first,
-                    brutal,
-                    fd,
-                    &brutal_done,
-                    &close,
-                )
-                .await;
+                let _ =
+                    serve_stream_io(stream, None, &ctx, &first, brutal, fd, &brutal_done, &close)
+                        .await;
             }
         };
         if preface.padding {

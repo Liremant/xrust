@@ -3008,7 +3008,10 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
         let reverse_tag = match client.reverse {
             Some(rev) => {
                 let tag = rev.tag.trim().to_owned();
-                ensure!(!tag.is_empty(), "VLESS client reverse.tag must not be empty");
+                ensure!(
+                    !tag.is_empty(),
+                    "VLESS client reverse.tag must not be empty"
+                );
                 Some(tag)
             }
             None => None,
@@ -3139,12 +3142,10 @@ fn register_vless_reverse_portals(
             if let Some(tag) = &user.reverse_tag
                 && !reverse_portals.iter().any(|portal| portal.tag() == tag)
             {
-                reverse_portals.push(crate::reverse::Portal::new(
-                    crate::reverse::PortalConfig {
-                        tag: tag.clone(),
-                        domain: format!("{tag}.vless-reverse.internal"),
-                    },
-                )?);
+                reverse_portals.push(crate::reverse::Portal::new(crate::reverse::PortalConfig {
+                    tag: tag.clone(),
+                    domain: format!("{tag}.vless-reverse.internal"),
+                })?);
             }
         }
     }
