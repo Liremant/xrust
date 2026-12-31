@@ -1289,12 +1289,7 @@ impl Meter {
             let mut handles: Handles = Default::default();
             let inbound_tag = display_tag(inner.inbound());
             if inbound_on && !inbound_tag.is_empty() {
-                handles[0] = Some(traffic_counter(
-                    registry,
-                    "inbound",
-                    inbound_tag,
-                    direction,
-                ));
+                handles[0] = Some(traffic_counter(registry, "inbound", inbound_tag, direction));
             }
             if outbound_on && let Some(tag) = inner.outbound() {
                 handles[1] = Some(traffic_counter(registry, "outbound", tag, direction));
@@ -1981,14 +1976,32 @@ mod tests {
     #[test]
     fn untagged_inbound_does_not_register_empty_inbound_counter() {
         let stats = Arc::new(Traffic::default());
-        let meter = Meter::new(stats.clone(), "", Some("direct"), "u@test", ip("198.51.100.3"));
+        let meter = Meter::new(
+            stats.clone(),
+            "",
+            Some("direct"),
+            "u@test",
+            ip("198.51.100.3"),
+        );
         meter.add(42, true);
         meter.add(84, false);
 
-        assert!(stats.counters.get("inbound>>>>>>traffic>>>uplink").is_none());
-        assert!(stats.counters.get("inbound>>>>>>traffic>>>downlink").is_none());
+        assert!(
+            stats
+                .counters
+                .get("inbound>>>>>>traffic>>>uplink")
+                .is_none()
+        );
+        assert!(
+            stats
+                .counters
+                .get("inbound>>>>>>traffic>>>downlink")
+                .is_none()
+        );
         assert_eq!(
-            stats.counters.read_traffic("user", "u@test", "uplink", false),
+            stats
+                .counters
+                .read_traffic("user", "u@test", "uplink", false),
             Some(42)
         );
     }

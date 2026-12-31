@@ -242,10 +242,7 @@ impl PostHandshake {
         let cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         let key = (name.to_ascii_lowercase(), class);
         let slot = cells.get(&key)?;
-        slot.ready
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        slot.ready.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn slot(&self, name: &str, class: u8) -> Arc<PostHandshakeSlot> {

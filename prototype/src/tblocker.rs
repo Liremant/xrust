@@ -385,7 +385,12 @@ impl BanRegistry {
 
 fn cancel_user_sessions(state: &State, email: &str, id: Uuid) {
     let key = (!id.is_nil()).then(|| crate::state::user_key(id));
-    for users in state.inbounds.read().unwrap_or_else(|e| e.into_inner()).values() {
+    for users in state
+        .inbounds
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+    {
         let users = users.read().unwrap_or_else(|e| e.into_inner());
         for (uid, user) in users.iter() {
             if (!email.is_empty() && user.email == email) || key.is_some_and(|k| k == *uid) {
@@ -393,7 +398,12 @@ fn cancel_user_sessions(state: &State, email: &str, id: Uuid) {
             }
         }
     }
-    for users in state.shadowsocks.read().unwrap_or_else(|e| e.into_inner()).values() {
+    for users in state
+        .shadowsocks
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+    {
         let users = users.read().unwrap_or_else(|e| e.into_inner());
         for client in users.values() {
             if !email.is_empty() && client.user.email == email {
@@ -401,7 +411,12 @@ fn cancel_user_sessions(state: &State, email: &str, id: Uuid) {
             }
         }
     }
-    for users in state.hysteria.read().unwrap_or_else(|e| e.into_inner()).values() {
+    for users in state
+        .hysteria
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+    {
         let users = users.read().unwrap_or_else(|e| e.into_inner());
         for client in users.values() {
             if !email.is_empty() && client.user.email == email {

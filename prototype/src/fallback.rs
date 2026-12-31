@@ -103,7 +103,15 @@ fn http_path(head: &[u8]) -> &[u8] {
     let method = &head[..space];
     if !matches!(
         method,
-        b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT" | b"TRACE"
+        b"GET"
+            | b"POST"
+            | b"HEAD"
+            | b"PUT"
+            | b"DELETE"
+            | b"OPTIONS"
+            | b"PATCH"
+            | b"CONNECT"
+            | b"TRACE"
     ) {
         return b"";
     }

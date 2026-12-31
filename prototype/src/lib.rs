@@ -1648,7 +1648,10 @@ impl RealitySite<'_> {
                 self.peer, self.target
             ),
         );
-        Err(error.context(format!("failed to dial to fallback target {:?}", self.target)))
+        Err(error.context(format!(
+            "failed to dial to fallback target {:?}",
+            self.target
+        )))
     }
 
     async fn connect(&self) -> Result<RealityConnection> {

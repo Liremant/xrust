@@ -3264,14 +3264,14 @@ impl StatsService for Api {
                 let Some(rest) = name.strip_prefix("user>>>") else {
                     return;
                 };
-                let (email, is_uplink) = if let Some(email) = rest.strip_suffix(">>>traffic>>>uplink")
-                {
-                    (email, true)
-                } else if let Some(email) = rest.strip_suffix(">>>traffic>>>downlink") {
-                    (email, false)
-                } else {
-                    return;
-                };
+                let (email, is_uplink) =
+                    if let Some(email) = rest.strip_suffix(">>>traffic>>>uplink") {
+                        (email, true)
+                    } else if let Some(email) = rest.strip_suffix(">>>traffic>>>downlink") {
+                        (email, false)
+                    } else {
+                        return;
+                    };
                 if email.is_empty() || users.contains_key(email) {
                     return;
                 }

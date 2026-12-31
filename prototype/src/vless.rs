@@ -17,10 +17,12 @@ pub const VERSION: u8 = 0;
 pub fn parse_uuid(input: &str) -> Result<uuid::Uuid> {
     if let Some((prefix, suffix)) = input.rsplit_once(':') {
         if suffix.len() == 4 {
-            let b0 = u8::from_str_radix(&suffix[0..2], 16)
-                .map_err(|_| anyhow::anyhow!("invalid UUID route suffix: expected four hex digits"))?;
-            let b1 = u8::from_str_radix(&suffix[2..4], 16)
-                .map_err(|_| anyhow::anyhow!("invalid UUID route suffix: expected four hex digits"))?;
+            let b0 = u8::from_str_radix(&suffix[0..2], 16).map_err(|_| {
+                anyhow::anyhow!("invalid UUID route suffix: expected four hex digits")
+            })?;
+            let b1 = u8::from_str_radix(&suffix[2..4], 16).map_err(|_| {
+                anyhow::anyhow!("invalid UUID route suffix: expected four hex digits")
+            })?;
             let base = uuid::Uuid::parse_str(prefix)?;
             let mut bytes = *base.as_bytes();
             bytes[6] = b0;

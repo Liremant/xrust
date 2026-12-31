@@ -2257,9 +2257,7 @@ fn seal_legacy_reply(
         "Shadowsocks UDP packet too large"
     );
     wire.clear();
-    wire.reserve(
-        (SALT_SIZE + 1 + 1 + 255 + 2 + reply.data.len() + TAG_SIZE).min(MAX_UDP_PACKET),
-    );
+    wire.reserve((SALT_SIZE + 1 + 1 + 255 + 2 + reply.data.len() + TAG_SIZE).min(MAX_UDP_PACKET));
     wire.extend_from_slice(salt);
     put_socks_target(wire, &reply.target)?;
     ensure!(

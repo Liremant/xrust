@@ -330,7 +330,13 @@ fn parse_http_url(raw: &str) -> Result<(bool, String, u16, String, String)> {
 impl GlobalBan {
     pub fn compile(config: GlobalBanConfig) -> Result<Self> {
         let (https, host, port, host_header, path_template) = parse_http_url(&config.url)?;
-        let method = match config.method.as_deref().unwrap_or("POST").to_ascii_uppercase().as_str() {
+        let method = match config
+            .method
+            .as_deref()
+            .unwrap_or("POST")
+            .to_ascii_uppercase()
+            .as_str()
+        {
             "POST" => "POST".to_owned(),
             "PUT" => "PUT".to_owned(),
             "PATCH" => "PATCH".to_owned(),
@@ -364,7 +370,11 @@ impl GlobalBan {
             token: config.token,
             headers,
             body_template: config.body,
-            dedup: Duration::from_secs(config.deduplication.unwrap_or(DEFAULT_GLOBAL_BAN_DEDUP_SECS)),
+            dedup: Duration::from_secs(
+                config
+                    .deduplication
+                    .unwrap_or(DEFAULT_GLOBAL_BAN_DEDUP_SECS),
+            ),
             seen: Mutex::new(HashMap::new()),
             slots: Arc::new(Semaphore::new(64)),
             last_sweep: Mutex::new(None),
@@ -428,7 +438,10 @@ impl GlobalBan {
 
     pub fn fire(&self, flow: Flow<'_>, ban_duration_sec: u64) {
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-            crate::log::warn("app/webhook", "globalBan request dropped: too many in flight");
+            crate::log::warn(
+                "app/webhook",
+                "globalBan request dropped: too many in flight",
+            );
             return;
         };
         let uuid_str = if flow.id.is_nil() {
@@ -627,7 +640,10 @@ mod tests {
         assert!(!gb_http.https);
         assert_eq!(gb_http.port, 8080);
         assert_eq!(gb_http.method, "POST");
-        assert_eq!(gb_http.dedup, Duration::from_secs(DEFAULT_GLOBAL_BAN_DEDUP_SECS));
+        assert_eq!(
+            gb_http.dedup,
+            Duration::from_secs(DEFAULT_GLOBAL_BAN_DEDUP_SECS)
+        );
 
         // Invalid URL schemes
         for bad_url in [
@@ -704,12 +720,15 @@ mod tests {
     #[test]
     fn global_ban_template_substitution_sanitizes_url_and_json() {
         let gb = GlobalBan::compile(GlobalBanConfig {
-            url: "https://panel.example.com/api/users/{uuid}/ban?email={email}&ip={ip}&d={duration}"
-                .into(),
+            url:
+                "https://panel.example.com/api/users/{uuid}/ban?email={email}&ip={ip}&d={duration}"
+                    .into(),
             token: None,
             headers: None,
             method: None,
-            body: Some(r#"{"email":"{email}","uuid":"{uuid}","ip":"{ip}","dur":{duration}}"#.into()),
+            body: Some(
+                r#"{"email":"{email}","uuid":"{uuid}","ip":"{ip}","dur":{duration}}"#.into(),
+            ),
             deduplication: None,
         })
         .unwrap();
@@ -757,7 +776,10 @@ mod tests {
         );
         let parsed_default: serde_json::Value = serde_json::from_str(&default_body).unwrap();
         assert_eq!(parsed_default["email"], "alice@example.com");
-        assert_eq!(parsed_default["uuid"], "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(
+            parsed_default["uuid"],
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
         assert_eq!(parsed_default["ip"], "198.51.100.7");
         assert_eq!(parsed_default["banScope"], "global");
         assert_eq!(parsed_default["banDurationSec"], 900);

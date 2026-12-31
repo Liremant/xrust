@@ -540,7 +540,9 @@ async fn connect_proxy(
                 && tls.negotiated_key_exchange_group()
                     != Some(rustls::crypto::kx::NamedGroup::X25519MLKEM768)
             {
-                bail!("outbound requires X25519MLKEM768 key exchange, but peer negotiated a classical group");
+                bail!(
+                    "outbound requires X25519MLKEM768 key exchange, but peer negotiated a classical group"
+                );
             }
             Box::new(tls)
         }
@@ -4918,7 +4920,10 @@ mod send_through_tests {
             "streamSettings": {"network": "raw", "security": "none"}
         }))
         .unwrap();
-        assert!(matches!(Egress::compile(vless_flat).unwrap(), Egress::Vless(_)));
+        assert!(matches!(
+            Egress::compile(vless_flat).unwrap(),
+            Egress::Vless(_)
+        ));
 
         let vless_vnext: Outbound = serde_json::from_value(json!({
             "tag": "vless-vnext",
@@ -4933,7 +4938,10 @@ mod send_through_tests {
             "streamSettings": {"network": "raw", "security": "none"}
         }))
         .unwrap();
-        assert!(matches!(Egress::compile(vless_vnext).unwrap(), Egress::Vless(_)));
+        assert!(matches!(
+            Egress::compile(vless_vnext).unwrap(),
+            Egress::Vless(_)
+        ));
 
         // Shadowsocks flat & legacy servers
         let ss_flat: Outbound = serde_json::from_value(json!({
@@ -4947,7 +4955,10 @@ mod send_through_tests {
             }
         }))
         .unwrap();
-        assert!(matches!(Egress::compile(ss_flat).unwrap(), Egress::Shadowsocks(_)));
+        assert!(matches!(
+            Egress::compile(ss_flat).unwrap(),
+            Egress::Shadowsocks(_)
+        ));
 
         let ss_servers: Outbound = serde_json::from_value(json!({
             "tag": "ss-servers",
@@ -4962,7 +4973,10 @@ mod send_through_tests {
             }
         }))
         .unwrap();
-        assert!(matches!(Egress::compile(ss_servers).unwrap(), Egress::Shadowsocks(_)));
+        assert!(matches!(
+            Egress::compile(ss_servers).unwrap(),
+            Egress::Shadowsocks(_)
+        ));
 
         // SOCKS flat & legacy servers
         let socks_flat: Outbound = serde_json::from_value(json!({
@@ -4971,7 +4985,10 @@ mod send_through_tests {
             "settings": {"address": "127.0.0.1", "port": 1080, "user": "u", "pass": "p"}
         }))
         .unwrap();
-        assert!(matches!(Egress::compile(socks_flat).unwrap(), Egress::Socks(_)));
+        assert!(matches!(
+            Egress::compile(socks_flat).unwrap(),
+            Egress::Socks(_)
+        ));
 
         let socks_servers: Outbound = serde_json::from_value(json!({
             "tag": "socks-servers",
@@ -4979,7 +4996,10 @@ mod send_through_tests {
             "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}
         }))
         .unwrap();
-        assert!(matches!(Egress::compile(socks_servers).unwrap(), Egress::Socks(_)));
+        assert!(matches!(
+            Egress::compile(socks_servers).unwrap(),
+            Egress::Socks(_)
+        ));
 
         // HTTP flat & legacy servers
         let http_flat: Outbound = serde_json::from_value(json!({
@@ -4988,7 +5008,10 @@ mod send_through_tests {
             "settings": {"address": "127.0.0.1", "port": 8080, "user": "u", "pass": "p"}
         }))
         .unwrap();
-        assert!(matches!(Egress::compile(http_flat).unwrap(), Egress::Http(_)));
+        assert!(matches!(
+            Egress::compile(http_flat).unwrap(),
+            Egress::Http(_)
+        ));
 
         let http_servers: Outbound = serde_json::from_value(json!({
             "tag": "http-servers",
@@ -4996,7 +5019,10 @@ mod send_through_tests {
             "settings": {"servers": [{"address": "127.0.0.1", "port": 8080}]}
         }))
         .unwrap();
-        assert!(matches!(Egress::compile(http_servers).unwrap(), Egress::Http(_)));
+        assert!(matches!(
+            Egress::compile(http_servers).unwrap(),
+            Egress::Http(_)
+        ));
     }
 
     #[test]
@@ -5071,7 +5097,10 @@ mod send_through_tests {
                 "streamSettings": {"network": "raw", "security": "none"}
             }))
             .unwrap();
-            assert!(Egress::compile(bad).is_err(), "expected error for {bad_field}");
+            assert!(
+                Egress::compile(bad).is_err(),
+                "expected error for {bad_field}"
+            );
         }
     }
 }

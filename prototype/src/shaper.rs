@@ -45,7 +45,11 @@ impl SpeedRedisConfig {
 
     pub fn effective_ttl_sec(&self) -> u64 {
         self.ttl_sec
-            .unwrap_or_else(|| (self.effective_sync_interval_ms() * 3).div_ceil(1000).max(4))
+            .unwrap_or_else(|| {
+                (self.effective_sync_interval_ms() * 3)
+                    .div_ceil(1000)
+                    .max(4)
+            })
             .max(1)
     }
 

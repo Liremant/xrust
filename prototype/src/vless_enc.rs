@@ -471,7 +471,10 @@ impl ClientInstance {
                 let st = self.state.read().unwrap();
                 let now_mono = Instant::now();
                 let now_wall = SystemTime::now();
-                if st.expire.is_some_and(|exp| exp.is_valid(now_mono, now_wall)) {
+                if st
+                    .expire
+                    .is_some_and(|exp| exp.is_valid(now_mono, now_wall))
+                {
                     Some((st.pfs_key.clone(), st.ticket))
                 } else {
                     None
@@ -1548,7 +1551,8 @@ mod tests {
         for i in 0..(MAX_SERVER_SESSIONS + 64) {
             let mut ticket = [0u8; 16];
             ticket[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            let expire = TicketExpiry::from_clocks(now, now_wall, Duration::from_secs(600 + i as u64));
+            let expire =
+                TicketExpiry::from_clocks(now, now_wall, Duration::from_secs(600 + i as u64));
             server.store_session(ticket, vec![0u8; 64], now, now_wall, expire);
         }
         assert!(server.sessions.read().unwrap().len() <= MAX_SERVER_SESSIONS);
@@ -1583,7 +1587,10 @@ mod tests {
         let wall = SystemTime::now();
         let exp = TicketExpiry::from_clocks(mono, wall, Duration::from_secs(60));
         assert!(exp.is_valid(mono, wall));
-        assert!(exp.is_valid(mono + Duration::from_secs(30), wall + Duration::from_secs(30)));
+        assert!(exp.is_valid(
+            mono + Duration::from_secs(30),
+            wall + Duration::from_secs(30)
+        ));
         // Monotonic clock paused (e.g., system suspend), wall clock advanced past TTL.
         assert!(!exp.is_valid(mono, wall + Duration::from_secs(60)));
         assert!(!exp.is_valid(mono, wall + Duration::from_secs(120)));

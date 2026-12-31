@@ -369,10 +369,7 @@ impl Inbound {
             !certificates.is_empty(),
             "expected at least one inbound TLS certificate"
         );
-        let certificates = Certificates::new(
-            certificates,
-            stream.tls_settings.reject_unknown_sni,
-        )?;
+        let certificates = Certificates::new(certificates, stream.tls_settings.reject_unknown_sni)?;
         let listen =
             crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
                 .context("invalid Hysteria listen address")?;
@@ -2233,11 +2230,10 @@ mod tests {
             keep_alive: 0,
             streams: 1024,
         };
-        let transport = inbound.quic.transport(
-            &defaults,
-            inbound.congestion,
-            Arc::new(AtomicU64::new(0)),
-        )?;
+        let transport =
+            inbound
+                .quic
+                .transport(&defaults, inbound.congestion, Arc::new(AtomicU64::new(0)))?;
         let _server_cfg = quic::server_config(inbound.certificates.clone(), b"h3", transport)?;
 
         let resolved_a = inbound

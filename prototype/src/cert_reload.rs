@@ -62,7 +62,10 @@ impl ReloadableTlsAcceptor {
 
     /// Returns the currently active `ServerConfig` for a new TLS handshake.
     pub fn current(&self) -> Arc<ServerConfig> {
-        self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Immediately reloads the certificate and key from disk.
@@ -77,13 +80,19 @@ impl ReloadableTlsAcceptor {
         match (reloader.builder)() {
             Ok(next) => {
                 *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
-                *reloader.last_mtimes.lock().unwrap_or_else(|e| e.into_inner()) = mtimes;
+                *reloader
+                    .last_mtimes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = mtimes;
                 Ok(())
             }
             Err(error) => {
                 // Remember the files that failed, so the periodic check does not
                 // repeat the warning until they change again.
-                *reloader.last_mtimes.lock().unwrap_or_else(|e| e.into_inner()) = mtimes;
+                *reloader
+                    .last_mtimes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = mtimes;
                 let display_path = reloader
                     .paths
                     .first()

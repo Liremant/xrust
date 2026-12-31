@@ -1298,7 +1298,10 @@ Host: localhost\nfirst_name=John";
         for padded_len in 13u16..=16 {
             let mut turn = utp_pkt(4, 0, 0, &[]);
             turn[2..4].copy_from_slice(&padded_len.to_be_bytes());
-            assert!(!utp(&turn), "TURN ChannelData len {padded_len} must not match uTP");
+            assert!(
+                !utp(&turn),
+                "TURN ChannelData len {padded_len} must not match uTP"
+            );
         }
         // Generic 20-byte binary packet with zeroed wnd_size must not match uTP ST_SYN.
         let mut zero_wnd = utp_pkt(4, 0, 0, &[]);

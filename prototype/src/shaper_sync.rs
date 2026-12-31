@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -279,7 +281,9 @@ impl RedisConn {
         if let Some(password) = parsed.password.as_deref() {
             let mut cmd = Vec::with_capacity(64);
             match parsed.username.as_deref() {
-                Some(user) => encode_command(&mut cmd, &[b"AUTH", user.as_bytes(), password.as_bytes()]),
+                Some(user) => {
+                    encode_command(&mut cmd, &[b"AUTH", user.as_bytes(), password.as_bytes()])
+                }
                 None => encode_command(&mut cmd, &[b"AUTH", password.as_bytes()]),
             }
             conn.write_all_flush(&cmd).await?;
@@ -394,7 +398,10 @@ fn parse_peer_entry(raw: &[u8], now_ms: u64, ttl_ms: u64) -> Option<(u64, u64)> 
 ///
 /// Reacts dynamically to policy reloads (`SpeedScope::Local` <-> `SpeedScope::Global`)
 /// and exits cleanly when `shutdown` is signalled.
-pub async fn run_sync_loop(shaper: Arc<UserShaper>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+pub async fn run_sync_loop(
+    shaper: Arc<UserShaper>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
     let mut config_rx = shaper.subscribe_sync_config();
     loop {
         if *shutdown.borrow() {
@@ -683,7 +690,10 @@ mod tests {
         assert_eq!(compute_proportional_limit(0, 1_000_000, &[5_000_000]), 0);
 
         // Single node gets 100%.
-        assert_eq!(compute_proportional_limit(cap_100m, 10_000_000, &[]), cap_100m);
+        assert_eq!(
+            compute_proportional_limit(cap_100m, 10_000_000, &[]),
+            cap_100m
+        );
 
         // No contention (sum <= cap) gets 100%.
         assert_eq!(
