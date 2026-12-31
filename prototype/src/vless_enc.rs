@@ -8,7 +8,33 @@ use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+/// 0-RTT ticket expiry tracked against both monotonic and wall clocks so
+/// system sleep/suspend (which may pause `Instant`) cannot extend a ticket
+/// past its wall-clock lifetime.
+#[derive(Clone, Copy, Debug)]
+struct TicketExpiry {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl TicketExpiry {
+    fn from_now(ttl: Duration) -> Self {
+        Self::from_clocks(Instant::now(), SystemTime::now(), ttl)
+    }
+
+    fn from_clocks(now_mono: Instant, now_wall: SystemTime, ttl: Duration) -> Self {
+        Self {
+            monotonic: now_mono + ttl,
+            wall: now_wall + ttl,
+        }
+    }
+
+    fn is_valid(&self, now_mono: Instant, now_wall: SystemTime) -> bool {
+        now_mono < self.monotonic && now_wall < self.wall
+    }
+}
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -276,7 +302,7 @@ enum ClientRelayKey {
 }
 
 struct ClientTicketState {
-    expire: Option<Instant>,
+    expire: Option<TicketExpiry>,
     pfs_key: Vec<u8>,
     ticket: [u8; 16],
 }
@@ -443,7 +469,9 @@ impl ClientInstance {
         if self.seconds > 0 {
             let cached = {
                 let st = self.state.read().unwrap();
-                if st.expire.is_some_and(|exp| Instant::now() < exp) {
+                let now_mono = Instant::now();
+                let now_wall = SystemTime::now();
+                if st.expire.is_some_and(|exp| exp.is_valid(now_mono, now_wall)) {
                     Some((st.pfs_key.clone(), st.ticket))
                 } else {
                     None
@@ -581,7 +609,7 @@ impl ClientInstance {
 
         if self.seconds > 0 && ticket_seconds > 0 {
             let mut st = self.state.write().unwrap();
-            st.expire = Some(Instant::now() + Duration::from_secs(ticket_seconds));
+            st.expire = Some(TicketExpiry::from_now(Duration::from_secs(ticket_seconds)));
             st.pfs_key = pfs_key;
             st.ticket = ticket;
         }
@@ -675,15 +703,15 @@ async fn send_ticket_noise<S: AsyncWrite + Unpin>(conn: &mut S) {
 
 struct ServerSession {
     pfs_key: Vec<u8>,
-    expire: Instant,
+    expire: TicketExpiry,
     seen_nfs_keys: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
 }
 
 impl ServerSession {
     /// A session that can still be resumed. A full one counts as expired, so the
     /// client is told to drop its ticket instead of having the connection cut.
-    fn is_resumable(&self, now: Instant) -> bool {
-        now < self.expire
+    fn is_resumable(&self, now_mono: Instant, now_wall: SystemTime) -> bool {
+        self.expire.is_valid(now_mono, now_wall)
             && self.seen_nfs_keys.lock().unwrap().len() < MAX_SEEN_NFS_KEYS_PER_SESSION
     }
 
@@ -715,16 +743,23 @@ pub struct ServerInstance {
 }
 
 impl ServerInstance {
-    fn store_session(&self, ticket: [u8; 16], pfs_key: Vec<u8>, now: Instant, expire: Instant) {
+    fn store_session(
+        &self,
+        ticket: [u8; 16],
+        pfs_key: Vec<u8>,
+        now_mono: Instant,
+        now_wall: SystemTime,
+        expire: TicketExpiry,
+    ) {
         let mut map = self.sessions.write().unwrap();
         if map.len() >= 2048 && map.len() % 1024 == 0 || map.len() >= MAX_SERVER_SESSIONS {
-            map.retain(|_, s| now < s.expire);
+            map.retain(|_, s| s.expire.is_valid(now_mono, now_wall));
         }
         if map.len() >= MAX_SERVER_SESSIONS {
             // Drop the oldest sixteenth at once rather than scanning per handshake.
-            let mut expiries: Vec<Instant> = map.values().map(|s| s.expire).collect();
+            let mut expiries: Vec<Instant> = map.values().map(|s| s.expire.monotonic).collect();
             let cut = *expiries.select_nth_unstable(MAX_SERVER_SESSIONS / 16).1;
-            map.retain(|_, s| s.expire > cut);
+            map.retain(|_, s| s.expire.monotonic > cut);
         }
         map.insert(
             ticket,
@@ -920,9 +955,12 @@ impl ServerInstance {
             ticket.copy_from_slice(ticket_plain);
 
             let session = {
-                let now = Instant::now();
+                let now_mono = Instant::now();
+                let now_wall = SystemTime::now();
                 let map = self.sessions.read().unwrap();
-                map.get(&ticket).filter(|s| s.is_resumable(now)).cloned()
+                map.get(&ticket)
+                    .filter(|s| s.is_resumable(now_mono, now_wall))
+                    .cloned()
             };
             let Some(session) = session else {
                 send_ticket_noise(&mut conn).await;
@@ -1032,9 +1070,14 @@ impl ServerInstance {
         let sec_u16 = (seconds.clamp(0, u16::MAX as i64)) as u16;
         ticket[..2].copy_from_slice(&sec_u16.to_be_bytes());
         if seconds > 0 {
-            let now = Instant::now();
-            let expire = now + Duration::from_secs(seconds as u64 + 120);
-            self.store_session(ticket, pfs_key, now, expire);
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
+            let expire = TicketExpiry::from_clocks(
+                now_mono,
+                now_wall,
+                Duration::from_secs(seconds as u64 + 120),
+            );
+            self.store_session(ticket, pfs_key, now_mono, now_wall, expire);
         }
 
         let pfs_kex_len = 1088 + 32 + 16;
@@ -1342,7 +1385,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                             if let Some(client) = self.client_0rtt.take() {
                                 let mut st = client.state.write().unwrap();
                                 if self.united_key.starts_with(&st.pfs_key) {
-                                    st.expire = Some(Instant::now());
+                                    st.expire = None;
                                 }
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -1501,17 +1544,18 @@ mod tests {
         );
         let server = ServerInstance::parse(&dec_str).unwrap().unwrap();
         let now = Instant::now();
+        let now_wall = SystemTime::now();
         for i in 0..(MAX_SERVER_SESSIONS + 64) {
             let mut ticket = [0u8; 16];
             ticket[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            let expire = now + Duration::from_secs(600 + i as u64);
-            server.store_session(ticket, vec![0u8; 64], now, expire);
+            let expire = TicketExpiry::from_clocks(now, now_wall, Duration::from_secs(600 + i as u64));
+            server.store_session(ticket, vec![0u8; 64], now, now_wall, expire);
         }
         assert!(server.sessions.read().unwrap().len() <= MAX_SERVER_SESSIONS);
 
         let session = ServerSession {
             pfs_key: vec![0u8; 64],
-            expire: now + Duration::from_secs(600),
+            expire: TicketExpiry::from_clocks(now, now_wall, Duration::from_secs(600)),
             seen_nfs_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
         };
         for i in 0..MAX_SEEN_NFS_KEYS_PER_SESSION {
@@ -1522,7 +1566,7 @@ mod tests {
         // Replay is rejected.
         assert!(session.record_nfs_key([0u8; 32]).is_err());
         // A full session is no longer offered for resumption.
-        assert!(!session.is_resumable(now));
+        assert!(!session.is_resumable(now, now_wall));
         // Beyond cap is rejected.
         let mut extra = [0u8; 32];
         extra[..8].copy_from_slice(&(MAX_SEEN_NFS_KEYS_PER_SESSION as u64).to_be_bytes());
@@ -1531,5 +1575,19 @@ mod tests {
             session.seen_nfs_keys.lock().unwrap().len(),
             MAX_SEEN_NFS_KEYS_PER_SESSION
         );
+    }
+
+    #[test]
+    fn zero_rtt_ticket_expires_on_wall_clock_even_if_monotonic_paused() {
+        let mono = Instant::now();
+        let wall = SystemTime::now();
+        let exp = TicketExpiry::from_clocks(mono, wall, Duration::from_secs(60));
+        assert!(exp.is_valid(mono, wall));
+        assert!(exp.is_valid(mono + Duration::from_secs(30), wall + Duration::from_secs(30)));
+        // Monotonic clock paused (e.g., system suspend), wall clock advanced past TTL.
+        assert!(!exp.is_valid(mono, wall + Duration::from_secs(60)));
+        assert!(!exp.is_valid(mono, wall + Duration::from_secs(120)));
+        // Wall clock unchanged (e.g., NTP step back), monotonic clock advanced past TTL.
+        assert!(!exp.is_valid(mono + Duration::from_secs(60), wall));
     }
 }

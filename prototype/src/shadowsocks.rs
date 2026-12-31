@@ -2234,6 +2234,8 @@ async fn serve_modern_udp(
     }
 }
 
+const MAX_UDP_PACKET: usize = u16::MAX as usize;
+
 /// `salt ‖ seal(address ‖ payload)` built in one buffer and sealed in place.
 fn seal_legacy_reply(
     client: &Client,
@@ -2241,10 +2243,23 @@ fn seal_legacy_reply(
     reply: &Packet,
     wire: &mut Vec<u8>,
 ) -> Result<()> {
+    ensure!(
+        reply.data.len() <= MAX_UDP_PACKET.saturating_sub(SALT_SIZE + TAG_SIZE),
+        "Shadowsocks UDP packet too large"
+    );
     wire.clear();
-    wire.reserve(SALT_SIZE + 1 + 1 + 255 + 2 + reply.data.len() + TAG_SIZE);
+    wire.reserve(
+        (SALT_SIZE + 1 + 1 + 255 + 2 + reply.data.len() + TAG_SIZE).min(MAX_UDP_PACKET),
+    );
     wire.extend_from_slice(salt);
     put_socks_target(wire, &reply.target)?;
+    ensure!(
+        wire.len()
+            .checked_add(reply.data.len())
+            .and_then(|n| n.checked_add(TAG_SIZE))
+            .is_some_and(|n| n <= MAX_UDP_PACKET),
+        "Shadowsocks UDP packet too large"
+    );
     wire.extend_from_slice(&reply.data);
     let tag = session_key(client, salt)
         .seal_in_place_separate_tag(nonce(0), aead::Aad::empty(), &mut wire[SALT_SIZE..])
@@ -2518,10 +2533,22 @@ impl Remote {
             let packet = self.session.1.fetch_add(1, Relaxed);
             return keys.seal_datagram(self.session.0, packet, target, data);
         }
+        ensure!(
+            data.len() <= MAX_UDP_PACKET.saturating_sub(SALT_SIZE + TAG_SIZE),
+            "Shadowsocks UDP packet too large"
+        );
         let mut salt = [0; SALT_SIZE];
         fill_random(&mut salt)?;
         let mut body = Vec::new();
         put_socks_target(&mut body, target)?;
+        ensure!(
+            SALT_SIZE
+                .checked_add(body.len())
+                .and_then(|n| n.checked_add(data.len()))
+                .and_then(|n| n.checked_add(TAG_SIZE))
+                .is_some_and(|n| n <= MAX_UDP_PACKET),
+            "Shadowsocks UDP packet too large"
+        );
         body.extend_from_slice(data);
         seal(&session_key(&self.client, &salt), 0, &mut body)?;
         let mut packet = salt.to_vec();
@@ -3520,5 +3547,32 @@ mod relay_tests {
 
         stop_tx.send(true).unwrap();
         server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn legacy_udp_seal_rejects_oversized_payload_without_panic() {
+        let client = Client::new(
+            Uuid::nil(),
+            "oversized".into(),
+            0,
+            Cipher::Aes256Gcm,
+            "secret-pass",
+        )
+        .unwrap();
+        let salt = [0x42u8; SALT_SIZE];
+        let target = Target::new(Host::Ip(Ipv4Addr::new(1, 1, 1, 1).into()), 53);
+        let oversized = Packet {
+            target: target.clone(),
+            data: vec![0u8; MAX_UDP_PACKET],
+        };
+        let mut wire = Vec::new();
+        assert!(seal_legacy_reply(&client, &salt, &oversized, &mut wire).is_err());
+
+        // Exactly at the boundary where salt + addr(7) + data + tag > MAX_UDP_PACKET.
+        let boundary = Packet {
+            target,
+            data: vec![0u8; MAX_UDP_PACKET - SALT_SIZE - TAG_SIZE - 6],
+        };
+        assert!(seal_legacy_reply(&client, &salt, &boundary, &mut wire).is_err());
     }
 }
