@@ -392,8 +392,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let _version = stream.read_u8().await?;
-    let mut methods = vec![0; stream.read_u8().await?.into()];
-    stream.read_exact(&mut methods).await?;
+    let nmethods = usize::from(stream.read_u8().await?);
+    let mut methods_buf = [0u8; 255];
+    let methods = &mut methods_buf[..nmethods];
+    stream.read_exact(methods).await?;
     let wanted = if inbound.accounts.is_empty() { 0 } else { 2 };
     if !methods.contains(&wanted) {
         stream.write_all(&[5, 0xff]).await?;

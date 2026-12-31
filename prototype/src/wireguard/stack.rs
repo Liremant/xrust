@@ -66,6 +66,7 @@ pub struct ChannelDevice {
     mtu: usize,
     pub rx_queue: VecDeque<Vec<u8>>,
     pub tx_queue: VecDeque<Vec<u8>>,
+    free_bufs: Vec<Vec<u8>>,
 }
 
 impl ChannelDevice {
@@ -74,6 +75,7 @@ impl ChannelDevice {
             mtu: mtu.max(576),
             rx_queue: VecDeque::with_capacity(64),
             tx_queue: VecDeque::with_capacity(64),
+            free_bufs: Vec::with_capacity(64),
         }
     }
 
@@ -81,8 +83,27 @@ impl ChannelDevice {
         self.rx_queue.push_back(pkt);
     }
 
+    pub fn push_rx_slice(&mut self, pkt: &[u8]) {
+        let mut buf = self
+            .free_bufs
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(pkt.len()));
+        buf.clear();
+        buf.extend_from_slice(pkt);
+        self.rx_queue.push_back(buf);
+    }
+
     pub fn pop_tx(&mut self) -> Option<Vec<u8>> {
         self.tx_queue.pop_front()
+    }
+
+    /// Returns a buffer to the recycling pool so `ChannelTxToken::consume` and
+    /// `push_rx_slice` can reuse its allocation.
+    pub fn recycle(&mut self, mut buf: Vec<u8>) {
+        if self.free_bufs.len() < 64 && buf.capacity() <= 65_536 {
+            buf.clear();
+            self.free_bufs.push(buf);
+        }
     }
 }
 
@@ -97,16 +118,20 @@ impl RxToken for ChannelRxToken {
     }
 }
 
-pub struct ChannelTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+pub struct ChannelTxToken<'a> {
+    tx_queue: &'a mut VecDeque<Vec<u8>>,
+    free_bufs: &'a mut Vec<Vec<u8>>,
+}
 
 impl<'a> TxToken for ChannelTxToken<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = self.free_bufs.pop().unwrap_or_default();
+        buf.resize(len, 0);
         let result = f(&mut buf);
-        self.0.push_back(buf);
+        self.tx_queue.push_back(buf);
         result
     }
 }
@@ -120,11 +145,20 @@ impl Device for ChannelDevice {
         _timestamp: SmolInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
-        Some((ChannelRxToken(pkt), ChannelTxToken(&mut self.tx_queue)))
+        Some((
+            ChannelRxToken(pkt),
+            ChannelTxToken {
+                tx_queue: &mut self.tx_queue,
+                free_bufs: &mut self.free_bufs,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(ChannelTxToken(&mut self.tx_queue))
+        Some(ChannelTxToken {
+            tx_queue: &mut self.tx_queue,
+            free_bufs: &mut self.free_bufs,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

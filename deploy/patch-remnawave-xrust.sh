@@ -3,11 +3,12 @@
 # patch-remnawave-xrust.sh
 #
 # Interactive & CLI patcher for Remnawave Panel (v3.x / docs.rw) that adds
-# XRUST v43 core support to the Monaco config editor and WASM validator:
+# XRUST v45 core support to the Monaco config editor and WASM validator:
 #   1. Built-in tblocker in routing.rules[]:
 #        - action ("blockTraffic", "banIP", "banUser" — string or array)
 #        - ipBanDuration  (e.g. "30m", "1h30m", "1d12h"; units s/m/h/d)
 #        - userBanDuration (e.g. "2h"; units s/m/h/d)
+#        - banScope ("local" | "global") & globalBan ({ url, token, headers, method, body, deduplication })
 #        - Allows omitting outboundTag/balancerTag when action has blockTraffic
 #   2. Per-inbound logging overrides in log.inbounds[]:
 #        - inboundTag (string or string[])
@@ -19,17 +20,21 @@
 #        - hints: { enabled, bandwidth, interface, maxConnections, ttl, sampleIntervalMs }
 #   5. Post-quantum ML-KEM-768 requirement in realitySettings:
 #        - requireMlkem (boolean, default: false)
-#   6. Per-client speed shaping & connection limits in policy / policy.levels[N] / VLESS clients:
+#   6. Per-client & distributed speed shaping / connection limits in policy / policy.levels[N] / VLESS clients:
 #        - speedLimit, uplinkSpeedLimit, downlinkSpeedLimit (e.g. "50Mbit", "250Mbit", "1Gbit", "100Mbps")
 #        - speedBurst (e.g. "2MB", "4MiB", "16Mbit")
+#        - speedScope ("local" | "global") & speedRedis ({ url, nodeId, keyPrefix, syncIntervalMs, ttlSec })
 #        - maxConnectionsPerUser (integer >= 0) & policy.levels alias
 #   7. Native TUN inbound settings & mixed inbound protocol:
 #        - tunFd, address, autoRoute, packetInfo, udpTimeout, maxTcpSessions, maxUdpSessions
 #        - protocol: "mixed"
-#   8. Extra transport / routing extensions:
+#   8. Extra transport / routing / DNS / SMUX extensions:
 #        - sockopt.trustedProxyProtocolSources (CIDR array)
-#        - finalmask.tcp (filter, realm, header/http, header/dns, noise) & finalmask.udp (filter, udphop)
-#        - observatory.probeURL alias & legacy reverse: { bridges, portals }
+#        - finalmask.tcp (filter, realm, header/http, header/dns, noise, proxy-protocol) & finalmask.udp (filter, udphop)
+#        - observatory.probeURL alias, legacy reverse: { bridges, portals }, VLESS user/client reverse: { tag }
+#        - dns.enableParallelQuery (boolean)
+#        - smux on VLESS inbounds (brutal-opts, h2muxMaxReadFrameSize) & outbounds (enabled, protocol, padding, onlyTCP, maxConnections, minStreams, maxStreams, logicalHalfClose, brutal-opts)
+#        - freedom outbound settings.firewall[] (with reply: { type, customResponseData })
 #   9. Core name in the node list, node card and node details:
 #        - versions.xray "26.11.10-xrust.v42" from /api/ responses is shown as
 #          "xrust 26.11.10 (v42)" (XHR/fetch wrapper, fail-open); plain Xray
@@ -174,8 +179,8 @@ t() {
     key="$1"
     if [ "$LANG_CODE" = "ru" ]; then
         case "$key" in
-            banner_title)      printf 'XRUST v43 — Патчер панели Remnawave' ;;
-            banner_sub)        printf 'Поддержка всех расширений XRUST v43 в редакторе и WASM-валидаторе' ;;
+            banner_title)      printf 'XRUST v45 — Патчер панели Remnawave' ;;
+            banner_sub)        printf 'Поддержка всех расширений XRUST v45 в редакторе и WASM-валидаторе' ;;
             select_dir_title)  printf 'Выберите директорию с Remnawave Panel (docker-compose.yml):' ;;
             hint_arrows)       printf '(↑/↓ — выбор, Enter — подтвердить)' ;;
             manual_dir_opt)    printf 'Ввести путь вручную...' ;;
@@ -210,8 +215,8 @@ t() {
         esac
     else
         case "$key" in
-            banner_title)      printf 'XRUST v43 — Remnawave Panel Patcher' ;;
-            banner_sub)        printf 'Adds full XRUST v43 support to Monaco editor & WASM validator' ;;
+            banner_title)      printf 'XRUST v45 — Remnawave Panel Patcher' ;;
+            banner_sub)        printf 'Adds full XRUST v45 support to Monaco editor & WASM validator' ;;
             select_dir_title)  printf 'Select Remnawave Panel directory (docker-compose.yml):' ;;
             hint_arrows)       printf '(↑/↓ to move, Enter to confirm)' ;;
             manual_dir_opt)    printf 'Enter path manually...' ;;
@@ -521,16 +526,16 @@ if (!mode || !assetsDir) {
     process.exit(1);
 }
 
-const PATCH_MARKER_START = '// === XRUST_PATCH_START v43 ===';
-const PATCH_MARKER_END   = '// === XRUST_PATCH_END v43 ===';
+const PATCH_MARKER_START = '// === XRUST_PATCH_START v45 ===';
+const PATCH_MARKER_END   = '// === XRUST_PATCH_END v45 ===';
 const SCHEMA_MARKER_KEY  = 'x-xrust-patched';
-const SCHEMA_MARKER_VAL  = 'v43';
+const SCHEMA_MARKER_VAL  = 'v45';
 
 const SCHEMA_FILES = ['xray.schema.json', 'xray.schema.cn.json'];
 const WASM_EXEC_FILE = 'wasm_exec.js';
 
 // -----------------------------------------------------------------------------
-// 1. JSON Schema additions for Monaco Editor (XRUST v43)
+// 1. JSON Schema additions for Monaco Editor (XRUST v45)
 // -----------------------------------------------------------------------------
 const XRUST_VERSION_SCHEMA = {
     title: 'VersionObject (XRUST / Xray)',
@@ -892,6 +897,189 @@ const XRUST_TRUSTED_PP_SOURCES_SCHEMA = {
     description: 'XRUST CIDR allowlist for accepting PROXY protocol headers (e.g. ["127.0.0.1/32", "10.0.0.0/8"]).',
 };
 
+const XRUST_BAN_SCOPE_SCHEMA = {
+    title: 'XRUST tblocker Ban Scope',
+    type: 'string',
+    enum: ['local', 'global'],
+    default: 'local',
+    description: 'Ban scope for tblocker rule: "local" (this node only) or "global" (notify panel/globalBan hook).',
+};
+
+const XRUST_GLOBAL_BAN_SCHEMA = {
+    title: 'XRUST Global Ban Hook',
+    type: 'object',
+    additionalProperties: false,
+    required: ['url'],
+    description: 'HTTP/HTTPS webhook invoked when banScope is "global".',
+    properties: {
+        url: {
+            type: 'string',
+            pattern: '^https?://',
+            description: 'Target HTTP/HTTPS URL (supports template placeholders).',
+        },
+        token: {
+            type: 'string',
+            description: 'Optional Bearer authorization token.',
+        },
+        headers: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'Optional custom HTTP headers.',
+        },
+        method: {
+            type: 'string',
+            enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+            default: 'POST',
+            description: 'HTTP method (default: POST).',
+        },
+        body: {
+            type: 'string',
+            description: 'Optional custom request body template.',
+        },
+        deduplication: {
+            type: 'integer',
+            minimum: 0,
+            description: 'Optional deduplication window in seconds.',
+        },
+    },
+};
+
+const XRUST_SPEED_SCOPE_SCHEMA = {
+    title: 'XRUST Speed Shaping Scope',
+    type: 'string',
+    enum: ['local', 'global'],
+    default: 'local',
+    description: 'Speed shaping scope: "local" (per-node) or "global" (distributed across nodes via Redis).',
+};
+
+const XRUST_SPEED_REDIS_SCHEMA = {
+    title: 'XRUST Distributed Speed Shaper Redis Config',
+    type: 'object',
+    additionalProperties: false,
+    required: ['url'],
+    description: 'Redis connection settings for distributed (speedScope: "global") speed shaping.',
+    properties: {
+        url: {
+            type: 'string',
+            pattern: '^rediss?://',
+            description: 'Redis URL (redis:// or rediss://).',
+        },
+        nodeId: {
+            type: 'string',
+            description: 'Optional unique node identifier in Redis.',
+        },
+        keyPrefix: {
+            type: 'string',
+            description: 'Optional Redis key prefix.',
+        },
+        syncIntervalMs: {
+            type: 'integer',
+            minimum: 0,
+            default: 1000,
+            description: 'Sync interval in milliseconds (clamped to 250..10000, default: 1000).',
+        },
+        ttlSec: {
+            type: 'integer',
+            minimum: 0,
+            description: 'Redis key TTL in seconds.',
+        },
+    },
+};
+
+const XRUST_BRUTAL_OPTS_SCHEMA = {
+    title: 'TCP Brutal Options (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'TCP Brutal congestion control options for SMUX/H2MUX.',
+    properties: {
+        enabled: { type: 'boolean', default: false },
+        up: { type: 'string', description: 'Uplink rate (e.g. "100Mbps", "50Mbit").' },
+        down: { type: 'string', description: 'Downlink rate (e.g. "100Mbps", "50Mbit").' },
+    },
+};
+
+const XRUST_SMUX_INBOUND_SCHEMA = {
+    title: 'SMUX Inbound Settings (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'XRUST SMUX/H2MUX inbound settings.',
+    properties: {
+        'brutal-opts': XRUST_BRUTAL_OPTS_SCHEMA,
+        h2muxMaxReadFrameSize: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 16777215,
+            default: 0,
+            description: 'H2MUX maximum read frame size (0 = default, or 16384..16777215).',
+        },
+    },
+};
+
+const XRUST_SMUX_OUTBOUND_SCHEMA = {
+    title: 'SMUX Outbound Settings (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'XRUST SMUX/H2MUX outbound multiplexing settings.',
+    properties: {
+        enabled: { type: 'boolean', default: false },
+        protocol: {
+            type: 'string',
+            enum: ['smux', 'h2mux'],
+            default: 'smux',
+            description: 'Multiplexing protocol: "smux" or "h2mux".',
+        },
+        padding: { type: 'boolean', default: false },
+        onlyTCP: { type: 'boolean', default: false },
+        maxConnections: { type: 'integer', minimum: 0 },
+        minStreams: { type: 'integer', minimum: 0 },
+        maxStreams: { type: 'integer', minimum: 0 },
+        logicalHalfClose: {
+            type: 'string',
+            enum: ['off', 'auto', 'require'],
+            default: 'off',
+            description: 'SMUX v2 logical half-close mode: "off", "auto", or "require" (not supported with h2mux).',
+        },
+        'brutal-opts': XRUST_BRUTAL_OPTS_SCHEMA,
+    },
+};
+
+const XRUST_VLESS_REVERSE_SCHEMA = {
+    title: 'VLESS Reverse Tag (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    required: ['tag'],
+    description: 'VLESS reverse proxy tag.',
+    properties: {
+        tag: { type: 'string', minLength: 1 },
+    },
+};
+
+const XRUST_FREEDOM_FIREWALL_SCHEMA = {
+    title: 'Freedom Firewall Rules (XRUST / Xray)',
+    type: 'array',
+    description: 'Firewall rules for freedom outbound (replaces deprecated finalRules).',
+    items: {
+        type: 'object',
+        properties: {
+            action: { type: 'string', enum: ['allow', 'block'] },
+            ip: { type: 'array', items: { type: 'string' } },
+            port: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
+            network: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+            delay: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
+            blockDelay: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
+            logLevel: XRUST_LOG_LEVEL_SCHEMA,
+            reply: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                    type: { type: 'string', enum: ['none', 'http', 'custom'], default: 'none' },
+                    customResponseData: { type: 'string', description: 'Base64-encoded custom response payload.' },
+                },
+            },
+        },
+    },
+};
+
 function patchXraySchema(schema) {
     const defs = schema.definitions || {};
 
@@ -936,6 +1124,8 @@ function patchXraySchema(schema) {
             routingBranch.properties.action = XRUST_RULE_ACTION_SCHEMA;
             routingBranch.properties.ipBanDuration = XRUST_IP_BAN_DURATION_SCHEMA;
             routingBranch.properties.userBanDuration = XRUST_USER_BAN_DURATION_SCHEMA;
+            routingBranch.properties.banScope = XRUST_BAN_SCOPE_SCHEMA;
+            routingBranch.properties.globalBan = XRUST_GLOBAL_BAN_SCHEMA;
         }
     }
 
@@ -1010,6 +1200,8 @@ function patchXraySchema(schema) {
         policyObj.properties.uplinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
         policyObj.properties.downlinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
         policyObj.properties.speedBurst = XRUST_SPEED_BURST_SCHEMA;
+        policyObj.properties.speedScope = XRUST_SPEED_SCOPE_SCHEMA;
+        policyObj.properties.speedRedis = XRUST_SPEED_REDIS_SCHEMA;
     }
     const levelPolicyObj = defs.LevelPolicyObject;
     if (levelPolicyObj && levelPolicyObj.properties) {
@@ -1045,20 +1237,56 @@ function patchXraySchema(schema) {
                 branch.properties.uplinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
                 branch.properties.downlinkSpeedLimit = XRUST_SPEED_LIMIT_SCHEMA;
                 branch.properties.speedBurst = XRUST_SPEED_BURST_SCHEMA;
+                if (!branch.properties.reverse) {
+                    branch.properties.reverse = XRUST_VLESS_REVERSE_SCHEMA;
+                }
             }
         }
     }
 
-    // 7. InboundObject.protocol: add `mixed`
-    if (
-        defs.InboundObject &&
-        defs.InboundObject.properties &&
-        defs.InboundObject.properties.protocol &&
-        Array.isArray(defs.InboundObject.properties.protocol.anyOf)
-    ) {
-        const hasMixed = defs.InboundObject.properties.protocol.anyOf.some((x) => x && x.const === 'mixed');
-        if (!hasMixed) {
-            defs.InboundObject.properties.protocol.anyOf.push({ const: 'mixed' });
+    // 7. InboundObject: add `mixed` protocol and `smux`
+    if (defs.InboundObject && defs.InboundObject.properties) {
+        if (
+            defs.InboundObject.properties.protocol &&
+            Array.isArray(defs.InboundObject.properties.protocol.anyOf)
+        ) {
+            const hasMixed = defs.InboundObject.properties.protocol.anyOf.some((x) => x && x.const === 'mixed');
+            if (!hasMixed) {
+                defs.InboundObject.properties.protocol.anyOf.push({ const: 'mixed' });
+            }
+        }
+        if (!defs.InboundObject.properties.smux) {
+            defs.InboundObject.properties.smux = XRUST_SMUX_INBOUND_SCHEMA;
+        }
+    }
+
+    // 7b. OutboundObject: add `smux`
+    if (defs.OutboundObject && defs.OutboundObject.properties) {
+        if (!defs.OutboundObject.properties.smux) {
+            defs.OutboundObject.properties.smux = XRUST_SMUX_OUTBOUND_SCHEMA;
+        }
+    }
+
+    // 7c. Freedom OutboundConfigurationObject: add `firewall`
+    if (defs.OutboundConfigurationObject && Array.isArray(defs.OutboundConfigurationObject.anyOf)) {
+        for (const branch of defs.OutboundConfigurationObject.anyOf) {
+            if (!branch || !branch.properties) continue;
+            if ('domainStrategy' in branch.properties || 'targetStrategy' in branch.properties || 'redirect' in branch.properties) {
+                if (!branch.properties.firewall) {
+                    branch.properties.firewall = XRUST_FREEDOM_FIREWALL_SCHEMA;
+                }
+            }
+        }
+    }
+
+    // 7d. DnsObject: add `enableParallelQuery`
+    if (defs.DnsObject && defs.DnsObject.properties) {
+        if (!defs.DnsObject.properties.enableParallelQuery) {
+            defs.DnsObject.properties.enableParallelQuery = {
+                type: 'boolean',
+                default: false,
+                description: 'Query DNS servers in parallel and return the first valid response (XRUST / Xray).',
+            };
         }
     }
 
@@ -1360,8 +1588,21 @@ ${PATCH_MARKER_START}
     const VALID_REVERSE_KEYS = new Set(['bridges', 'portals']);
     const VALID_REVERSE_ENTRY_KEYS = new Set(['tag', 'domain']);
     const VALID_UDPHOP_MODES = new Set(['intervallocal', 'intervalremote', 'perconnremote']);
-    const XRUST_ONLY_TCP_MASKS = new Set(['filter', 'realm', 'header/http', 'header/dns', 'noise']);
+    const XRUST_ONLY_TCP_MASKS = new Set(['filter', 'realm', 'header/http', 'header/dns', 'noise', 'proxy-protocol']);
     const XRUST_ONLY_UDP_MASKS = new Set(['filter', 'udphop']);
+    const VALID_BAN_SCOPES = new Set(['local', 'global']);
+    const VALID_SPEED_SCOPES = new Set(['local', 'global']);
+    const VALID_GLOBAL_BAN_KEYS = new Set(['url', 'token', 'headers', 'method', 'body', 'deduplication']);
+    const VALID_SPEED_REDIS_KEYS = new Set(['url', 'nodeId', 'keyPrefix', 'syncIntervalMs', 'ttlSec']);
+    const VALID_SMUX_INBOUND_KEYS = new Set(['brutal-opts', 'h2muxMaxReadFrameSize']);
+    const VALID_SMUX_OUTBOUND_KEYS = new Set([
+        'enabled', 'protocol', 'padding', 'onlyTCP',
+        'maxConnections', 'minStreams', 'maxStreams', 'logicalHalfClose', 'brutal-opts',
+    ]);
+    const VALID_BRUTAL_KEYS = new Set(['enabled', 'up', 'down']);
+    const VALID_SMUX_PROTOCOLS = new Set(['', 'smux', 'h2mux']);
+    const VALID_HALF_CLOSE_MODES = new Set(['', 'off', 'auto', 'require']);
+    const VALID_FIREWALL_REPLY_TYPES = new Set(['', 'none', 'http', 'custom']);
 
     function isPlainObject(v) {
         return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -1638,9 +1879,14 @@ ${PATCH_MARKER_START}
             }
             return null;
         }
-        if (t === 'header/http' || t === 'header/dns' || t === 'noise') {
+        if (t === 'header/http' || t === 'header/dns' || t === 'noise' || t === 'proxy-protocol') {
             if (s !== undefined && s !== null && !isPlainObject(s)) {
                 return prefix + '.settings must be an object';
+            }
+            if (t === 'proxy-protocol' && isPlainObject(s) && s.version !== undefined) {
+                if (s.version !== 1 && s.version !== 2) {
+                    return prefix + '.settings.version must be 1 or 2';
+                }
             }
             return null;
         }
@@ -1703,6 +1949,68 @@ ${PATCH_MARKER_START}
             const err = validateBurstString(obj.speedBurst, prefix + '.speedBurst');
             if (err) return err;
             delete obj.speedBurst;
+        }
+        return null;
+    }
+
+    function validateBrutalOpts(opts, prefix) {
+        if (opts === undefined || opts === null) return null;
+        if (!isPlainObject(opts)) return prefix + ' must be an object';
+        for (const k of Object.keys(opts)) {
+            if (!VALID_BRUTAL_KEYS.has(k)) return 'unknown field "' + prefix + '.' + k + '"';
+        }
+        if (opts.enabled !== undefined && typeof opts.enabled !== 'boolean') {
+            return prefix + '.enabled must be a boolean';
+        }
+        if (opts.up !== undefined && typeof opts.up !== 'string') {
+            return prefix + '.up must be a string';
+        }
+        if (opts.down !== undefined && typeof opts.down !== 'string') {
+            return prefix + '.down must be a string';
+        }
+        return null;
+    }
+
+    function validateGlobalBan(gb, prefix) {
+        if (gb === undefined || gb === null) return null;
+        if (!isPlainObject(gb)) return prefix + ' must be an object';
+        for (const k of Object.keys(gb)) {
+            if (!VALID_GLOBAL_BAN_KEYS.has(k)) return 'unknown field "' + prefix + '.' + k + '"';
+        }
+        if (typeof gb.url !== 'string' || !/^https?:\/\/\S+$/.test(gb.url.trim())) {
+            return prefix + '.url must be a valid http:// or https:// URL';
+        }
+        if (gb.token !== undefined && typeof gb.token !== 'string') return prefix + '.token must be a string';
+        if (gb.headers !== undefined) {
+            if (!isPlainObject(gb.headers)) return prefix + '.headers must be an object';
+            for (const v of Object.values(gb.headers)) {
+                if (typeof v !== 'string') return prefix + '.headers values must be strings';
+            }
+        }
+        if (gb.method !== undefined && typeof gb.method !== 'string') return prefix + '.method must be a string';
+        if (gb.body !== undefined && typeof gb.body !== 'string') return prefix + '.body must be a string';
+        if (gb.deduplication !== undefined && !isNonNegInt(gb.deduplication)) {
+            return prefix + '.deduplication must be a non-negative integer';
+        }
+        return null;
+    }
+
+    function validateSpeedRedis(sr, prefix) {
+        if (sr === undefined || sr === null) return null;
+        if (!isPlainObject(sr)) return prefix + ' must be an object';
+        for (const k of Object.keys(sr)) {
+            if (!VALID_SPEED_REDIS_KEYS.has(k)) return 'unknown field "' + prefix + '.' + k + '"';
+        }
+        if (typeof sr.url !== 'string' || !/^rediss?:\/\/\S+$/.test(sr.url.trim())) {
+            return prefix + '.url must be a valid redis:// or rediss:// URL';
+        }
+        if (sr.nodeId !== undefined && typeof sr.nodeId !== 'string') return prefix + '.nodeId must be a string';
+        if (sr.keyPrefix !== undefined && typeof sr.keyPrefix !== 'string') return prefix + '.keyPrefix must be a string';
+        if (sr.syncIntervalMs !== undefined && !isNonNegInt(sr.syncIntervalMs)) {
+            return prefix + '.syncIntervalMs must be a non-negative integer';
+        }
+        if (sr.ttlSec !== undefined && !isNonNegInt(sr.ttlSec)) {
+            return prefix + '.ttlSec must be a non-negative integer';
         }
         return null;
     }
@@ -1786,6 +2094,20 @@ ${PATCH_MARKER_START}
                 const hasAction = rule.action !== undefined && rule.action !== null;
                 const hasIpDur = rule.ipBanDuration !== undefined && rule.ipBanDuration !== null && rule.ipBanDuration !== '';
                 const hasUserDur = rule.userBanDuration !== undefined && rule.userBanDuration !== null && rule.userBanDuration !== '';
+                const hasBanScope = rule.banScope !== undefined && rule.banScope !== null;
+                const hasGlobalBan = rule.globalBan !== undefined && rule.globalBan !== null;
+
+                if (hasBanScope) {
+                    if (typeof rule.banScope !== 'string' || !VALID_BAN_SCOPES.has(rule.banScope.toLowerCase())) {
+                        return prefix + '.banScope must be "local" or "global"';
+                    }
+                    delete rule.banScope;
+                }
+                if (hasGlobalBan) {
+                    const gbErr = validateGlobalBan(rule.globalBan, prefix + '.globalBan');
+                    if (gbErr) return gbErr;
+                    delete rule.globalBan;
+                }
 
                 if (!hasAction && !hasIpDur && !hasUserDur) continue;
 
@@ -1914,13 +2236,30 @@ ${PATCH_MARKER_START}
             }
         }
 
-        // 5. policy / policy.levels[N] (maxConnectionsPerUser + speed shaping) & inbound clients/users + native TUN
+        // 5. policy / policy.levels[N] (maxConnectionsPerUser + speed shaping + speedScope/speedRedis) & dns.enableParallelQuery
+        if (isPlainObject(cfg.dns) && cfg.dns.enableParallelQuery !== undefined) {
+            if (typeof cfg.dns.enableParallelQuery !== 'boolean') {
+                return 'xrust: dns.enableParallelQuery must be a boolean';
+            }
+            delete cfg.dns.enableParallelQuery;
+        }
         if (isPlainObject(cfg.policy)) {
             if (cfg.policy.maxConnectionsPerUser !== undefined) {
                 if (!isNonNegInt(cfg.policy.maxConnectionsPerUser)) {
                     return 'xrust: policy.maxConnectionsPerUser must be a non-negative integer';
                 }
                 delete cfg.policy.maxConnectionsPerUser;
+            }
+            if (cfg.policy.speedScope !== undefined) {
+                if (typeof cfg.policy.speedScope !== 'string' || !VALID_SPEED_SCOPES.has(cfg.policy.speedScope.toLowerCase())) {
+                    return 'xrust: policy.speedScope must be "local" or "global"';
+                }
+                delete cfg.policy.speedScope;
+            }
+            if (cfg.policy.speedRedis !== undefined) {
+                const srErr = validateSpeedRedis(cfg.policy.speedRedis, 'xrust: policy.speedRedis');
+                if (srErr) return srErr;
+                delete cfg.policy.speedRedis;
             }
             const topErr = validateAndStripSpeedFields(cfg.policy, 'xrust: policy');
             if (topErr) return topErr;
@@ -1949,15 +2288,107 @@ ${PATCH_MARKER_START}
                     const tunErr = validateAndSanitizeTunInbound(inb, 'xrust: inbounds[' + i + ']');
                     if (tunErr) return tunErr;
                 }
+                if (inb.smux !== undefined && inb.smux !== null) {
+                    const smuxPrefix = 'xrust: inbounds[' + i + '].smux';
+                    if (!isPlainObject(inb.smux)) return smuxPrefix + ' must be an object';
+                    for (const k of Object.keys(inb.smux)) {
+                        if (!VALID_SMUX_INBOUND_KEYS.has(k)) return 'unknown field "' + smuxPrefix + '.' + k + '"';
+                    }
+                    if (inb.smux.h2muxMaxReadFrameSize !== undefined) {
+                        const sz = inb.smux.h2muxMaxReadFrameSize;
+                        if (!isNonNegInt(sz) || (sz !== 0 && (sz < 16384 || sz > 16777215))) {
+                            return smuxPrefix + '.h2muxMaxReadFrameSize must be 0 or 16384..16777215';
+                        }
+                    }
+                    const bErr = validateBrutalOpts(inb.smux['brutal-opts'], smuxPrefix + '.brutal-opts');
+                    if (bErr) return bErr;
+                    delete inb.smux;
+                }
                 if (isPlainObject(inb.settings)) {
                     for (const listKey of ['clients', 'users']) {
                         if (Array.isArray(inb.settings[listKey])) {
                             for (let j = 0; j < inb.settings[listKey].length; j++) {
-                                const cErr = validateAndStripSpeedFields(
-                                    inb.settings[listKey][j],
-                                    'xrust: inbounds[' + i + '].settings.' + listKey + '[' + j + ']',
-                                );
+                                const client = inb.settings[listKey][j];
+                                const cPrefix = 'xrust: inbounds[' + i + '].settings.' + listKey + '[' + j + ']';
+                                const cErr = validateAndStripSpeedFields(client, cPrefix);
                                 if (cErr) return cErr;
+                                if (isPlainObject(client) && client.reverse !== undefined && client.reverse !== null) {
+                                    if (!isPlainObject(client.reverse) || typeof client.reverse.tag !== 'string' || !client.reverse.tag.trim()) {
+                                        return cPrefix + '.reverse.tag must be a non-empty string';
+                                    }
+                                    delete client.reverse;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (Array.isArray(cfg.outbounds)) {
+            for (let i = 0; i < cfg.outbounds.length; i++) {
+                const out = cfg.outbounds[i];
+                if (!isPlainObject(out)) continue;
+                const outPrefix = 'xrust: outbounds[' + i + ']';
+                if (out.smux !== undefined && out.smux !== null) {
+                    const smuxPrefix = outPrefix + '.smux';
+                    if (!isPlainObject(out.smux)) return smuxPrefix + ' must be an object';
+                    for (const k of Object.keys(out.smux)) {
+                        if (!VALID_SMUX_OUTBOUND_KEYS.has(k)) return 'unknown field "' + smuxPrefix + '.' + k + '"';
+                    }
+                    for (const bKey of ['enabled', 'padding', 'onlyTCP']) {
+                        if (out.smux[bKey] !== undefined && typeof out.smux[bKey] !== 'boolean') {
+                            return smuxPrefix + '.' + bKey + ' must be a boolean';
+                        }
+                    }
+                    for (const iKey of ['maxConnections', 'minStreams', 'maxStreams']) {
+                        if (out.smux[iKey] !== undefined && !isNonNegInt(out.smux[iKey])) {
+                            return smuxPrefix + '.' + iKey + ' must be a non-negative integer';
+                        }
+                    }
+                    const proto = typeof out.smux.protocol === 'string' ? out.smux.protocol.toLowerCase() : '';
+                    if (out.smux.protocol !== undefined && (typeof out.smux.protocol !== 'string' || !VALID_SMUX_PROTOCOLS.has(proto))) {
+                        return smuxPrefix + '.protocol must be "smux" or "h2mux"';
+                    }
+                    const hc = typeof out.smux.logicalHalfClose === 'string' ? out.smux.logicalHalfClose.toLowerCase() : '';
+                    if (out.smux.logicalHalfClose !== undefined && (typeof out.smux.logicalHalfClose !== 'string' || !VALID_HALF_CLOSE_MODES.has(hc))) {
+                        return smuxPrefix + '.logicalHalfClose must be "off", "auto", or "require"';
+                    }
+                    if (proto === 'h2mux' && hc && hc !== 'off') {
+                        return smuxPrefix + '.logicalHalfClose is not supported with h2mux';
+                    }
+                    const bErr = validateBrutalOpts(out.smux['brutal-opts'], smuxPrefix + '.brutal-opts');
+                    if (bErr) return bErr;
+                    delete out.smux;
+                }
+                if (out.protocol === 'freedom' && isPlainObject(out.settings) && out.settings.firewall !== undefined) {
+                    if (!Array.isArray(out.settings.firewall)) {
+                        return outPrefix + '.settings.firewall must be an array';
+                    }
+                    for (let j = 0; j < out.settings.firewall.length; j++) {
+                        const fr = out.settings.firewall[j];
+                        const frPrefix = outPrefix + '.settings.firewall[' + j + ']';
+                        if (!isPlainObject(fr)) return frPrefix + ' must be an object';
+                        if (fr.reply !== undefined && fr.reply !== null) {
+                            if (!isPlainObject(fr.reply)) return frPrefix + '.reply must be an object';
+                            const rt = typeof fr.reply.type === 'string' ? fr.reply.type.toLowerCase() : '';
+                            if (fr.reply.type !== undefined && (typeof fr.reply.type !== 'string' || !VALID_FIREWALL_REPLY_TYPES.has(rt))) {
+                                return frPrefix + '.reply.type must be "none", "http", or "custom"';
+                            }
+                        }
+                    }
+                    delete out.settings.firewall;
+                }
+                if (out.protocol === 'vless' && isPlainObject(out.settings) && Array.isArray(out.settings.vnext)) {
+                    for (let j = 0; j < out.settings.vnext.length; j++) {
+                        const vn = out.settings.vnext[j];
+                        if (!isPlainObject(vn) || !Array.isArray(vn.users)) continue;
+                        for (let u = 0; u < vn.users.length; u++) {
+                            const usr = vn.users[u];
+                            if (isPlainObject(usr) && usr.reverse !== undefined && usr.reverse !== null) {
+                                if (!isPlainObject(usr.reverse) || typeof usr.reverse.tag !== 'string' || !usr.reverse.tag.trim()) {
+                                    return outPrefix + '.settings.vnext[' + j + '].users[' + u + '].reverse.tag must be a non-empty string';
+                                }
+                                delete usr.reverse;
                             }
                         }
                     }
@@ -2206,7 +2637,7 @@ install_override_in_dir() {
 
     cat > "$override_file" <<EOF
 ${override_marker}
-# Automatically patches fresh Remnawave Panel assets for XRUST v43 on every
+# Automatically patches fresh Remnawave Panel assets for XRUST v45 on every
 # container start and after every 'docker compose pull && docker compose up -d'.
 # Fail-open: if a future Remnawave update breaks patching, stock assets are restored automatically.
 # Rollback: rm -f docker-compose.override.yml && docker compose up -d
@@ -2373,10 +2804,10 @@ case "$MODE" in
         ;;
 
     entrypoint)
-        info "Auto-patching Remnawave Panel assets for XRUST v43 ($ASSETS_IN_CONTAINER)..."
+        info "Auto-patching Remnawave Panel assets for XRUST v45 ($ASSETS_IN_CONTAINER)..."
         if [ -d "$ASSETS_IN_CONTAINER" ]; then
             if run_patcher_local apply "$ASSETS_IN_CONTAINER"; then
-                ok "XRUST v43 panel patch applied."
+                ok "XRUST v45 panel patch applied."
             else
                 warn "XRUST patch failed (possible breaking change in Remnawave). Restoring stock assets and continuing..."
                 run_patcher_local restore "$ASSETS_IN_CONTAINER" >/dev/null 2>&1 || true
@@ -2394,7 +2825,7 @@ case "$MODE" in
         [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
         info "Patching local assets directory: $LOCAL_DIR"
         run_patcher_local apply "$LOCAL_DIR"
-        ok "Done! Local assets patched for XRUST v43."
+        ok "Done! Local assets patched for XRUST v45."
         ;;
 
     status)
@@ -2402,7 +2833,7 @@ case "$MODE" in
             [ -d "$LOCAL_DIR" ] || err "Directory not found: $LOCAL_DIR"
             info "Checking patch status in local directory '$LOCAL_DIR':"
             if run_patcher_local status "$LOCAL_DIR"; then
-                ok "Local assets are patched for XRUST v43."
+                ok "Local assets are patched for XRUST v45."
             else
                 warn "Local assets are NOT fully patched."
                 exit 2
@@ -2411,7 +2842,7 @@ case "$MODE" in
             detect_container
             info "Checking patch status in container '$CONTAINER' ($ASSETS_IN_CONTAINER):"
             if run_patcher_in_container status; then
-                ok "Panel is patched for XRUST v43."
+                ok "Panel is patched for XRUST v45."
             else
                 warn "Panel is NOT fully patched."
                 exit 2

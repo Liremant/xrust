@@ -4,9 +4,11 @@
 //! Uses fixed-size ring buffers capped at `poolSize` (max 65,535 per pool) so
 //! memory usage is strictly bounded and never leaks.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
@@ -45,7 +47,7 @@ const NO_SLOT: usize = usize::MAX;
 
 struct PoolInner {
     /// Slot table indexed by `(ip - base)`; a slot's IP is stable for its lifetime.
-    slots: Vec<Option<String>>,
+    slots: Vec<Option<Arc<str>>>,
     /// Intrusive doubly-linked LRU list over slots: `(prev, next)`.
     links: Vec<(usize, usize)>,
     /// Least recently used slot (eviction victim).
@@ -53,7 +55,7 @@ struct PoolInner {
     /// Most recently used slot.
     tail: usize,
     /// Reverse lookup: domain -> slot index.
-    by_domain: HashMap<String, usize>,
+    by_domain: HashMap<Arc<str>, usize>,
     /// Where the scan for a never-used/free slot resumes.
     cursor: usize,
 }
@@ -211,8 +213,8 @@ impl Pool {
             }
             victim
         };
-        let owned = domain.to_owned();
-        inner.slots[slot] = Some(owned.clone());
+        let owned: Arc<str> = Arc::from(domain);
+        inner.slots[slot] = Some(Arc::clone(&owned));
         inner.by_domain.insert(owned, slot);
         inner.push_mru(slot);
         self.slot_to_ip(slot)
@@ -221,7 +223,7 @@ impl Pool {
     fn lookup(&mut self, ip: IpAddr) -> Option<String> {
         let slot = self.ip_to_slot(ip)?;
         let inner = &mut self.inner;
-        let domain = inner.slots.get(slot)?.clone()?;
+        let domain = inner.slots.get(slot)?.as_deref()?.to_owned();
         inner.touch(slot);
         Some(domain)
     }
@@ -253,15 +255,63 @@ impl Pool {
         if inner.slots[slot].is_some() {
             return false;
         }
-        let owned = domain.to_owned();
-        inner.slots[slot] = Some(owned.clone());
+        let owned: Arc<str> = Arc::from(domain);
+        inner.slots[slot] = Some(Arc::clone(&owned));
         inner.by_domain.insert(owned, slot);
         inner.push_mru(slot);
         true
     }
 }
 
+/// Computes lock-free bounding ranges across all pools:
+/// - `v4_bounds`: `(min_u32 << 32) | max_u32` (or `(u32::MAX << 32) | 0` when no v4 pool)
+/// - `(v6_hi_min, v6_hi_max)`: top 64 bits of IPv6 addresses (or `(u64::MAX, 0)` when no v6 pool)
+fn compute_bounds(pools: &[Pool]) -> (u64, u64, u64) {
+    let mut v4_min = u32::MAX;
+    let mut v4_max = 0u32;
+    let mut v6_hi_min = u64::MAX;
+    let mut v6_hi_max = 0u64;
+    for pool in pools {
+        match pool.net {
+            IpNet::V4(v4) => {
+                let lo = u32::from(v4.network());
+                let hi = u32::from(v4.broadcast());
+                v4_min = v4_min.min(lo);
+                v4_max = v4_max.max(hi);
+            }
+            IpNet::V6(v6) => {
+                let lo = (u128::from(v6.network()) >> 64) as u64;
+                let hi = (u128::from(v6.broadcast()) >> 64) as u64;
+                v6_hi_min = v6_hi_min.min(lo);
+                v6_hi_max = v6_hi_max.max(hi);
+            }
+        }
+    }
+    let v4_packed = (u64::from(v4_min) << 32) | u64::from(v4_max);
+    (v4_packed, v6_hi_min, v6_hi_max)
+}
+
+#[inline]
+fn normalize_key<'a>(domain: &'a str, stack: &'a mut [u8; 256]) -> Cow<'a, str> {
+    let trimmed = domain.trim_end_matches('.');
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Cow::Borrowed(trimmed);
+    }
+    if trimmed.len() <= stack.len() {
+        let lower = &mut stack[..trimmed.len()];
+        lower.copy_from_slice(trimmed.as_bytes());
+        lower.make_ascii_lowercase();
+        return Cow::Borrowed(std::str::from_utf8(lower).unwrap());
+    }
+    Cow::Owned(trimmed.to_ascii_lowercase())
+}
+
 pub struct FakeDns {
+    /// Lock-free fast-path IPv4 bounding range: `(min_u32 << 32) | max_u32`.
+    v4_bounds: AtomicU64,
+    /// Lock-free fast-path IPv6 bounding range (top 64 bits).
+    v6_hi_min: AtomicU64,
+    v6_hi_max: AtomicU64,
     // A query must use one generation of the table, even when it spans several pools.
     pools: Mutex<Vec<Pool>>,
 }
@@ -287,7 +337,11 @@ impl FakeDns {
             .into_iter()
             .map(Pool::new)
             .collect::<Result<Vec<_>>>()?;
+        let (v4_packed, v6_hi_min, v6_hi_max) = compute_bounds(&pools);
         Ok(Self {
+            v4_bounds: AtomicU64::new(v4_packed),
+            v6_hi_min: AtomicU64::new(v6_hi_min),
+            v6_hi_max: AtomicU64::new(v6_hi_max),
             pools: Mutex::new(pools),
         })
     }
@@ -298,6 +352,10 @@ impl FakeDns {
         let mut current = self.pools.lock().unwrap();
         let Some(replacement) = replacement else {
             current.clear();
+            let (v4_packed, v6_hi_min, v6_hi_max) = compute_bounds(&current);
+            self.v4_bounds.store(v4_packed, Ordering::Release);
+            self.v6_hi_min.store(v6_hi_min, Ordering::Release);
+            self.v6_hi_max.store(v6_hi_max, Ordering::Release);
             return;
         };
         let mut next = replacement.pools.into_inner().unwrap();
@@ -308,12 +366,50 @@ impl FakeDns {
         for pool in current.iter() {
             pool.preserve_into(&mut next);
         }
+        // Widen bounds before swapping so concurrent lock-free checks never miss a new pool.
+        let (cur_v4, cur_v6_min, cur_v6_max) = compute_bounds(&current);
+        let (nxt_v4, nxt_v6_min, nxt_v6_max) = compute_bounds(&next);
+        let union_v4 = (u64::from(((cur_v4 >> 32) as u32).min((nxt_v4 >> 32) as u32)) << 32)
+            | u64::from((cur_v4 as u32).max(nxt_v4 as u32));
+        self.v4_bounds.store(union_v4, Ordering::Release);
+        self.v6_hi_min
+            .store(cur_v6_min.min(nxt_v6_min), Ordering::Release);
+        self.v6_hi_max
+            .store(cur_v6_max.max(nxt_v6_max), Ordering::Release);
         *current = next;
+        self.v4_bounds.store(nxt_v4, Ordering::Release);
+        self.v6_hi_min.store(nxt_v6_min, Ordering::Release);
+        self.v6_hi_max.store(nxt_v6_max, Ordering::Release);
+    }
+
+    /// Lock-free check whether `ip` could possibly belong to any configured pool.
+    #[inline]
+    fn may_contain(&self, ip: IpAddr) -> bool {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            IpAddr::V4(_) => ip,
+        };
+        match ip {
+            IpAddr::V4(v4) => {
+                let packed = self.v4_bounds.load(Ordering::Acquire);
+                let min = (packed >> 32) as u32;
+                let max = packed as u32;
+                let addr = u32::from(v4);
+                addr >= min && addr <= max
+            }
+            IpAddr::V6(v6) => {
+                let hi = (u128::from(v6) >> 64) as u64;
+                let min = self.v6_hi_min.load(Ordering::Acquire);
+                let max = self.v6_hi_max.load(Ordering::Acquire);
+                hi >= min && hi <= max
+            }
+        }
     }
 
     /// Allocates fake IP(s) for `domain` matching the requested IP family filter.
     pub fn resolve(&self, domain: &str, want_v4: bool, want_v6: bool) -> Vec<IpAddr> {
-        let key = domain.trim_end_matches('.').to_ascii_lowercase();
+        let mut stack = [0u8; 256];
+        let key = normalize_key(domain, &mut stack);
         let mut out = Vec::new();
         for pool in self.pools.lock().unwrap().iter_mut() {
             if (pool.is_v4 && want_v4) || (!pool.is_v4 && want_v6) {
@@ -325,6 +421,9 @@ impl FakeDns {
 
     /// Reverse-maps a fake IP back to its original domain name.
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
+        if !self.may_contain(ip) {
+            return None;
+        }
         self.pools
             .lock()
             .unwrap()

@@ -1,0 +1,1172 @@
+//! Experimental Linux `io_uring` zero-copy / registered-buffer TCP relay.
+//!
+//! Disabled by default (`XRUST_IO_URING=1` to opt in). Complements `crate::splice`
+//! with a raw `libc::syscall(SYS_io_uring_*)` implementation on Linux (zero extra
+//! crate dependencies) and automatic runtime fallback to `splice(2)` or
+//! `tokio::io::copy` when the kernel does not support `io_uring` or refuses it
+//! (e.g. `ENOSYS`, `EPERM` under seccomp/containers, or non-Linux targets).
+
+use std::fmt;
+use std::io;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Minimum supported SQ/CQ ring entries.
+pub const MIN_RING_ENTRIES: u32 = 2;
+/// Maximum supported SQ/CQ ring entries.
+pub const MAX_RING_ENTRIES: u32 = 4096;
+/// Default SQ/CQ ring entries.
+pub const DEFAULT_RING_ENTRIES: u32 = 64;
+/// Minimum per-buffer size (4 KiB).
+pub const MIN_BUF_SIZE: usize = 4 * 1024;
+/// Maximum per-buffer size (1 MiB).
+pub const MAX_BUF_SIZE: usize = 1024 * 1024;
+/// Default per-buffer size (64 KiB).
+pub const DEFAULT_BUF_SIZE: usize = 64 * 1024;
+/// Maximum number of fixed registered buffers per ring.
+pub const MAX_REGISTERED_BUFFERS: usize = 64;
+/// Default number of fixed registered buffers per ring.
+pub const DEFAULT_REGISTERED_BUFFERS: usize = 2;
+
+/// Configuration for the experimental `io_uring` relay path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IoUringConfig {
+    /// Master toggle. Disabled by default; enable via `XRUST_IO_URING=1`.
+    pub enabled: bool,
+    /// Number of submission queue entries (must be a power of two in `2..=4096`).
+    pub ring_entries: u32,
+    /// Request `IORING_SETUP_SQPOLL` kernel polling thread (falls back if `EPERM`).
+    pub sqpoll: bool,
+    /// Size in bytes of each transfer buffer (`4 KiB..=1 MiB`).
+    pub buf_size: usize,
+    /// Number of fixed buffers registered with `IORING_REGISTER_BUFFERS` (`0..=64`).
+    /// `0` disables buffer registration and uses regular `IORING_OP_READ`/`WRITE`.
+    pub registered_buffers: usize,
+}
+
+impl Default for IoUringConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ring_entries: DEFAULT_RING_ENTRIES,
+            sqpoll: false,
+            buf_size: DEFAULT_BUF_SIZE,
+            registered_buffers: DEFAULT_REGISTERED_BUFFERS,
+        }
+    }
+}
+
+/// Validation error for [`IoUringConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    RingEntriesNotPowerOfTwo(u32),
+    RingEntriesOutOfRange(u32),
+    BufSizeOutOfRange(usize),
+    TooManyRegisteredBuffers(usize),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RingEntriesNotPowerOfTwo(n) => {
+                write!(f, "io_uring ring_entries ({n}) must be a power of two")
+            }
+            Self::RingEntriesOutOfRange(n) => write!(
+                f,
+                "io_uring ring_entries ({n}) must be in {MIN_RING_ENTRIES}..={MAX_RING_ENTRIES}"
+            ),
+            Self::BufSizeOutOfRange(n) => write!(
+                f,
+                "io_uring buf_size ({n}) must be in {MIN_BUF_SIZE}..={MAX_BUF_SIZE}"
+            ),
+            Self::TooManyRegisteredBuffers(n) => write!(
+                f,
+                "io_uring registered_buffers ({n}) exceeds maximum {MAX_REGISTERED_BUFFERS}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl IoUringConfig {
+    /// Builds configuration from process environment variables:
+    /// - `XRUST_IO_URING` (`1`/`true`/`yes`/`on`, default disabled)
+    /// - `XRUST_IO_URING_ENTRIES`
+    /// - `XRUST_IO_URING_SQPOLL`
+    /// - `XRUST_IO_URING_BUF_SIZE`
+    /// - `XRUST_IO_URING_REGISTERED_BUFFERS`
+    pub fn from_env() -> Self {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Pure, testable variant of [`Self::from_env`] accepting a custom lookup function.
+    pub fn from_env_with<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+        if let Some(val) = lookup("XRUST_IO_URING") {
+            cfg.enabled = parse_bool_flag(&val);
+        }
+        if let Some(val) = lookup("XRUST_IO_URING_ENTRIES")
+            && let Ok(n) = val.trim().parse::<u32>()
+        {
+            cfg.ring_entries = n;
+        }
+        if let Some(val) = lookup("XRUST_IO_URING_SQPOLL") {
+            cfg.sqpoll = parse_bool_flag(&val);
+        }
+        if let Some(val) = lookup("XRUST_IO_URING_BUF_SIZE")
+            && let Ok(n) = val.trim().parse::<usize>()
+        {
+            cfg.buf_size = n;
+        }
+        if let Some(val) = lookup("XRUST_IO_URING_REGISTERED_BUFFERS")
+            && let Ok(n) = val.trim().parse::<usize>()
+        {
+            cfg.registered_buffers = n;
+        }
+        cfg
+    }
+
+    /// Validates all ring and buffer parameters.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(MIN_RING_ENTRIES..=MAX_RING_ENTRIES).contains(&self.ring_entries) {
+            return Err(ConfigError::RingEntriesOutOfRange(self.ring_entries));
+        }
+        if !self.ring_entries.is_power_of_two() {
+            return Err(ConfigError::RingEntriesNotPowerOfTwo(self.ring_entries));
+        }
+        if !(MIN_BUF_SIZE..=MAX_BUF_SIZE).contains(&self.buf_size) {
+            return Err(ConfigError::BufSizeOutOfRange(self.buf_size));
+        }
+        if self.registered_buffers > MAX_REGISTERED_BUFFERS {
+            return Err(ConfigError::TooManyRegisteredBuffers(
+                self.registered_buffers,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns a clamped, valid copy of this configuration.
+    pub fn sanitized(&self) -> Self {
+        let clamped_entries = self
+            .ring_entries
+            .clamp(MIN_RING_ENTRIES, MAX_RING_ENTRIES)
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_RING_ENTRIES)
+            .min(MAX_RING_ENTRIES);
+        Self {
+            enabled: self.enabled,
+            ring_entries: clamped_entries,
+            sqpoll: self.sqpoll,
+            buf_size: self.buf_size.clamp(MIN_BUF_SIZE, MAX_BUF_SIZE),
+            registered_buffers: self.registered_buffers.min(MAX_REGISTERED_BUFFERS),
+        }
+    }
+}
+
+fn parse_bool_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Result of probing the running kernel for `io_uring` support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeResult {
+    pub supported: bool,
+    pub features: u32,
+    pub sq_entries: u32,
+    pub cq_entries: u32,
+}
+
+/// Outcome of a one-way `io_uring` transfer attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Transfer {
+    /// Stream reached clean EOF and all bytes were written.
+    Complete,
+    /// `io_uring` became unavailable mid-transfer; caller must flush these bytes
+    /// and continue with a fallback path.
+    Buffered(Vec<u8>),
+    /// `io_uring` could not be started; caller should fall back to `splice` or `tokio::io::copy`.
+    Fallback,
+}
+
+/// Which data-plane backend actually handled a [`copy_tcp`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    IoUring,
+    Splice,
+    TokioCopy,
+}
+
+/// Returns the cached process-wide [`IoUringConfig`] parsed from environment variables.
+pub fn global_config() -> &'static IoUringConfig {
+    static CONFIG: OnceLock<IoUringConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| IoUringConfig::from_env().sanitized())
+}
+
+/// Returns `true` if `XRUST_IO_URING` is explicitly enabled in the environment.
+pub fn requested() -> bool {
+    global_config().enabled
+}
+
+/// Returns `true` if the running kernel supports `io_uring_setup` (cached).
+pub fn kernel_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| probe_kernel_support().is_ok_and(|p| p.supported))
+}
+
+/// Returns `true` when `XRUST_IO_URING` is enabled AND the kernel supports `io_uring`.
+pub fn enabled() -> bool {
+    requested() && kernel_supported()
+}
+
+/// Probes kernel `io_uring` availability via `io_uring_setup(2)`.
+pub fn probe_kernel_support() -> io::Result<ProbeResult> {
+    imp::probe_kernel_support()
+}
+
+/// Copies bytes one-way from `input` to `output` using `io_uring` when available.
+pub async fn copy(
+    input: &TcpStream,
+    output: &TcpStream,
+    config: &IoUringConfig,
+    written: impl FnMut(usize),
+) -> io::Result<Transfer> {
+    copy_shaped(input, output, config, None, written).await
+}
+
+/// Copies bytes one-way from `input` to `output` using `io_uring` with optional
+/// traffic shaping, mirroring [`crate::splice::copy_shaped`].
+pub async fn copy_shaped(
+    input: &TcpStream,
+    output: &TcpStream,
+    config: &IoUringConfig,
+    shaper: Option<(&crate::state::Meter, bool)>,
+    written: impl FnMut(usize),
+) -> io::Result<Transfer> {
+    if !config.enabled || !kernel_supported() {
+        return Ok(Transfer::Fallback);
+    }
+    imp::copy_shaped(input, output, config, shaper, written).await
+}
+
+/// Bidirectional TCP relay using the process-wide `IoUringConfig`, automatically
+/// falling back to `crate::splice::copy_tcp` or `crate::half_close::copy`.
+pub async fn copy_tcp(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    idle: Duration,
+) -> io::Result<Backend> {
+    copy_tcp_with_config(a, b, idle, global_config()).await
+}
+
+/// Bidirectional TCP relay with an explicit [`IoUringConfig`].
+pub async fn copy_tcp_with_config(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    idle: Duration,
+    config: &IoUringConfig,
+) -> io::Result<Backend> {
+    if config.enabled && kernel_supported() {
+        let cfg = config.sanitized();
+        if imp::try_copy_tcp(a, b, idle, &cfg).await? {
+            return Ok(Backend::IoUring);
+        }
+    }
+    if crate::splice::enabled() {
+        crate::splice::copy_tcp(a, b, idle).await?;
+        return Ok(Backend::Splice);
+    }
+    copy_tcp_tokio(a, b, idle).await?;
+    Ok(Backend::TokioCopy)
+}
+
+async fn copy_tcp_tokio(a: &mut TcpStream, b: &mut TcpStream, idle: Duration) -> io::Result<()> {
+    let (mut a_read, mut a_write) = a.split();
+    let (mut b_read, mut b_write) = b.split();
+    let progress = crate::half_close::Progress::default();
+    let up_progress = progress.clone();
+    let up = async {
+        let mut reader = up_progress.reader(&mut a_read);
+        crate::half_close::copy(&mut reader, &mut b_write).await?;
+        let _ = b_write.shutdown().await;
+        Ok::<_, io::Error>(())
+    };
+    let down_progress = progress.clone();
+    let down = async {
+        let mut reader = down_progress.reader(&mut b_read);
+        crate::half_close::copy(&mut reader, &mut a_write).await?;
+        let _ = a_write.shutdown().await;
+        Ok::<_, io::Error>(())
+    };
+    crate::half_close::until_idle(
+        crate::half_close::join(up, down, progress.clone()),
+        progress,
+        idle,
+    )
+    .await
+}
+
+/// Generic bidirectional fallback relay for arbitrary `AsyncRead + AsyncWrite`
+/// streams (including `tokio::io::DuplexStream`).
+pub async fn copy_bidirectional_fallback<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::io::copy_bidirectional(a, b).await
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::io::{self, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncWriteExt, Interest};
+    use tokio::net::TcpStream;
+
+    use super::{IoUringConfig, ProbeResult, Transfer};
+
+    // Linux io_uring ABI constants (from <linux/io_uring.h>).
+    const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+    const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+    const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+    const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
+    const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+
+    const IORING_REGISTER_BUFFERS: libc::c_uint = 0;
+    const IORING_UNREGISTER_BUFFERS: libc::c_uint = 1;
+
+    const IORING_OFF_SQ_RING: libc::off_t = 0;
+    const IORING_OFF_CQ_RING: libc::off_t = 0x8000_0000;
+    const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
+
+    const IORING_OP_READ_FIXED: u8 = 4;
+    const IORING_OP_WRITE_FIXED: u8 = 5;
+    const IORING_OP_READ: u8 = 22;
+    const IORING_OP_WRITE: u8 = 23;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct IoSqringOffsets {
+        head: u32,
+        tail: u32,
+        ring_mask: u32,
+        ring_entries: u32,
+        flags: u32,
+        dropped: u32,
+        array: u32,
+        resv1: u32,
+        user_addr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct IoCqringOffsets {
+        head: u32,
+        tail: u32,
+        ring_mask: u32,
+        ring_entries: u32,
+        overflow: u32,
+        cqes: u32,
+        flags: u32,
+        resv1: u32,
+        user_addr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct IoUringParams {
+        sq_entries: u32,
+        cq_entries: u32,
+        flags: u32,
+        sq_thread_cpu: u32,
+        sq_thread_idle: u32,
+        features: u32,
+        wq_fd: u32,
+        resv: [u32; 3],
+        sq_off: IoSqringOffsets,
+        cq_off: IoCqringOffsets,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct IoUringSqe {
+        opcode: u8,
+        flags: u8,
+        ioprio: u16,
+        fd: i32,
+        off: u64,
+        addr: u64,
+        len: u32,
+        op_flags: u32,
+        user_data: u64,
+        buf_index: u16,
+        personality: u16,
+        splice_fd_in: i32,
+        addr3: u64,
+        __pad2: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct IoUringCqe {
+        user_data: u64,
+        res: i32,
+        flags: u32,
+    }
+
+    fn sys_io_uring_setup(entries: u32, params: &mut IoUringParams) -> io::Result<OwnedFd> {
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_setup,
+                entries as libc::c_uint,
+                params as *mut IoUringParams,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: kernel returned a valid new file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(ret as RawFd) })
+    }
+
+    fn sys_io_uring_enter(
+        ring_fd: RawFd,
+        to_submit: u32,
+        min_complete: u32,
+        flags: u32,
+    ) -> io::Result<usize> {
+        loop {
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_enter,
+                    ring_fd,
+                    to_submit,
+                    min_complete,
+                    flags,
+                    ptr::null::<libc::sigset_t>(),
+                    0usize,
+                )
+            };
+            if ret >= 0 {
+                return Ok(ret as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn sys_io_uring_register(
+        ring_fd: RawFd,
+        opcode: libc::c_uint,
+        arg: *const libc::c_void,
+        nr_args: libc::c_uint,
+    ) -> io::Result<()> {
+        let ret = unsafe { libc::syscall(libc::SYS_io_uring_register, ring_fd, opcode, arg, nr_args) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn unsupported(error: &io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(
+                libc::ENOSYS
+                    | libc::EPERM
+                    | libc::EACCES
+                    | libc::EINVAL
+                    | libc::EOPNOTSUPP
+                    | libc::ENOMEM
+            )
+        )
+    }
+
+    pub fn probe_kernel_support() -> io::Result<ProbeResult> {
+        let mut params = IoUringParams::default();
+        match sys_io_uring_setup(2, &mut params) {
+            Ok(_fd) => Ok(ProbeResult {
+                supported: true,
+                features: params.features,
+                sq_entries: params.sq_entries,
+                cq_entries: params.cq_entries,
+            }),
+            Err(err) if unsupported(&err) => Ok(ProbeResult {
+                supported: false,
+                features: 0,
+                sq_entries: 0,
+                cq_entries: 0,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    struct MmapRegion {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    // SAFETY: Each `IoUring` instance is owned by a single task at a time.
+    unsafe impl Send for MmapRegion {}
+
+    impl MmapRegion {
+        fn map(fd: RawFd, len: usize, offset: libc::off_t) -> io::Result<Self> {
+            let ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_POPULATE,
+                    fd,
+                    offset,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                ptr: ptr.cast(),
+                len,
+            })
+        }
+    }
+
+    impl Drop for MmapRegion {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.len > 0 {
+                unsafe {
+                    libc::munmap(self.ptr.cast(), self.len);
+                }
+            }
+        }
+    }
+
+    /// Minimal, zero-dependency Linux `io_uring` instance with optional fixed
+    /// buffer registration.
+    struct Ring {
+        fd: OwnedFd,
+        sq_ring: MmapRegion,
+        cq_ring: Option<MmapRegion>,
+        sqes: MmapRegion,
+        sq_off: IoSqringOffsets,
+        cq_off: IoCqringOffsets,
+        sqpoll: bool,
+        buffers: Vec<Vec<u8>>,
+        registered: bool,
+        next_user_data: u64,
+    }
+
+    impl Ring {
+        fn new(config: &IoUringConfig) -> io::Result<Self> {
+            let cfg = config.sanitized();
+            let mut params = IoUringParams::default();
+            let mut sqpoll = cfg.sqpoll;
+            if sqpoll {
+                params.flags = IORING_SETUP_SQPOLL;
+                params.sq_thread_idle = 1000;
+            }
+            let fd = match sys_io_uring_setup(cfg.ring_entries, &mut params) {
+                Ok(fd) => fd,
+                Err(err) if sqpoll && unsupported(&err) => {
+                    // Unprivileged containers often reject SQPOLL; retry without it.
+                    sqpoll = false;
+                    params = IoUringParams::default();
+                    sys_io_uring_setup(cfg.ring_entries, &mut params)?
+                }
+                Err(err) => return Err(err),
+            };
+
+            let sq_ring_size =
+                params.sq_off.array as usize + (params.sq_entries as usize) * size_of::<u32>();
+            let cq_ring_size = params.cq_off.cqes as usize
+                + (params.cq_entries as usize) * size_of::<IoUringCqe>();
+            let single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+            let sq_map_len = if single_mmap {
+                sq_ring_size.max(cq_ring_size)
+            } else {
+                sq_ring_size
+            };
+
+            let sq_ring = MmapRegion::map(fd.as_raw_fd(), sq_map_len, IORING_OFF_SQ_RING)?;
+            let cq_ring = if single_mmap {
+                None
+            } else {
+                Some(MmapRegion::map(
+                    fd.as_raw_fd(),
+                    cq_ring_size,
+                    IORING_OFF_CQ_RING,
+                )?)
+            };
+            let sqes_len = (params.sq_entries as usize) * size_of::<IoUringSqe>();
+            let sqes = MmapRegion::map(fd.as_raw_fd(), sqes_len, IORING_OFF_SQES)?;
+
+            let buf_count = cfg.registered_buffers.max(1);
+            let mut buffers: Vec<Vec<u8>> = (0..buf_count).map(|_| vec![0u8; cfg.buf_size]).collect();
+            let mut registered = false;
+            if cfg.registered_buffers > 0 {
+                let iovecs: Vec<libc::iovec> = buffers
+                    .iter_mut()
+                    .map(|b| libc::iovec {
+                        iov_base: b.as_mut_ptr().cast(),
+                        iov_len: b.len(),
+                    })
+                    .collect();
+                if sys_io_uring_register(
+                    fd.as_raw_fd(),
+                    IORING_REGISTER_BUFFERS,
+                    iovecs.as_ptr().cast(),
+                    iovecs.len() as libc::c_uint,
+                )
+                .is_ok()
+                {
+                    registered = true;
+                }
+            }
+
+            Ok(Self {
+                fd,
+                sq_ring,
+                cq_ring,
+                sqes,
+                sq_off: params.sq_off,
+                cq_off: params.cq_off,
+                sqpoll,
+                buffers,
+                registered,
+                next_user_data: 1,
+            })
+        }
+
+        fn cq_base(&self) -> *mut u8 {
+            self.cq_ring
+                .as_ref()
+                .map_or(self.sq_ring.ptr, |region| region.ptr)
+        }
+
+        fn buffer_slice(&self, idx: usize, len: usize) -> &[u8] {
+            &self.buffers[idx][..len]
+        }
+
+        fn submit_and_wait(&mut self, sqe: IoUringSqe) -> io::Result<i32> {
+            unsafe {
+                let sq_tail = &*(self.sq_ring.ptr.add(self.sq_off.tail as usize) as *const AtomicU32);
+                let sq_mask = *(self.sq_ring.ptr.add(self.sq_off.ring_mask as usize) as *const u32);
+                let sq_array = self.sq_ring.ptr.add(self.sq_off.array as usize) as *mut u32;
+
+                let tail = sq_tail.load(Ordering::Relaxed);
+                let index = tail & sq_mask;
+                let sqe_slot = (self.sqes.ptr as *mut IoUringSqe).add(index as usize);
+                ptr::write(sqe_slot, sqe);
+                ptr::write(sq_array.add(index as usize), index);
+                sq_tail.store(tail.wrapping_add(1), Ordering::Release);
+
+                let mut enter_flags = IORING_ENTER_GETEVENTS;
+                let mut to_submit = 1u32;
+                if self.sqpoll {
+                    let sq_flags =
+                        &*(self.sq_ring.ptr.add(self.sq_off.flags as usize) as *const AtomicU32);
+                    if (sq_flags.load(Ordering::Acquire) & IORING_SQ_NEED_WAKEUP) != 0 {
+                        enter_flags |= IORING_ENTER_SQ_WAKEUP;
+                    } else {
+                        to_submit = 0;
+                    }
+                }
+                sys_io_uring_enter(self.fd.as_raw_fd(), to_submit, 1, enter_flags)?;
+
+                let cq_base = self.cq_base();
+                let cq_head = &*(cq_base.add(self.cq_off.head as usize) as *const AtomicU32);
+                let cq_tail = &*(cq_base.add(self.cq_off.tail as usize) as *const AtomicU32);
+                let cq_mask = *(cq_base.add(self.cq_off.ring_mask as usize) as *const u32);
+                let cqes = cq_base.add(self.cq_off.cqes as usize) as *const IoUringCqe;
+
+                let head = cq_head.load(Ordering::Relaxed);
+                if head == cq_tail.load(Ordering::Acquire) {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                let cqe = ptr::read(cqes.add((head & cq_mask) as usize));
+                cq_head.store(head.wrapping_add(1), Ordering::Release);
+                Ok(cqe.res)
+            }
+        }
+
+        fn read_once(&mut self, fd: RawFd, buf_idx: usize, max_len: usize) -> io::Result<usize> {
+            let buf = &mut self.buffers[buf_idx];
+            let len = max_len.min(buf.len()) as u32;
+            let user_data = self.next_user_data;
+            self.next_user_data = self.next_user_data.wrapping_add(1);
+            let sqe = IoUringSqe {
+                opcode: if self.registered {
+                    IORING_OP_READ_FIXED
+                } else {
+                    IORING_OP_READ
+                },
+                fd,
+                off: u64::MAX, // current stream offset (-1)
+                addr: buf.as_mut_ptr() as u64,
+                len,
+                user_data,
+                buf_index: if self.registered { buf_idx as u16 } else { 0 },
+                ..Default::default()
+            };
+            let res = self.submit_and_wait(sqe)?;
+            if res < 0 {
+                return Err(io::Error::from_raw_os_error(-res));
+            }
+            Ok(res as usize)
+        }
+
+        fn write_once(
+            &mut self,
+            fd: RawFd,
+            buf_idx: usize,
+            offset: usize,
+            len: usize,
+        ) -> io::Result<usize> {
+            let buf = &self.buffers[buf_idx];
+            let user_data = self.next_user_data;
+            self.next_user_data = self.next_user_data.wrapping_add(1);
+            let sqe = IoUringSqe {
+                opcode: if self.registered {
+                    IORING_OP_WRITE_FIXED
+                } else {
+                    IORING_OP_WRITE
+                },
+                fd,
+                off: u64::MAX,
+                addr: unsafe { buf.as_ptr().add(offset) } as u64,
+                len: len as u32,
+                user_data,
+                buf_index: if self.registered { buf_idx as u16 } else { 0 },
+                ..Default::default()
+            };
+            let res = self.submit_and_wait(sqe)?;
+            if res < 0 {
+                return Err(io::Error::from_raw_os_error(-res));
+            }
+            Ok(res as usize)
+        }
+    }
+
+    impl Drop for Ring {
+        fn drop(&mut self) {
+            if self.registered {
+                let _ = sys_io_uring_register(
+                    self.fd.as_raw_fd(),
+                    IORING_UNREGISTER_BUFFERS,
+                    ptr::null(),
+                    0,
+                );
+            }
+        }
+    }
+
+    pub async fn copy_shaped(
+        input: &TcpStream,
+        output: &TcpStream,
+        config: &IoUringConfig,
+        shaper: Option<(&crate::state::Meter, bool)>,
+        mut written: impl FnMut(usize),
+    ) -> io::Result<Transfer> {
+        let mut ring = match Ring::new(config) {
+            Ok(ring) => ring,
+            Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
+            Err(err) => return Err(err),
+        };
+        let buf_cap = ring.buffers[0].len();
+        loop {
+            let chunk = shaper
+                .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
+                .map_or(buf_cap, |limit| limit.min(buf_cap).max(1));
+
+            let read_n = match input
+                .async_io(Interest::READABLE, || {
+                    ring.read_once(input.as_raw_fd(), 0, chunk)
+                })
+                .await
+            {
+                Ok(0) => return Ok(Transfer::Complete),
+                Ok(n) => n,
+                Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
+                Err(err) => return Err(err),
+            };
+
+            let mut offset = 0usize;
+            while offset < read_n {
+                let remaining = read_n - offset;
+                let n = match output
+                    .async_io(Interest::WRITABLE, || {
+                        ring.write_once(output.as_raw_fd(), 0, offset, remaining)
+                    })
+                    .await
+                {
+                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                    Ok(n) => n,
+                    Err(err) if unsupported(&err) => {
+                        return Ok(Transfer::Buffered(
+                            ring.buffer_slice(0, read_n)[offset..].to_vec(),
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
+                offset += n;
+                written(n);
+            }
+
+            if let Some((meter, uplink)) = shaper {
+                let wait = meter.reserve_shape(read_n, uplink);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
+
+    pub async fn try_copy_tcp(
+        a: &mut TcpStream,
+        b: &mut TcpStream,
+        idle: Duration,
+        config: &IoUringConfig,
+    ) -> io::Result<bool> {
+        use tokio::net::tcp::{ReadHalf, WriteHalf};
+
+        // Verify a ring can be created before committing to the io_uring path.
+        if let Err(err) = Ring::new(config) {
+            if unsupported(&err) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+
+        let progress = crate::half_close::Progress::default();
+        async fn relay(
+            mut read: ReadHalf<'_>,
+            mut write: WriteHalf<'_>,
+            config: &IoUringConfig,
+            progress: crate::half_close::Progress,
+        ) -> io::Result<()> {
+            match copy_shaped(read.as_ref(), write.as_ref(), config, None, |n| {
+                progress.add(n)
+            })
+            .await?
+            {
+                Transfer::Complete => {}
+                Transfer::Buffered(tail) => {
+                    write.write_all(&tail).await?;
+                    let mut reader = progress.reader(&mut read);
+                    crate::half_close::copy(&mut reader, &mut write).await?;
+                }
+                Transfer::Fallback => {
+                    let mut reader = progress.reader(&mut read);
+                    crate::half_close::copy(&mut reader, &mut write).await?;
+                }
+            }
+            write.shutdown().await
+        }
+
+        let (a_read, a_write) = a.split();
+        let (b_read, b_write) = b.split();
+        let up = relay(a_read, b_write, config, progress.clone());
+        let down = relay(b_read, a_write, config, progress.clone());
+        crate::half_close::until_idle(
+            async move {
+                tokio::try_join!(up, down)?;
+                Ok(())
+            },
+            progress,
+            idle,
+        )
+        .await?;
+        Ok(true)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use std::io;
+    use std::time::Duration;
+
+    use tokio::net::TcpStream;
+
+    use super::{IoUringConfig, ProbeResult, Transfer};
+
+    pub fn probe_kernel_support() -> io::Result<ProbeResult> {
+        Ok(ProbeResult {
+            supported: false,
+            features: 0,
+            sq_entries: 0,
+            cq_entries: 0,
+        })
+    }
+
+    pub async fn copy_shaped(
+        _input: &TcpStream,
+        _output: &TcpStream,
+        _config: &IoUringConfig,
+        _shaper: Option<(&crate::state::Meter, bool)>,
+        _written: impl FnMut(usize),
+    ) -> io::Result<Transfer> {
+        Ok(Transfer::Fallback)
+    }
+
+    pub async fn try_copy_tcp(
+        _a: &mut TcpStream,
+        _b: &mut TcpStream,
+        _idle: Duration,
+        _config: &IoUringConfig,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[test]
+    fn default_config_is_disabled_and_valid() {
+        let cfg = IoUringConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.ring_entries, DEFAULT_RING_ENTRIES);
+        assert!(!cfg.sqpoll);
+        assert_eq!(cfg.buf_size, DEFAULT_BUF_SIZE);
+        assert_eq!(cfg.registered_buffers, DEFAULT_REGISTERED_BUFFERS);
+        assert_eq!(cfg.validate(), Ok(()));
+    }
+
+    #[test]
+    fn config_serde_roundtrip() {
+        let cfg = IoUringConfig {
+            enabled: true,
+            ring_entries: 128,
+            sqpoll: true,
+            buf_size: 128 * 1024,
+            registered_buffers: 8,
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: IoUringConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn env_toggle_and_tuning_parsing() {
+        let empty = IoUringConfig::from_env_with(|_| None);
+        assert!(!empty.enabled);
+
+        let mut env = HashMap::new();
+        env.insert("XRUST_IO_URING", "1");
+        env.insert("XRUST_IO_URING_ENTRIES", "256");
+        env.insert("XRUST_IO_URING_SQPOLL", "true");
+        env.insert("XRUST_IO_URING_BUF_SIZE", "131072");
+        env.insert("XRUST_IO_URING_REGISTERED_BUFFERS", "4");
+
+        let parsed = IoUringConfig::from_env_with(|k| env.get(k).map(|v| (*v).to_string()));
+        assert!(parsed.enabled);
+        assert_eq!(parsed.ring_entries, 256);
+        assert!(parsed.sqpoll);
+        assert_eq!(parsed.buf_size, 131_072);
+        assert_eq!(parsed.registered_buffers, 4);
+        assert_eq!(parsed.validate(), Ok(()));
+
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            let c = IoUringConfig::from_env_with(|k| {
+                (k == "XRUST_IO_URING").then(|| truthy.to_string())
+            });
+            assert!(c.enabled, "expected {truthy:?} to enable io_uring");
+        }
+        for falsy in ["0", "false", "no", "off", "", "invalid"] {
+            let c = IoUringConfig::from_env_with(|k| {
+                (k == "XRUST_IO_URING").then(|| falsy.to_string())
+            });
+            assert!(!c.enabled, "expected {falsy:?} to keep io_uring disabled");
+        }
+    }
+
+    #[test]
+    fn ring_parameter_validation_and_sanitization() {
+        let bad_pow2 = IoUringConfig {
+            ring_entries: 48,
+            ..Default::default()
+        };
+        assert_eq!(
+            bad_pow2.validate(),
+            Err(ConfigError::RingEntriesNotPowerOfTwo(48))
+        );
+        assert_eq!(bad_pow2.sanitized().ring_entries, 64);
+
+        let too_small = IoUringConfig {
+            ring_entries: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            too_small.validate(),
+            Err(ConfigError::RingEntriesOutOfRange(1))
+        );
+        assert_eq!(too_small.sanitized().ring_entries, MIN_RING_ENTRIES);
+
+        let too_large = IoUringConfig {
+            ring_entries: 16_384,
+            ..Default::default()
+        };
+        assert_eq!(
+            too_large.validate(),
+            Err(ConfigError::RingEntriesOutOfRange(16_384))
+        );
+        assert_eq!(too_large.sanitized().ring_entries, MAX_RING_ENTRIES);
+
+        let bad_buf = IoUringConfig {
+            buf_size: 512,
+            ..Default::default()
+        };
+        assert_eq!(bad_buf.validate(), Err(ConfigError::BufSizeOutOfRange(512)));
+        assert_eq!(bad_buf.sanitized().buf_size, MIN_BUF_SIZE);
+
+        let too_many_bufs = IoUringConfig {
+            registered_buffers: MAX_REGISTERED_BUFFERS + 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            too_many_bufs.validate(),
+            Err(ConfigError::TooManyRegisteredBuffers(
+                MAX_REGISTERED_BUFFERS + 1
+            ))
+        );
+        assert_eq!(
+            too_many_bufs.sanitized().registered_buffers,
+            MAX_REGISTERED_BUFFERS
+        );
+    }
+
+    #[test]
+    fn kernel_probe_completes_without_error() {
+        let probe = probe_kernel_support().expect("probe should handle unsupported kernels");
+        #[cfg(not(target_os = "linux"))]
+        assert!(!probe.supported);
+        if probe.supported {
+            assert!(probe.sq_entries >= 2);
+            assert!(probe.cq_entries >= probe.sq_entries);
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_relay_over_duplex_streams() -> io::Result<()> {
+        let (mut client_a, mut relay_a) = tokio::io::duplex(8 * 1024);
+        let (mut relay_b, mut client_b) = tokio::io::duplex(8 * 1024);
+
+        let up_payload: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
+        let down_payload: Vec<u8> = (0..49_152).map(|i| ((i * 7) % 241) as u8).collect();
+
+        let relay = tokio::spawn(async move {
+            copy_bidirectional_fallback(&mut relay_a, &mut relay_b).await
+        });
+
+        let up_expected = up_payload.clone();
+        let down_expected = down_payload.clone();
+        let a_side = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(client_a);
+            let write_fut = async move {
+                w.write_all(&up_payload).await?;
+                w.shutdown().await
+            };
+            let read_fut = async move {
+                let mut got = Vec::new();
+                r.read_to_end(&mut got).await?;
+                Ok::<_, io::Error>(got)
+            };
+            let ((), got) = tokio::try_join!(write_fut, read_fut)?;
+            assert_eq!(got, down_expected);
+            Ok::<_, io::Error>(())
+        });
+        let b_side = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(client_b);
+            let write_fut = async move {
+                w.write_all(&down_payload).await?;
+                w.shutdown().await
+            };
+            let read_fut = async move {
+                let mut got = Vec::new();
+                r.read_to_end(&mut got).await?;
+                Ok::<_, io::Error>(got)
+            };
+            let ((), got) = tokio::try_join!(write_fut, read_fut)?;
+            assert_eq!(got, up_expected);
+            Ok::<_, io::Error>(())
+        });
+
+        let (tx, rx) = relay.await.unwrap()?;
+        a_side.await.unwrap()?;
+        b_side.await.unwrap()?;
+        assert_eq!(tx, 65_536);
+        assert_eq!(rx, 49_152);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_respects_disabled_config_and_transfers_bidirectionally() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let (mut client, (mut relay_a, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+        let (mut relay_b, (mut origin, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+
+        let up_payload: Vec<u8> = (0..131_072).map(|i| (i % 199) as u8).collect();
+        let down_payload: Vec<u8> = (0..98_304).map(|i| ((i * 3) % 197) as u8).collect();
+
+        let cfg = IoUringConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let relay = tokio::spawn(async move {
+            copy_tcp_with_config(&mut relay_a, &mut relay_b, Duration::from_secs(5), &cfg).await
+        });
+
+        let up_expected = up_payload.clone();
+        let down_expected = down_payload.clone();
+        let c_task = tokio::spawn(async move {
+            client.write_all(&up_payload).await?;
+            client.shutdown().await?;
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await?;
+            assert_eq!(got, down_expected);
+            Ok::<_, io::Error>(())
+        });
+        let o_task = tokio::spawn(async move {
+            origin.write_all(&down_payload).await?;
+            origin.shutdown().await?;
+            let mut got = Vec::new();
+            origin.read_to_end(&mut got).await?;
+            assert_eq!(got, up_expected);
+            Ok::<_, io::Error>(())
+        });
+
+        let backend = relay.await.unwrap()?;
+        c_task.await.unwrap()?;
+        o_task.await.unwrap()?;
+        assert_ne!(backend, Backend::IoUring);
+        Ok(())
+    }
+}

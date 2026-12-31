@@ -331,6 +331,10 @@ mod imp {
         b: &mut TcpStream,
         idle: std::time::Duration,
     ) -> io::Result<()> {
+        if crate::io_uring_copy::enabled() {
+            let _ = Box::pin(crate::io_uring_copy::copy_tcp(a, b, idle)).await?;
+            return Ok(());
+        }
         use tokio::net::tcp::{ReadHalf, WriteHalf};
         let progress = crate::half_close::Progress::default();
         async fn relay(
@@ -690,6 +694,10 @@ mod imp {
         b: &mut TcpStream,
         idle: std::time::Duration,
     ) -> io::Result<()> {
+        if crate::io_uring_copy::enabled() {
+            let _ = Box::pin(crate::io_uring_copy::copy_tcp(a, b, idle)).await?;
+            return Ok(());
+        }
         use tokio::io::AsyncWriteExt;
         let (mut a_read, mut a_write) = a.split();
         let (mut b_read, mut b_write) = b.split();

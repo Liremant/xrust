@@ -957,7 +957,7 @@ impl AsyncWrite for GrpcWrite {
             max_payload
         };
         self.outgoing.clear();
-        self.outgoing.reserve(8 + payload_len);
+        self.outgoing.reserve(9 + payload_len);
         put_hunk(&mut self.outgoing, &src[..payload_len]);
         self.send_outgoing(cap)?;
         Poll::Ready(Ok(payload_len))

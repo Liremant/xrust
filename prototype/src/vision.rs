@@ -36,6 +36,15 @@ pub struct Encoder {
     tls_record_is_app_data: bool,
 }
 
+/// Result of [`Encoder::encode_into`]: whether the caller should switch to raw
+/// direct copy after writing the encoded bytes, and where the unpadded raw tail
+/// begins inside the caller's input slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodeResult {
+    pub switch_to_direct: bool,
+    pub raw_tail_start: usize,
+}
+
 pub struct Output {
     pub bytes: Vec<u8>,
     /// Everything after these bytes goes to the raw socket.
@@ -84,45 +93,45 @@ impl Encoder {
         bytes
     }
 
-    pub fn encode(&mut self, data: &[u8]) -> Output {
+    /// Encodes `data` into `out` without allocating an intermediate buffer.
+    pub fn encode_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> EncodeResult {
         if self.packets_to_filter > 0 {
             self.filter(data);
         }
         if !self.padding {
-            return Output {
-                bytes: data.to_vec(),
+            out.extend_from_slice(data);
+            return EncodeResult {
                 switch_to_direct: false,
                 raw_tail_start: data.len(),
             };
         }
         if self.is_tls {
             if let Some(split) = self.scan_tls_records(data) {
-                return self.finish_tls_padding(data, split);
+                return self.finish_tls_padding_into(data, split, out);
             }
             if self.tls_record_remaining > 0 && self.tls_record_is_app_data {
-                let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
+                out.reserve(estimate_padded_cap(data.len()));
                 for_each_reshaped(data, |buffer, _| {
-                    self.pad(&mut bytes, buffer, CONTINUE, true);
+                    self.pad(out, buffer, CONTINUE, true);
                 });
-                return Output {
-                    bytes,
+                return EncodeResult {
                     switch_to_direct: false,
                     raw_tail_start: data.len(),
                 };
             }
         }
-        let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
+        out.reserve(estimate_padded_cap(data.len()));
         let long = self.is_tls;
         let mut stopped = false;
         for_each_reshaped(data, |buffer, is_last| {
             if stopped {
-                bytes.extend_from_slice(buffer);
+                out.extend_from_slice(buffer);
                 return;
             }
             if !self.tls12_or_above && self.packets_to_filter <= 1 {
                 // As Xray: end padding one packet early for older receivers.
                 self.padding = false;
-                self.pad(&mut bytes, buffer, END, long);
+                self.pad(out, buffer, END, long);
                 stopped = true;
                 return;
             }
@@ -131,12 +140,25 @@ impl Encoder {
                 (true, false) => END,
                 (true, true) => DIRECT,
             };
-            self.pad(&mut bytes, buffer, command, long);
+            self.pad(out, buffer, command, long);
         });
-        Output {
-            bytes,
+        EncodeResult {
             switch_to_direct: false,
             raw_tail_start: data.len(),
+        }
+    }
+
+    pub fn encode(&mut self, data: &[u8]) -> Output {
+        let mut bytes = Vec::with_capacity(if self.padding {
+            estimate_padded_cap(data.len())
+        } else {
+            data.len()
+        });
+        let res = self.encode_into(data, &mut bytes);
+        Output {
+            bytes,
+            switch_to_direct: res.switch_to_direct,
+            raw_tail_start: res.raw_tail_start,
         }
     }
 
@@ -203,8 +225,13 @@ impl Encoder {
         None
     }
 
-    fn finish_tls_padding(&mut self, data: &[u8], prefix_len: usize) -> Output {
-        let mut bytes = Vec::with_capacity(estimate_padded_cap(data.len()));
+    fn finish_tls_padding_into(
+        &mut self,
+        data: &[u8],
+        prefix_len: usize,
+        out: &mut Vec<u8>,
+    ) -> EncodeResult {
+        out.reserve(estimate_padded_cap(data.len()));
         let mut first = true;
         for_each_reshaped(&data[..prefix_len], |buffer, is_last| {
             let command = match (is_last, self.direct_allowed) {
@@ -212,20 +239,18 @@ impl Encoder {
                 (true, false) => END,
                 (true, true) => DIRECT,
             };
-            self.pad(&mut bytes, buffer, command, first);
+            self.pad(out, buffer, command, first);
             first = false;
         });
         self.padding = false;
         if self.direct_allowed {
-            Output {
-                bytes,
+            EncodeResult {
                 switch_to_direct: true,
                 raw_tail_start: prefix_len,
             }
         } else {
-            bytes.extend_from_slice(&data[prefix_len..]);
-            Output {
-                bytes,
+            out.extend_from_slice(&data[prefix_len..]);
+            EncodeResult {
                 switch_to_direct: false,
                 raw_tail_start: data.len(),
             }

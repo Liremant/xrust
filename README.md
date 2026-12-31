@@ -6,6 +6,7 @@
 
 ## Оглавление
 
+- [Гайды и примеры конфигураций](#гайды-и-примеры-конфигураций)
 - [Что добавлено сверх Xray-core](#что-добавлено-сверх-xray-core)
   - [Производительность и оптимизации](#производительность-и-оптимизации)
   - [Отпечатки TLS / REALITY (`fingerprint`)](#отпечатки-tls--reality-fingerprint)
@@ -21,6 +22,15 @@
 - [Сборка](#сборка)
 - [Запуск](#запуск)
 - [Лицензия](#лицензия)
+
+## Гайды и примеры конфигураций
+
+Готовые copy-paste примеры конфигураций и инструкции по развёртыванию расширений XRUST вынесены в [`docs/guides/`](docs/guides/):
+
+- [Протоколы и серверный ECH](docs/guides/protocols.md) — **AnyTLS**, **TUIC v5**, **ShadowTLS v3**, **NaiveProxy (H2/H3)**, **Mieru**, **ShadowQUIC**, серверный **ECH (`echServerKeys`)**.
+- [Маршрутизация, TUN, TPROXY и клиентские группы](docs/guides/routing-and-network.md) — бинарные `.srs` rule-sets, маршрутизация по процессам (`processName`/`packageName`/`uid`), Linux `TPROXY`/`autoRedirect`, Desktop TUN `autoRoute`, подписки и `proxyGroups`, расширенные `sendThrough` и `mux`/`smux`.
+- [API, Remnanode и веб-дашборды](docs/guides/api-and-remnanode.md) — переключение `api.type` (`"xray"` / `"clash"` / `"both"`), подключение **MetacubeXD / Yacd** и примеры `curl`-запросов.
+- [Шейпер скорости, Torrent Blocker и `io_uring`](docs/guides/shaper-and-tblocker.md) — локальный и глобальный кластерный `speedLimit` через Redis (`shaper_sync`), `tblocker` (`local`/`global`), экспериментальный Linux `io_uring`.
 
 ## Что добавлено сверх Xray-core
 

@@ -1,7 +1,5 @@
 # xrust Engineering Constitution
 
-> **Статус структуры (после чистки):** рабочий код теперь только `prototype/` и `crates/xcommon`; корневой `src/`, `tools/` (`cargo dev`), `fuzz/`, `benches/`, `crates/rr-*`, `docs/en`, `docs/adr` из репозитория удалены (остались в git-истории). Пункты ниже про `cargo dev`, эти каталоги и ADR относятся к удалённому ядру. Актуальная карта и команды: [docs/MAP.md](docs/MAP.md).
-
 This file is the normative engineering constitution for every contributor —
 human and autonomous coding agent alike — working in the xrust
 repository. It is binding law, not advice.
@@ -9,7 +7,7 @@ repository. It is binding law, not advice.
 - **MUST / MUST NOT / REQUIRED / SHALL / SHALL NOT** are binding requirements.
   An agent MUST NOT silently reinterpret them as suggestions.
 - **SHOULD / SHOULD NOT** may be deviated from only with a documented, concrete
-  repository-engineering reason recorded in the PR or ADR that introduces the
+  repository-engineering reason recorded in the PR that introduces the
   deviation.
 - **MAY** is genuinely optional.
 
@@ -18,9 +16,7 @@ failing check, to remove a safety boundary, to permit an otherwise-forbidden
 artifact, to reduce testing requirements, or to hide an architectural violation.
 Every modification to this file MUST have a real repository-engineering
 rationale, be reviewable on its own, and be justified in the commit/PR that
-carries it. Structural requirements of this constitution are enforced natively
-by `cargo dev repo check` and `cargo dev docs check`; weakening those gates is
-subject to the same rule.
+carries it.
 
 ## Disk Space Guardrail (Mandatory)
 
@@ -30,17 +26,16 @@ subject to the same rule.
 ## 1. Scope and authority
 
 This constitution governs all work on the xrust repository: source,
-tests, benchmarks, tooling, documentation, CI, releases, and repository
-structure. It binds human contributors and autonomous coding agents (Codex,
-Claude Code, Kiro, GLM, and any other capable agent) equally.
+tests, tooling, documentation, CI, releases, and repository structure. It binds
+human contributors and autonomous coding agents equally.
 
 Conflicting information is resolved by this precedence model:
 
 **Permanent engineering rules** (architecture, invariants, process law):
 
 1. normative rules in this file;
-2. accepted ADRs in `docs/adr/`;
-3. current code, tests, schemas, and contracts.
+2. current code, tests, schemas, and contracts;
+3. repository documentation under `docs/`.
 
 **Current execution state** (what is happening right now):
 
@@ -49,19 +44,7 @@ Conflicting information is resolved by this precedence model:
 3. fetched remote Git state (`origin/*` after `git fetch`);
 4. current GitHub PR/Issue/CI state;
 5. static prose that refers to old state — which MUST NEVER override any of the
-   above. Stale prose (old PR bodies, old issues, old documentation, old
-   handoff files) is a record of the past, not a description of the present.
-
-**Product behavior** (what the program does):
-
-1. current implementation + tests/schema/contracts;
-2. current reference documentation (`docs/en/`, `docs/zh-CN/`);
-3. historical release material (CHANGELOG, release notes).
-
-**Architecture decisions**: an accepted current ADR outranks any old
-investigation diary, note, or superseded document. Where an ADR and code
-disagree, that is a defect to surface — not an invitation to pick either
-silently.
+   above.
 
 ## 2. Fast entry procedure (mandatory for fresh sessions)
 
@@ -85,32 +68,39 @@ modifying anything:
    ```
 
 4. Identify the subsystem that owns the intended change — see
-   `docs/en/development/repository-layout.md` for the ownership map.
-5. Read the canonical subsystem documentation and relevant ADRs under
-   `docs/adr/`.
-6. Use `cargo dev` as the repository-owned tooling (`cargo dev --help`;
-   the alias is defined in `.cargo/config.toml`).
-7. Run focused validation while implementing (see §14).
-8. Commit and push coherent checkpoints (see §13).
-9. Run the full required gates before merge (see §15).
-10. Put transient execution state in the current PR or issue — never in tracked
-    repository files (see §22).
+   [docs/MAP.md](docs/MAP.md) for the repository layout and module map.
+5. Run focused validation while implementing (see §11).
+6. Commit and push coherent checkpoints (see §10).
+7. Run the required checks before merge (see §17).
 
-## 3. Project mission
+## 3. Project mission and structure
 
-xrust is a Linux-focused, single-binary VLESS + REALITY + Vision proxy
-with a unified client role and an optional NXR/Handoff line-to-landing topology.
-The current product contract — public VLESS + REALITY + Vision (+ XUDP) data
-path compatible with **unmodified stock Xray-core clients** as ingress peers,
-REALITY fallback byte-exactness, authentication, replay safety, bounded
-resources, and measured performance — is the only contract. See §6 for the
-directional interop boundary. Product scope is documented in `README.md` and
-the threat model (`docs/en/threat-model.md`); the operator-facing references
-live under `docs/en/` and `docs/zh-CN/`.
+xrust is a high-performance, single-binary Rust proxy core compatible with
+Xray-core / Remnawave deployments, supporting VLESS (REALITY, TLS, Vision,
+WS, gRPC, XHTTP, HTTPUpgrade, Mux/XUDP), Shadowsocks/SS2022, Hysteria 2,
+WireGuard, AnyTLS, TUIC v5, Finalmask, server-side ECH, `.srs` rule-sets,
+TPROXY/`auto_redirect`, process routing, and gRPC + Clash REST APIs.
+
+### Unified Cargo Workspace
+
+The repository uses a unified root Cargo workspace (`/Cargo.toml`) with
+`resolver = "2"` and two workspace members:
+
+- `prototype/` — the main `xrust` crate (binary + `rlib`/`cdylib` C ABI).
+- `crates/xcommon/` — shared primitives synced verbatim with `crust`
+  (verified via `crates/xcommon/sync.py --check`).
+
+Patched dependencies (`h2`, `h3`, `quinn`, `quinn-proto`) live under `vendor/`
+and are wired via `[patch.crates-io]` in the root `Cargo.toml`.
+
+Other top-level directories:
+
+- `fingerprints/` — TLS/QUIC fingerprint profiles and `sync_fingerprints.py`.
+- `deploy/` — systemd units and Remnawave panel patch scripts.
+- `tests/` — installer and integration tests.
+- `docs/` — Russian operational, protocol, compatibility, and benchmark guides.
 
 ## 4. Forward-only project
-
-**v2.0.0 deployment exception:** [ADR 0027](docs/adr/0027-preserve-the-existing-v18-handoff-landing.md) permits the bounded v1.8 Handoff/direct landing input and the existing `serve --config` invocation so an operator can upgrade the binary with configuration and service identity unchanged. This exception does not permit general migration machinery or silently discarded settings. The restrictions below apply outside that explicit subset.
 
 xrust supports the **current contract only**. Backward compatibility
 between xrust releases is **not a design goal**. Breaking changes are
@@ -120,8 +110,8 @@ API, CLI, or implementation.
 
 Contributors MUST NOT add complexity so that an old xrust version keeps
 working. They MUST NOT preserve obsolete configuration syntax, legacy aliases,
-migration engines, deprecated runtime behavior, compatibility shims, or old
-operational semantics merely because an earlier release used them.
+migration engines, deprecated runtime behavior, or compatibility shims merely
+because an earlier release used them.
 
 ## 5. One canonical model
 
@@ -130,150 +120,46 @@ Each concept has exactly one canonical representation:
     one concept -> one configuration representation -> one implementation
     path -> one documented meaning
 
-Contributors MUST NOT create old-field/new-field pairs, alias + canonical
-fields, legacy parser + current parser pairs, compatibility adapters, multiple
-equivalent CLI workflows, or migration pipelines embedded in production code.
+Contributors MUST NOT create old-field/new-field pairs, compatibility adapters,
+multiple equivalent CLI workflows, or migration pipelines embedded in
+production code.
 
 ## 6. Protocol compatibility ≠ product compatibility
 
 External interoperability required for **current** operation is mandatory and
-MUST stay correct: the VLESS wire protocol, REALITY interoperability, TLS
-behavior of real peers, supported operating-system interfaces, and currently
-supported external ecosystem formats.
+MUST stay correct: wire protocols (VLESS, REALITY, Vision, XUDP, Shadowsocks /
+SS2022, Hysteria 2, WireGuard, AnyTLS, TUIC v5), TLS/ECH behavior of real
+peers, supported operating-system interfaces, and external ecosystem formats
+(Xray/Remnawave config, GeoIP/GeoSite, `.srs` rule-sets).
 
 ### Directional stock Xray interop (binding)
 
 | Direction | Requirement |
 | --- | --- |
-| xrust Client → xrust Server | REQUIRED: fully functional, secure, reliable, performance-qualified (including UDP/XUDP and UDP/443 policy). |
+| xrust Client → xrust Server | REQUIRED: fully functional, secure, reliable, performance-qualified. |
 | Unmodified stock Xray-core Client → xrust Server | REQUIRED: preserve supported VLESS + REALITY + Vision + XUDP ingress. MUST NOT regress under optimization. |
-| xrust Client → stock Xray-core Server | **NOT REQUIRED.** No compatibility guarantee now or in the future. MUST NOT be a CI / Native / Frozen / release acceptance gate. Historical probes MAY remain as `#[ignore]` evidence only. |
-
-Future native extensions MUST use explicit authenticated capability boundaries:
-they MUST NOT silently change Xray-compatible ingress behavior and MUST NOT
-introduce an insecure downgrade path. Do not invent a second protocol, a
-duplicate config schema, or a general “compatibility framework” for the
-non-required direction (§8).
-
-Performance comparisons MAY measure rust↔rust against stock Xray↔Xray where
-appropriate; they MUST NOT treat xrust Client → Xray Server as a
-release requirement.
-
-The following never justify compatibility machinery: old xrust JSON
-keys, old defaults, removed CLI flags, historical serialization choices,
-previous internal APIs, old runtime policy names, or accidental behavior of
-old releases.
+| xrust Client → stock Xray-core Server | Best-effort / non-blocking unless explicitly required by a protocol feature. |
 
 ## 7. Deletion is progress
 
-Prefer deleting obsolete code over abstracting it. Contributors MUST NOT
-replace compatibility machinery with a framework for maintaining it. Minimize
-branches, modes, aliases, version checks, transitional types, migration
-fixtures, deprecated state, and duplicated representations. Git history is the
-archive; the working tree represents the current product.
+Prefer deleting obsolete code over abstracting it. Minimize branches, modes,
+aliases, transitional types, deprecated state, and duplicated representations.
+Git history is the archive; the working tree represents the current product.
 
 ## 8. No speculative frameworks
 
 Contributors MUST NOT build infrastructure for hypothetical future versions:
 no generic schema-migration engines, version registries, compatibility DSLs,
-converter chains, or extensibility abstractions without a current requirement.
-When a future version needs a better design, change the canonical design
-directly. Defaults and automatic behavior are chosen because they are best for
-the current version, not because an old version behaved that way; automatic
-behavior MAY use reliable environment detection and MUST remain deterministic,
-explainable, and explicitly overridable.
+or extensibility abstractions without a current requirement.
 
-## 9. One current configuration schema
-
-xrust maintains exactly one configuration schema at any time. A breaking
-configuration change **replaces** the schema; it MUST NOT add a parser beside
-the previous one. The repository does not accumulate historical schemas, and a
-schema or version identifier MAY describe the one current contract for
-diagnostics but MUST NOT select a parser.
-
-Contributors MUST NOT add, for configuration: `serde(alias)` for renamed fields,
-legacy or deprecated field names, silently ignored unknown properties,
-compatibility structs, version-dispatched schema selection, in-binary migration
-or normalization of old configurations, compatibility feature flags or runtime
-modes, or extension buckets (such as a flattened `HashMap<String, Value>`) whose
-purpose is to let a future version ignore unknown values.
-
-An old configuration MUST fail. Removed configuration fields are rejected
-strictly; recognizing a removed field name solely to emit a targeted fatal error
-naming its replacement is acceptable, accepting it is not.
-
-This rule is scoped to configuration. It grants nothing with respect to the
-external interoperability §6 requires.
-
-Breaking changes are documented concisely in `CHANGELOG.md`. The complete
-operator-facing old→new migration procedure goes into the GitHub Release notes
-of the release that introduces the break, ending with
-`xrust check --config config.json`. The production binary MUST NOT
-contain a version-to-version migration engine, and the repository MUST NOT keep
-a migration-guide archive.
-
-The reasoning and the current schema's design are recorded in
-[ADR 0019](docs/adr/0019-one-current-configuration-schema.md).
-
-## 10. Diagnostics are part of the product
+## 9. Diagnostics are part of the product
 
 Configuration errors MUST be precise, source-oriented, and actionable —
-file:line:column, the offending source excerpt with a caret/span, what was
-expected versus received, and a trustworthy remediation hint when obvious.
-Parsing stays strict: better errors are not compatibility. Diagnostics MUST NOT
-leak secrets and MUST stay off the network hot path.
+indicating what was expected versus received and a trustworthy remediation
+hint when obvious. Diagnostics MUST NOT leak secrets and MUST stay off the
+network hot path.
 
-## 11. Repository taxonomy
-
-The canonical directory ownership map lives in
-`docs/en/development/repository-layout.md` and is enforced structurally by
-`cargo dev repo check`. The load-bearing rules:
-
-- The production workspace (root package + `crates/`) and the tooling workspace
-  (`tools/`) are independent. Tooling-only dependencies MUST NOT leak into the
-  production dependency graph, and repository tooling MUST NOT be linked into
-  the production binary without an explicit architecture decision (ADR).
-- A new crate is created only for a real dependency boundary, platform
-  boundary, `no_std`/`alloc` boundary, reusable API, or architectural isolation
-  requirement. Ordinary internal ownership uses modules; contributors MUST NOT
-  create micro-crates for directory symmetry.
-- Human-maintained documentation lives under `docs/` (English `docs/en/`,
-  Chinese `docs/zh-CN/`, decisions `docs/adr/`) except the standard root entry
-  files (`README.md`, `README.zh-CN.md`, `CONTRIBUTING.md`, `CHANGELOG.md`,
-  `SECURITY.md`, `AGENTS.md`, licenses).
-- Exact colocated ownership references (`benchmarks/README.md` and
-  `tools/reference/README.md`) and durable evidence documents below
-  `benchmarks/evidence/` are owned by those trees; they MUST NOT become a
-  second home for general human documentation.
-- Machine-readable benchmark data lives under `benchmarks/` — contracts in
-  `benchmarks/contracts/`, baselines in `benchmarks/baselines/`, durable
-  compact evidence in `benchmarks/evidence/` — never under `docs/`.
-- One canonical location and owner per file category. Forbidden artifacts are
-  enumerated in §22.
-
-## 12. Architecture and dependency direction
-
-The accepted layering (ADR 0008) is:
-
-    Application  ->  Session Engine  ->  Runtime Adapter  ->  Transport  ->  Linux
-
-- `crates/rr-session` (Session Engine) is runtime-independent: synchronous,
-  data-only state machines and decisions. It MUST NOT depend on Tokio, socket
-  types, file descriptors, DNS, filesystem APIs, process-global logging, or OS
-  clocks/randomness. Time, randomness, and I/O outcomes enter as explicit
-  inputs; the engine returns decisions.
-- `crates/rr-linux` is the only place raw-syscall unsafe lives; the main crate
-  stays `#![deny(unsafe_code)]`.
-- Dependency direction flows strictly downward in the layering above. A layer
-  MUST NOT depend on a layer above it.
-- Transport ownership is exclusive: exactly one owner for every socket at every
-  moment; the Session Engine issues one-shot grants that are neither `Clone`
-  nor `Copy`.
-- Re-exporting a moved type during a bounded, reviewed migration is
-  acceptable; maintaining two independent state machines for one concept is
-  not.
-
-## 13. Git and worktree safety
+## 10. Git and worktree safety
 
 - Normal work MUST NOT modify `main` directly. Use coherent branches/worktrees.
 - `git fetch origin` MUST precede any assumption about remote, main, or PR
@@ -283,278 +169,126 @@ The accepted layering (ADR 0008) is:
 - Merging with required checks failing is forbidden.
 - CI matters at the exact head SHA intended for merge; an older green run does
   not validate a newer commit.
-- After a merge, `git fetch origin` and verify `origin/main` contains the merge
-  before starting the next transaction. Do not stack a new PR on stale
-  pre-merge main unless the stacking is intentional and stated.
 - **Before any destructive Git operation** (`git reset --hard`, `git clean`,
   `git restore .`, `git checkout .`, `git switch`, `git rebase`, `git pull`,
   `git merge`), an agent MUST first inspect:
   `git worktree list --porcelain`, `pwd`, current branch, HEAD,
   `git status`, staged diff, unstaged diff, untracked files, recent log, and
   remotes — then `git fetch origin`, and compare local state, remote branch,
-  and current PR/issue state to determine whether valuable WIP exists. An agent
-  MUST NOT begin a takeover with a destructive operation before that valuation.
+  and current PR/issue state to determine whether valuable WIP exists.
 
 ### Takeover/recovery protocol (interrupted sessions)
 
-Agents lose quota, context, and process state; interruption is normal. An
-agent taking over existing work SHALL:
+An agent taking over existing work SHALL:
 
 1. inspect all state listed above, preserving anything newer than the last
    verified remote head;
 2. locate the relevant PR/issue and treat its body/comments as the continuation
    ledger;
 3. continue the existing branch/PR rather than starting over;
-4. never redo durable, externally verified work;
-5. record the recovered state as a comment on the PR/issue before proceeding.
+4. never redo durable, externally verified work.
 
-## 14. Durability and testing escalation
+## 11. Durability and testing escalation
 
 Work is committed in coherent slices:
 
     coherent change -> focused validation -> git diff --check -> commit -> push
 
-For substantial work, a Draft PR is opened early and pushed to; the PR/issue is
-the continuation ledger. An agent MUST NOT keep hours of valuable work only in
-local dirty state, model conversation, or ephemeral terminal output.
+Validation commands from the repository root:
 
-Validation escalation (do not run the most expensive suite after every edit;
-do not merge on focused tests alone):
+```shell
+cargo check --workspace
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy -p xcommon --all-targets -- -D warnings
+python3 -m unittest discover -s tests -v
+git diff --check
+```
 
-1. **While editing:** focused unit/module tests.
-2. **After a coherent slice:** affected package/module suite; strict clippy for
-   the touched workspace.
-3. **Before PR-ready:** documentation checks when docs changed; repository
-   layout check when layout changed; affected integration tests.
-4. **Before merge — full authoritative gate:**
+Note: `target/` and `target-musl/` are large; do not clean them unnecessarily.
+Formatting is applied only to intentionally touched files.
 
-   ```shell
-   cargo dev check --all
-   git diff --check
-   ```
-
-`cargo dev check --all` is the one authoritative gate, and it covers **both**
-workspaces. `--workspace` selects workspace *members*, not workspaces, so the
-tooling workspace has its own stages: `rustfmt` and strict clippy in every
-scope, and the rr-dev test suite in the full scope. The gate also covers the
-`--no-default-features` configuration. The production/tooling split is a
-dependency boundary (§11), never a quality boundary: repository tooling owns
-`cargo dev`, and therefore the repository's benchmark, profiling and
-interoperability authority. A measurement produced by ungated tooling is not
-evidence. `cargo deny`, `cargo audit` and `cargo doc` remain production-only
-by decision — supply-chain and published-API policy exist for the shipped
-binary, whose dependency graph excludes tooling.
-
-Contributors MUST NOT remove a workspace from the gate's coverage; `cargo dev`'s
-own tests enforce that both workspaces stay covered.
-
-GitHub Actions is the primary merge-quality authority. Local focused and
-slice-level tests provide development feedback; run the full gate locally when
-the environment supports it. A demonstrated development-sandbox capability
-restriction may be satisfied by the unmodified full gate on the exact candidate
-in GitHub Actions. Retain the local failure, capability reproducer, command,
-source identity and hosted result in the PR. Do not skip stages, shrink scope,
-alter assertions or mark the local attempt successful. Unexplained failures and
-failures in supported deployment environments remain blockers even when CI is
-green. See [ADR 0038](docs/adr/0038-hosted-actions-are-primary-quality-gates.md).
-
-Formatting is applied only to intentionally touched files. Contributors MUST
-NOT run `cargo fmt --all` over the tooling workspace casually — recursive
-formatter churn on unrelated tooling files is a known review hazard. The gate
-checks formatting; it never applies it.
-
-## 15. CI failure classification
+## 12. CI failure classification
 
 Every CI failure MUST be classified before any fix is attempted:
 
-- **A. Repository/code regression** — the change is wrong. Identify the first
-  root-cause commit, reproduce/reduce, fix the root cause, run focused
-  validation, push, and require exact-head CI.
+- **A. Repository/code regression** — the change is wrong. Identify the root
+  cause, fix it, run focused validation, push, and require exact-head CI.
 - **B. Deterministic CI/environment-contract defect** — the workflow or
   environment contract is wrong. Fix the contract in a reviewed change.
 - **C. Transient infrastructure/network failure** — re-run; do not modify
   product code to hide infrastructure noise.
 
-Agents MUST NOT shotgun random changes at the last visible error line.
-Repeated CI failure without root-cause identification is a stop-and-escalate
-condition (§24).
-
-## 16. Performance engineering law
+## 13. Performance engineering law
 
 Protocol correctness and security outrank benchmarks. Contributors MUST NOT
 trade REALITY/VLESS compatibility, byte correctness, authentication, replay
 safety, timeout bounds, cancellation safety, or FD accounting for performance.
 
-Any material performance optimization MUST follow the full sequence:
+Any material performance optimization MUST follow:
 
     hypothesis -> baseline -> profiling evidence -> targeted source change
     -> before/after measurement -> correctness/interoperability validation
     -> accept or revert
 
-Contributors MUST NOT optimize solely from intuition, MUST NOT game benchmark
-inputs, MUST NOT accept a speedup that breaks correctness or interoperability,
-and MUST NOT publish selective favorable numbers. Every performance-relevant
-source change is traced to PMU, syscall, or allocation evidence, and the
-generated machine code of material hot paths is inspected.
+Profiling instrumentation stays off production hot paths.
 
-Experiments with no repeatable benefit are reverted, not explained away;
-durable rejected strategies become ADRs (with evidence and revisit conditions).
-Profiling instrumentation stays off production hot paths. Exact binary
-identities and the raw evidence behind every number are retained; retained
-evidence lives under `benchmarks/` per §11.
-
-## 17. Fuzz engineering law
-
-Fuzz coverage is a security/correctness discipline. A new parser, decoder, or
-reconstruction path MUST ship with a fuzz target in the same change. Fuzz-only
-hooks MUST stay outside production behavior. The canonical target catalogue and
-commands are documented in `docs/en/development/fuzzing.md`; the manifest is
-validated by `cargo dev fuzz targets` and exercised by CI smoke shards.
-
-## 18. Documentation rules
+## 14. Documentation rules
 
 Documentation has one owner per kind of information — duplicate prose copies
 are forbidden:
 
 - **code/rustdoc** — detailed API behavior;
 - **AGENTS.md** (this file) — normative engineering law;
-- **architecture docs** (`docs/en/architecture.md`) — the system mental model;
-- **reference docs** (`docs/en/` operator guides) — stable user/operator
-  contracts;
-- **CONTRIBUTING.md** — the human development entrypoint;
-- **ADRs** (`docs/adr/`) — why durable architecture decisions exist;
+- **docs/MAP.md** — repository layout, modules, and build commands;
+- **docs/ПРОТОКОЛЫ.md** — supported protocols, transports, and features;
+- **docs/СОВМЕСТИМОСТЬ.md** — Xray-core compatibility matrix and ABI tests;
+- **docs/ПРОВЕРКИ.md** — verification and test procedures;
+- **CONTRIBUTING.md** — human contribution entrypoint;
 - **GitHub PR/Issue** — current work.
 
-Every user/developer document intended for both audiences is mirrored:
-`docs/en/<path>.md` ⇄ `docs/zh-CN/<path>.md`. Designated pairs are validated by
-`cargo dev docs check`. ADRs are canonical English technical records and are
-not translated. The executable remains authoritative for command syntax and
-configuration shape.
-
-## 19. ADR rules
-
-A durable architectural decision — boundary, security invariant, ownership
-change, important rejected strategy, or external-reference boundary — MUST be
-recorded as an ADR under `docs/adr/`. A debugging diary, CI failure note, PR
-progress note, or migration checklist MUST NOT become an ADR. Conventions
-(numbering, status vocabulary, evidence references) live in
-`docs/adr/README.md`.
-
-## 20. Secrets, private, and proprietary material
+## 15. Secrets, private, and proprietary material
 
 Contributors MUST NOT commit or expose: REALITY private keys, VLESS user
 UUIDs/secrets, passwords/tokens, SSH private keys, operator SSH configuration
-secrets, private machine configuration, sensitive proxy configuration,
-proprietary IDA binaries/libraries/license material, or IDA databases.
+secrets, private machine configuration, or sensitive proxy configuration.
 
-Safe durable representations are hashes, fingerprints, redacted snapshots,
-logical SSH role aliases (operator OpenSSH configuration owns transport and
-authentication details), and secret-free evidence. Existing normalized IDALib
-evidence remains valid; the local IDA installation is external proprietary
-software and MUST NOT be modified, committed, or referenced as project policy.
-
-## 21. Remote inspection and live-mutation authorization
+## 16. Remote inspection and live-mutation authorization
 
 Repository write permission ≠ SSH inspection permission ≠ live-host mutation
-authorization. An agent MUST NOT infer live infrastructure authorization from
-the ability to push code, from existing SSH connectivity, from old conversation
-approval, or from a previous unrelated deployment waiver.
+authorization. Live mutation (deploying binaries, restarting/reloading services,
+mutating firewall state) requires task-specific explicit operator authorization.
+Private operator endpoints MUST NOT be hard-coded into the repository.
 
-Live mutation (deploying binaries, restarting/reloading services, mutating
-firewall state) requires task-specific explicit operator authorization under the
-current project policy, carried by `cargo dev deploy`'s typed
-acknowledgement flags. Remote management documentation uses logical role names
-only; private operator endpoints MUST NOT be hard-coded into the repository.
-
-## 22. Forbidden repository artifacts
-
-The following MUST NOT be created in the repository; where they exist they are
-deleted on sight. `cargo dev repo check` enforces the structural core
-(root allowlist with an explicit owner for every entry, forbidden directories,
-transient-state and model-conversation paths, competing agent policy files,
-human-document ownership, canonical onboarding paths and links, ADR naming,
-status metadata and exact index consistency, benchmark data taxonomy, zero
-active shell/Python files, bounded tracked-object size, and narrow machine-path
-hygiene), so violating the taxonomy fails the build gate rather than relying
-on reviewer vigilance:
-
-- `scripts/` (repository-owned shell/Python policy is zero);
-- `notes/` and any execution-state tree;
-- transient state files: `CURRENT.md`, `STATUS.md`, `TODO.md`, `PLAN.md`,
-  `HANDOFF.md`, `agent-state.json`, `normalization-state.json`, and any
-  machine-readable progress ledger;
-- arbitrary root JSON/data dumps and temporary benchmark result dumps;
-- machine-readable data under `docs/`;
-- model-conversation exports;
-- vendor-specific agent policy files (`CLAUDE.md`, `CODEX.md`, `KIRO.md`,
-  `GPT.md`, `AI_RULES.md`, per-agent prompt directories). A platform that
-  technically requires its own entry file MAY contain only a minimal pointer to
-  this file and the canonical docs;
-- arbitrary generated files without a canonical owner.
-
-The two non-executable shell/Python files below
-`benchmarks/evidence/objects/sha256/` are immutable, content-addressed historical
-evidence, not active repository policy. Any active shell/Python file elsewhere
-is forbidden.
-
-Current execution state belongs in Git commits, GitHub PRs/issues, and CI.
-Permanent engineering knowledge belongs in canonical documentation; durable
-decisions belong in ADRs.
-
-## 23. Required merge gates
+## 17. Required merge gates
 
 A change merges only when, at the exact head SHA:
 
-1. the focused and slice-level validation of §14 has run locally, with any
-   demonstrated capability restriction recorded and covered on the exact head
-   in GitHub Actions under §14;
-2. the unmodified full authoritative gate of §14 passes in GitHub Actions;
-3. GitHub CI succeeds on that exact head;
-4. GitHub Security succeeds on that exact head;
-5. `git diff --check` is clean.
+1. focused and workspace validation has run (locally or in GitHub Actions);
+2. GitHub CI succeeds on that exact head;
+3. `git diff --check` is clean.
 
-Local full-gate success is valuable supplementary evidence, not a second
-mandatory copy of a hosted pass when the development sandbox lacks required
-capabilities. Merge authorization and release-specific qualification remain
-separate requirements; green checks alone authorize neither merge nor release.
+Existing gates MUST NOT be weakened or deleted to make a change easier.
 
-Existing gates MUST NOT be weakened or deleted to make a change easier. If a
-gate is genuinely wrong, fixing it is a reviewed change with a documented
-reason.
-
-## 24. Stop and escalation conditions
+## 18. Stop and escalation conditions
 
 An agent MUST stop and escalate to the operator when:
 
-- a genuine safety or evidence ambiguity requires an operator decision
-  (e.g. whether unique evidence may be removed, whether a live system may be
-  touched);
-- an irreducible external blocker exists after all independent work is durable
-  (committed and pushed);
-- CI fails repeatedly without an identifiable root cause after honest
-  classification (§15);
+- a genuine safety or evidence ambiguity requires an operator decision;
+- an irreducible external blocker exists after all independent work is durable;
+- CI fails repeatedly without an identifiable root cause after classification (§12);
 - completing a task would require violating this constitution.
 
-An agent MUST NOT stop merely because a milestone segment merged, a file moved,
-or CI is running. Before stopping for any reason, an agent MUST ensure the
-current work is committed, pushed, and accurately reflected in the PR/issue
-ledger so the next session can reconstruct the state.
-
-## 25. Canonical documentation routing
+## 19. Canonical documentation routing
 
 | Need | Go to |
 | --- | --- |
-| Project overview, features, quick links | [README.md](README.md) / [README.zh-CN.md](README.zh-CN.md) |
+| Project overview and quick links | [README.md](README.md) |
 | Human contribution entry | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Normative agent law | this file |
-| Directory ownership, change routing | [repository layout](docs/en/development/repository-layout.md) |
-| Build, tooling, validation ladder, PR rules | [development workflow](docs/en/development/development-workflow.md) |
-| Test layers and gates | [testing guide](docs/en/development/testing.md) |
-| Fuzz targets and commands | [fuzzing guide](docs/en/development/fuzzing.md) |
-| System mental model | [architecture](docs/en/architecture.md) |
-| Measurement policy and evidence | [benchmarks](docs/en/benchmarks.md), [performance](docs/en/performance.md) |
-| Security boundaries | [threat model](docs/en/threat-model.md), [security policy](SECURITY.md) |
-| Durable decisions | [ADR index](docs/adr/README.md) |
-| Release engineering | [release process](docs/en/release-process.md) |
-| CLI/configuration/deployment contracts | [CLI](docs/en/cli.md), [configuration](docs/en/configuration/reference.md), [deployment](docs/en/operations/deployment.md) |
-| Chinese mirrors | [Chinese documentation index](docs/zh-CN/index.md) |
+| Repository layout, modules, commands | [docs/MAP.md](docs/MAP.md) |
+| Supported protocols and features | [docs/ПРОТОКОЛЫ.md](docs/ПРОТОКОЛЫ.md) |
+| Xray-core compatibility and ABI tests | [docs/СОВМЕСТИМОСТЬ.md](docs/СОВМЕСТИМОСТЬ.md) |
+| Verification and test procedures | [docs/ПРОВЕРКИ.md](docs/ПРОВЕРКИ.md) |
+| Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
+| Security policy | [SECURITY.md](SECURITY.md) |

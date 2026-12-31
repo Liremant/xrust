@@ -305,7 +305,18 @@ fn unmask(buffer: &mut [u8], mask: [u8; 4], offset: usize) {
         *byte = mask[(offset + i) & 3];
     }
     let word = u64::from_ne_bytes(rotated);
-    let mut chunks = buffer.chunks_exact_mut(8);
+    let mut chunks32 = buffer.chunks_exact_mut(32);
+    for chunk in &mut chunks32 {
+        let w0 = u64::from_ne_bytes(chunk[0..8].try_into().unwrap()) ^ word;
+        let w1 = u64::from_ne_bytes(chunk[8..16].try_into().unwrap()) ^ word;
+        let w2 = u64::from_ne_bytes(chunk[16..24].try_into().unwrap()) ^ word;
+        let w3 = u64::from_ne_bytes(chunk[24..32].try_into().unwrap()) ^ word;
+        chunk[0..8].copy_from_slice(&w0.to_ne_bytes());
+        chunk[8..16].copy_from_slice(&w1.to_ne_bytes());
+        chunk[16..24].copy_from_slice(&w2.to_ne_bytes());
+        chunk[24..32].copy_from_slice(&w3.to_ne_bytes());
+    }
+    let mut chunks = chunks32.into_remainder().chunks_exact_mut(8);
     for chunk in &mut chunks {
         let value = u64::from_ne_bytes((&*chunk).try_into().expect("8-byte chunk")) ^ word;
         chunk.copy_from_slice(&value.to_ne_bytes());

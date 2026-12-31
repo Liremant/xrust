@@ -174,6 +174,12 @@ pub enum Egress {
     Shadowsocks(crate::shadowsocks::Remote),
     Hysteria(crate::hysteria_out::Outbound),
     WireGuard(crate::wireguard::Outbound),
+    AnyTls(AnyTlsProxy),
+    Tuic(crate::tuic::TuicOutbound),
+    ShadowTls(crate::shadowtls::ShadowTlsOutbound),
+    Naive(crate::naive::NaiveOutbound),
+    Mieru(crate::mieru::MieruOutbound),
+    ShadowQuic(crate::shadowquic::ShadowQuicOutbound),
     ReversePortal(Arc<crate::reverse::Portal>),
 }
 
@@ -194,6 +200,10 @@ impl Egress {
             }
             Self::Hysteria(h) => h.reset_connections(),
             Self::WireGuard(wg) => wg.reset_connections(),
+            Self::AnyTls(anytls) => anytls.reset_connections(),
+            Self::Tuic(tuic) => tuic.reset_connections(),
+            Self::ShadowQuic(sq) => sq.reset_connections(),
+            Self::ShadowTls(_) | Self::Naive(_) | Self::Mieru(_) => {}
             Self::ReversePortal(portal) => portal.reset_connections(),
             _ => {}
         }
@@ -218,6 +228,10 @@ impl Egress {
             }
             Self::Hysteria(h) => h.on_network_changed(),
             Self::WireGuard(wg) => wg.rebind(),
+            Self::AnyTls(anytls) => anytls.reset_connections(),
+            Self::Tuic(tuic) => tuic.on_network_changed(),
+            Self::ShadowQuic(sq) => sq.on_network_changed(),
+            Self::ShadowTls(_) | Self::Naive(_) | Self::Mieru(_) => {}
             Self::ReversePortal(portal) => portal.reset_connections(),
             _ => {}
         }
@@ -243,6 +257,12 @@ impl Egress {
             Self::Shadowsocks(_) => "xray.proxy.shadowsocks.ClientConfig",
             Self::Hysteria(_) => "xray.proxy.hysteria.ClientConfig",
             Self::WireGuard(_) => "xray.proxy.wireguard.DeviceConfig",
+            Self::AnyTls(_) => "xray.proxy.anytls.ClientConfig",
+            Self::Tuic(_) => "xray.proxy.tuic.ClientConfig",
+            Self::ShadowTls(_) => "xray.proxy.shadowtls.ClientConfig",
+            Self::Naive(_) => "xray.proxy.naive.ClientConfig",
+            Self::Mieru(_) => "xray.proxy.mieru.ClientConfig",
+            Self::ShadowQuic(_) => "xray.proxy.shadowquic.ClientConfig",
             Self::ReversePortal(_) => "xray.app.reverse.PortalConfig",
         }
     }
@@ -271,21 +291,15 @@ impl Egress {
             .flatten();
         if smux.is_some() {
             ensure!(
-                outbound.protocol == "vless",
-                "smux requires a VLESS outbound"
+                matches!(
+                    outbound.protocol.as_str(),
+                    "vless" | "shadowsocks" | "socks" | "http"
+                ),
+                "smux requires a proxy outbound (vless, shadowsocks, socks, http)"
             );
             ensure!(
                 !mux.as_ref().is_some_and(|m| m.enabled),
                 "smux conflicts with enabled mux"
-            );
-        }
-        if outbound.protocol != "vless" && mux.as_ref().is_some_and(|m| m.enabled) {
-            crate::log::warn(
-                "infra/conf",
-                &format!(
-                    "outbound {}: mux is only implemented for vless outbounds, tunnels are not multiplexed",
-                    outbound.tag
-                ),
             );
         }
         let empty = |value: &serde_json::Value| {
@@ -294,13 +308,20 @@ impl Egress {
         ensure!(
             matches!(
                 outbound.protocol.as_str(),
-                "vless" | "freedom" | "hysteria" | "hysteria2" | "wireguard" | "socks" | "http"
+                "vless"
+                    | "freedom"
+                    | "hysteria"
+                    | "hysteria2"
+                    | "wireguard"
+                    | "socks"
+                    | "http"
+                    | "anytls"
             ) || empty(&stream),
             "unsupported outbound stream settings"
         );
         ensure!(
-            outbound.send_through.is_none() || outbound.protocol == "freedom",
-            "sendThrough is supported only for freedom outbound"
+            outbound.send_through.is_none_or(|ip| !ip.is_unspecified()),
+            "sendThrough must be a specific local IP address"
         );
         Ok(match outbound.protocol.as_str() {
             "freedom" | "direct" => {
@@ -348,7 +369,8 @@ impl Egress {
                 }
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
                 let server = proxy.into_server()?;
-                let stream = proxy_stream(&outbound.tag, stream, &server.address, true)?;
+                let mut stream = proxy_stream(&outbound.tag, stream, &server.address, true)?;
+                stream.sockopt.bind = outbound.send_through;
                 Self::Http(server.with_stream(stream))
             }
             "socks" => {
@@ -364,7 +386,8 @@ impl Egress {
                 } else {
                     serde_json::from_value(settings)?
                 };
-                let stream = proxy_stream(&outbound.tag, stream, &server.address, false)?;
+                let mut stream = proxy_stream(&outbound.tag, stream, &server.address, false)?;
+                stream.sockopt.bind = outbound.send_through;
                 Self::Socks(SocksProxy::from_config(server)?.with_stream(stream))
             }
             "vless" => {
@@ -374,6 +397,10 @@ impl Egress {
                     stream
                 };
                 let mut proxy = VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag);
+                proxy.sockopt.bind = outbound.send_through;
+                if let Some(dl) = proxy.download.as_mut().and_then(Arc::get_mut) {
+                    dl.sockopt.bind = outbound.send_through;
+                }
                 if smux.is_some() {
                     ensure!(proxy.mux.is_none(), "smux conflicts with enabled mux");
                     ensure!(
@@ -402,6 +429,48 @@ impl Egress {
             }
             "hysteria" | "hysteria2" => Self::Hysteria(hysteria(settings, stream)?),
             "wireguard" => Self::WireGuard(crate::wireguard::Outbound::parse(settings)?),
+            "anytls" => Self::AnyTls(AnyTlsProxy::compile(
+                &outbound.tag,
+                settings,
+                stream,
+                outbound.send_through,
+            )?),
+            "tuic" | "tuic5" => {
+                let config: crate::tuic::TuicOutboundConfig =
+                    serde_json::from_value(settings).context("invalid tuic outbound settings")?;
+                Self::Tuic(crate::tuic::TuicOutbound::new(config)?)
+            }
+            "shadowtls" => {
+                let config: crate::shadowtls::ShadowTlsOutboundConfig =
+                    serde_json::from_value(settings)
+                        .context("invalid shadowtls outbound settings")?;
+                ensure!(
+                    !config.server.is_empty(),
+                    "shadowtls outbound server is empty"
+                );
+                ensure!(config.port != 0, "shadowtls outbound port must be non-zero");
+                Self::ShadowTls(crate::shadowtls::ShadowTlsOutbound::new(config))
+            }
+            "naive" => {
+                let config: crate::naive::NaiveOutboundConfig =
+                    serde_json::from_value(settings).context("invalid naive outbound settings")?;
+                ensure!(!config.server.is_empty(), "naive outbound server is empty");
+                ensure!(config.port != 0, "naive outbound port must be non-zero");
+                Self::Naive(crate::naive::NaiveOutbound::new(config))
+            }
+            "mieru" => {
+                let config: crate::mieru::MieruOutboundConfig =
+                    serde_json::from_value(settings).context("invalid mieru outbound settings")?;
+                ensure!(!config.server.is_empty(), "mieru outbound server is empty");
+                ensure!(config.port != 0, "mieru outbound port must be non-zero");
+                Self::Mieru(crate::mieru::MieruOutbound::new(config))
+            }
+            "shadowquic" => {
+                let config: crate::shadowquic::ShadowQuicOutboundConfig =
+                    serde_json::from_value(settings)
+                        .context("invalid shadowquic outbound settings")?;
+                Self::ShadowQuic(crate::shadowquic::ShadowQuicOutbound::new(config)?)
+            }
             _ => bail!("unsupported native outbound {}", outbound.protocol),
         })
     }
@@ -557,14 +626,59 @@ async fn connect_sockopt(host: &str, port: u16, sockopt: &OutboundSockopt) -> Re
         .await
         .with_context(|| format!("resolve {host}:{port}"))?
         .collect();
-    let stream = crate::address::connect(
-        &addresses,
-        sockopt.happy_eyeballs,
-        &sockopt.connect_options(),
-    )
-    .await?;
-    sockopt.apply_tcp(&stream)?;
-    Ok(stream)
+    sockopt.connect_tcp(&addresses).await
+}
+
+/// Outbound AnyTLS client with session pooling, `sockopt` (`sendThrough`), and TLS settings.
+#[derive(Clone)]
+pub struct AnyTlsProxy {
+    pool: Arc<crate::anytls::AnyTlsClientPool>,
+    sockopt: OutboundSockopt,
+    security: VlessSecurity,
+}
+
+impl AnyTlsProxy {
+    fn compile(
+        tag: &str,
+        settings: serde_json::Value,
+        stream: serde_json::Value,
+        send_through: Option<IpAddr>,
+    ) -> Result<Self> {
+        let config: crate::anytls::AnyTlsOutboundConfig =
+            serde_json::from_value(settings).context("invalid anytls outbound settings")?;
+        ensure!(!config.server.is_empty(), "anytls outbound server is empty");
+        ensure!(config.port != 0, "anytls outbound port must be non-zero");
+        let mut conn = proxy_stream(tag, stream, &config.server, false)?;
+        conn.sockopt.bind = send_through;
+        Ok(Self {
+            pool: Arc::new(crate::anytls::AnyTlsClientPool::new(config)),
+            sockopt: conn.sockopt,
+            security: conn.security,
+        })
+    }
+
+    pub fn config(&self) -> &crate::anytls::AnyTlsOutboundConfig {
+        self.pool.config()
+    }
+
+    pub async fn connect(&self, target: &Target) -> Result<Box<dyn Tunnel>> {
+        let config = self.pool.config().clone();
+        let sockopt = self.sockopt.clone();
+        let security = self.security.clone();
+        let stream = self
+            .pool
+            .open_stream(target, || async move {
+                let (stream, _peer) =
+                    connect_proxy(&config.server, config.port, &sockopt, &security).await?;
+                Ok(stream)
+            })
+            .await?;
+        Ok(Box::new(stream))
+    }
+
+    pub fn reset_connections(&self) {
+        self.pool.cleanup_idle();
+    }
 }
 
 /// Xray also takes one server written directly into `settings`.
@@ -1601,13 +1715,7 @@ impl SocksProxy {
 
     /// A UDP socket to the relay, carrying this outbound's `sockopt`.
     pub async fn udp_socket(&self, address: SocketAddr) -> Result<Arc<UdpSocket>> {
-        let bind = if address.is_ipv4() {
-            SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
-        };
-        let socket =
-            crate::address::bind_udp_with(bind, self.sockopt.mark, &self.sockopt.interface).await?;
+        let socket = self.sockopt.bind_udp(address).await?;
         socket.connect(address).await?;
         Ok(Arc::new(socket))
     }
@@ -2119,6 +2227,8 @@ struct OutboundSockopt {
     _tcp_mptcp: bool,
     #[serde(default, rename = "tcpWindowClamp")]
     _tcp_window_clamp: i32,
+    #[serde(skip)]
+    bind: Option<IpAddr>,
 }
 
 impl OutboundSockopt {
@@ -2137,10 +2247,44 @@ impl OutboundSockopt {
             } else {
                 self.tcp_congestion_lower.clone()
             },
-            bind: None,
+            bind: self.bind,
             device: self.interface.clone(),
             mark: self.mark,
         }
+    }
+
+    async fn connect_tcp(&self, addresses: &[SocketAddr]) -> Result<TcpStream> {
+        let options = self.connect_options();
+        let filtered;
+        let targets = if let Some(source) = self.bind {
+            filtered = addresses
+                .iter()
+                .copied()
+                .filter(|addr| addr.is_ipv4() == source.is_ipv4())
+                .collect::<Vec<_>>();
+            ensure!(
+                !filtered.is_empty(),
+                "no destination matching sendThrough address family"
+            );
+            filtered.as_slice()
+        } else {
+            addresses
+        };
+        let socket = address::connect(targets, self.happy_eyeballs, &options).await?;
+        self.apply_tcp(&socket)?;
+        Ok(socket)
+    }
+
+    async fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
+        let source = match self.bind {
+            Some(source) if source.is_ipv4() != address.is_ipv4() => {
+                bail!("UDP destination does not match sendThrough address family")
+            }
+            Some(source) => source,
+            None if address.is_ipv4() => std::net::Ipv4Addr::UNSPECIFIED.into(),
+            None => std::net::Ipv6Addr::UNSPECIFIED.into(),
+        };
+        Ok(crate::address::bind_udp_with(SocketAddr::new(source, 0), self.mark, &self.interface).await?)
     }
 
     fn apply_tcp(&self, socket: &TcpStream) -> Result<()> {
@@ -2558,10 +2702,7 @@ impl VlessProxy {
         let addresses = router
             .resolve_as(&self.endpoint.target(), self.sockopt.domain_strategy)
             .await?;
-        let options = self.sockopt.connect_options();
-        let socket = address::connect(&addresses, self.sockopt.happy_eyeballs, &options).await?;
-        self.sockopt.apply_tcp(&socket)?;
-        Ok(socket)
+        self.sockopt.connect_tcp(&addresses).await
     }
 
     fn check_mlkem<S>(&self, stream: &TlsStream<ClientSide, S>) -> Result<()> {
@@ -2649,10 +2790,7 @@ impl VlessProxy {
             let proxy = proxy.clone();
             Box::pin(async move {
                 let (proxy, addresses) = &*proxy;
-                let options = proxy.sockopt.connect_options();
-                let socket =
-                    address::connect(addresses, proxy.sockopt.happy_eyeballs, &options).await?;
-                proxy.sockopt.apply_tcp(&socket)?;
+                let socket = proxy.sockopt.connect_tcp(addresses).await?;
                 match &proxy.security {
                     VlessSecurity::Plain => Ok(Box::new(socket) as Box<dyn Tunnel>),
                     VlessSecurity::Tls { .. } => {
@@ -4110,12 +4248,119 @@ mod send_through_tests {
     }
 
     #[test]
-    fn rejects_send_through_on_unimplemented_outbound() {
-        let outbound: Outbound = serde_json::from_str(
-            r#"{"tag":"PROXY","protocol":"http","sendThrough":"127.0.0.2","settings":{"servers":[{"address":"127.0.0.1","port":8080}]}}"#,
+    fn accepts_send_through_on_non_freedom_outbounds() {
+        let http: Outbound = serde_json::from_str(
+            r#"{"tag":"HTTP","protocol":"http","sendThrough":"127.0.0.2","settings":{"address":"127.0.0.1","port":8080}}"#,
         )
         .unwrap();
-        assert!(Egress::compile(outbound).is_err());
+        let Egress::Http(http) = Egress::compile(http).unwrap() else {
+            panic!("expected http egress");
+        };
+        assert_eq!(http.sockopt.bind, Some("127.0.0.2".parse().unwrap()));
+
+        let socks: Outbound = serde_json::from_str(
+            r#"{"tag":"SOCKS","protocol":"socks","sendThrough":"127.0.0.3","settings":{"address":"127.0.0.1","port":1080}}"#,
+        )
+        .unwrap();
+        let Egress::Socks(socks) = Egress::compile(socks).unwrap() else {
+            panic!("expected socks egress");
+        };
+        assert_eq!(socks.sockopt.bind, Some("127.0.0.3".parse().unwrap()));
+
+        let vless: Outbound = serde_json::from_str(
+            r#"{"tag":"VLESS","protocol":"vless","sendThrough":"127.0.0.4","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-0000-0000-000000000001","encryption":"none"}}"#,
+        )
+        .unwrap();
+        let Egress::Vless(vless) = Egress::compile(vless).unwrap() else {
+            panic!("expected vless egress");
+        };
+        assert_eq!(vless.sockopt.bind, Some("127.0.0.4".parse().unwrap()));
+
+        let ss: Outbound = serde_json::from_str(
+            r#"{"tag":"SS","protocol":"shadowsocks","sendThrough":"127.0.0.5","settings":{"address":"127.0.0.1","port":8388,"method":"aes-256-gcm","password":"secret"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(Egress::compile(ss).unwrap(), Egress::Shadowsocks(_)));
+    }
+
+    #[test]
+    fn accepts_mux_on_non_vless_outbounds() {
+        let ss_mux: Outbound = serde_json::from_str(
+            r#"{"tag":"SS-MUX","protocol":"shadowsocks","settings":{"address":"127.0.0.1","port":8388,"method":"aes-256-gcm","password":"secret"},"mux":{"enabled":true,"concurrency":8}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Egress::compile(ss_mux).unwrap(),
+            Egress::Shadowsocks(_)
+        ));
+
+        let ss_smux: Outbound = serde_json::from_str(
+            r#"{"tag":"SS-SMUX","protocol":"shadowsocks","settings":{"address":"127.0.0.1","port":8388,"method":"aes-256-gcm","password":"secret"},"smux":{"enabled":true,"protocol":"smux"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Egress::compile(ss_smux).unwrap(),
+            Egress::Shadowsocks(_)
+        ));
+    }
+
+    #[test]
+    fn parses_anytls_and_tuic_outbounds() {
+        let anytls: Outbound = serde_json::from_str(
+            r#"{"tag":"ANYTLS","protocol":"anytls","sendThrough":"127.0.0.6","settings":{"server":"127.0.0.1","port":8443,"password":"secret"}}"#,
+        )
+        .unwrap();
+        let Egress::AnyTls(proxy) = Egress::compile(anytls).unwrap() else {
+            panic!("expected anytls egress");
+        };
+        assert_eq!(proxy.config().server, "127.0.0.1");
+        assert_eq!(proxy.config().port, 8443);
+        assert_eq!(proxy.sockopt.bind, Some("127.0.0.6".parse().unwrap()));
+
+        let tuic: Outbound = serde_json::from_str(
+            r#"{"tag":"TUIC","protocol":"tuic","settings":{"server":"127.0.0.1","port":8444,"uuid":"00000000-0000-0000-0000-000000000002","password":"secret"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(Egress::compile(tuic).unwrap(), Egress::Tuic(_)));
+
+        let tuic5: Outbound = serde_json::from_str(
+            r#"{"tag":"TUIC5","protocol":"tuic5","settings":{"server":"127.0.0.1","port":8445,"uuid":"00000000-0000-0000-0000-000000000002","password":"secret"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(Egress::compile(tuic5).unwrap(), Egress::Tuic(_)));
+    }
+
+    #[test]
+    fn parses_shadowtls_naive_mieru_and_shadowquic_outbounds() {
+        let shadowtls: Outbound = serde_json::from_str(
+            r#"{"tag":"STLS","protocol":"shadowtls","settings":{"server":"127.0.0.1","port":8443,"password":"secret","serverName":"example.com"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Egress::compile(shadowtls).unwrap(),
+            Egress::ShadowTls(_)
+        ));
+
+        let naive: Outbound = serde_json::from_str(
+            r#"{"tag":"NAIVE","protocol":"naive","settings":{"server":"127.0.0.1","port":8444,"username":"u","password":"p","transport":"h2"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(Egress::compile(naive).unwrap(), Egress::Naive(_)));
+
+        let mieru: Outbound = serde_json::from_str(
+            r#"{"tag":"MIERU","protocol":"mieru","settings":{"server":"127.0.0.1","port":8445,"username":"u","password":"p","transport":"tcp"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(Egress::compile(mieru).unwrap(), Egress::Mieru(_)));
+
+        let shadowquic: Outbound = serde_json::from_str(
+            r#"{"tag":"SQUIC","protocol":"shadowquic","settings":{"server":"127.0.0.1","port":8446,"username":"u","password":"p","serverName":"example.com"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Egress::compile(shadowquic).unwrap(),
+            Egress::ShadowQuic(_)
+        ));
     }
 
     #[test]
