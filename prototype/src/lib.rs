@@ -55,6 +55,7 @@ mod reverse;
 mod routing;
 mod shadowsocks;
 mod shaper;
+mod smux;
 mod sniff;
 mod splice;
 mod ss2022;
@@ -2184,7 +2185,15 @@ async fn vless_session_inner(
         listener,
     };
     let proxy = async {
-        if command == 1 {
+        let sing = command == 1 && target.as_ref().is_some_and(smux::sentinel);
+        if sing {
+            let bans = tblocker::registry();
+            ensure!(
+                !bans.is_ip_banned(peer.ip()) && !bans.is_user_banned(&user.email, id),
+                "client is temporarily banned"
+            );
+        }
+        if command == 1 && !sing {
             let target = target.context("missing TCP target")?;
             let raw_reader =
                 if vision && splice::enabled() && matches!(backend.as_ref(), Backend::Native(_)) {
@@ -2267,14 +2276,22 @@ async fn vless_session_inner(
             };
             let (mut read, write) = split_stream(stream);
             Box::pin(async move {
+                let relay = |input: Box<dyn AsyncRead + Unpin + Send>| async move {
+                    let first = vision.then_some(id);
+                    if sing {
+                        smux::relay(input, write, context, first).await
+                    } else {
+                        mux::relay(input, write, context, first).await
+                    }
+                };
                 if vision {
-                    let (mut unpacked, mut input) = tokio::io::duplex(128 * 1024);
+                    let (mut unpacked, input) = tokio::io::duplex(128 * 1024);
                     tokio::select! {
                         result = strip_vision(&mut read, &mut unpacked, id, None) => result,
-                        result = mux::relay(&mut input, write, context, Some(id)) => result,
+                        result = relay(Box::new(input)) => result,
                     }
                 } else {
-                    mux::relay(read, write, context, None).await
+                    relay(read).await
                 }
             })
             .await

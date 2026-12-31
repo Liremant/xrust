@@ -57,6 +57,7 @@ enum Sender {
     Socks(Arc<UdpSocket>, Target),
     Shadowsocks(Arc<UdpSocket>, crate::shadowsocks::Remote, Target),
     Stream(Box<dyn AsyncWrite + Send + Unpin>, Option<(Target, bool)>),
+    Smux(tokio::io::WriteHalf<Box<dyn Tunnel>>, Target),
     Mux(crate::mux::MuxUdpSender, Target),
     ReverseMux(crate::reverse::ReverseUdpSender, Target),
     Hysteria(crate::hysteria_out::Session, Target),
@@ -71,6 +72,12 @@ impl Sender {
                 tx.send(payload.to_vec())
                     .await
                     .map_err(|_| anyhow::anyhow!("DNS outbound closed"))?;
+                Ok(payload.len())
+            }
+            Self::Smux(sender, target) => {
+                sender
+                    .write_all(&crate::smux::datagram(Some(target), payload)?)
+                    .await?;
                 Ok(payload.len())
             }
             Self::Mux(sender, target) => {
@@ -890,7 +897,31 @@ async fn open(
                                 use_xudp_mux = mux.xudp_enabled();
                             }
                         }
-                        if use_xudp_mux {
+                        if let Some(client) = proxy.smux.as_ref().filter(|c| !c.only_tcp) {
+                            let stream = client
+                                .open(
+                                    &route.target,
+                                    true,
+                                    proxy.open_smux_transport(router, Some(flow.peer)),
+                                )
+                                .await?;
+                            let (mut reader, writer) = tokio::io::split(stream);
+                            let meter = meter.clone();
+                            let active = active.clone();
+                            let abort = tasks.spawn(async move {
+                                while let Ok(mut packet) =
+                                    crate::smux::packet(&mut reader, None).await
+                                {
+                                    meter.add(packet.data.len(), false);
+                                    active.store(true, Relaxed);
+                                    packet.target = target.clone();
+                                    if replies.send(packet).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            (Sender::Smux(writer, route.target), abort)
+                        } else if use_xudp_mux {
                             let mux = proxy.mux().unwrap();
                             let global_id =
                                 crate::mux::xudp_global_id(&format!("udp:{}", flow.peer));

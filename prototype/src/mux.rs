@@ -46,7 +46,7 @@ pub struct Context {
 }
 
 impl Context {
-    fn flow(&self) -> Flow<'_> {
+    pub(crate) fn flow(&self) -> Flow<'_> {
         Flow {
             inbound: &self.inbound.tag,
             email: &self.user.email,
@@ -1236,7 +1236,7 @@ impl MuxClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Records each write and flush.
@@ -1512,7 +1512,7 @@ mod tests {
         assert_ne!(a1, b);
     }
 
-    fn test_mux_context(allow_addr: SocketAddr) -> Context {
+    pub(crate) fn test_mux_context(allow_addr: SocketAddr) -> Context {
         let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([
             {"tag": "direct", "protocol": "freedom"}
         ]))

@@ -44,7 +44,7 @@ python3 -m unittest discover -s tests -v
 - Маршрутизация: `routing.rs`, `go_router.rs`, `domain_trie.rs`, `geodata.rs`, `balancer.rs`, `sniff.rs`, `tblocker.rs`.
 - DNS и сеть: `dns.rs`, `fakedns.rs`, `net_monitor.rs`, `tun.rs`, `dokodemo.rs`.
 - Конвейер и выходы: `inbound_pipeline.rs`, `client.rs`, `egress.rs` (outbound, отпечатки ClientHello), `backend.rs`, `fallback*.rs`, `proxy_protocol.rs`, `reverse.rs`.
-- VLESS/Vision/mux: `vless.rs`, `vless_enc.rs`, `vision.rs`, `mux.rs`, `address.rs`.
+- VLESS/Vision/mux: `vless.rs`, `vless_enc.rs`, `vision.rs`, `mux.rs`, `smux/`, `address.rs`.
 - REALITY/TLS: `mimic.rs`, `tls_stream.rs`, `cert_reload.rs`.
 - Транспорты: `ws.rs`, `grpc.rs`, `httpupgrade.rs`, `xhttp*.rs`, `transport.rs` (клиентская сторона WS/gRPC/XHTTP), `bdp.rs`, `half_close.rs`, `splice.rs`.
 - Hysteria 2 / QUIC: `hysteria.rs`, `hysteria_out.rs`, `quic.rs`, `bbr.rs`, `masquerade.rs`.

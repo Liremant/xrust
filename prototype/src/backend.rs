@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::egress::{Egress, VlessStream};
+use crate::egress::Egress;
 use crate::go_router::GoRouter;
 use crate::routing::{Router, Target};
 use crate::sniff::{Detected, Sniffing};
@@ -244,6 +244,11 @@ pub async fn dial_with_source(
         Egress::Http(proxy) => proxy.connect(target).await?,
         Egress::Socks(proxy) => proxy.socks_connect(target).await?,
         Egress::Vless(proxy) => {
+            if let Some(client) = &proxy.smux {
+                return client
+                    .open(target, false, proxy.open_smux_transport(router, source))
+                    .await;
+            }
             if let Some(mux) = proxy.mux() {
                 if mux.tcp_enabled() && !proxy.vision {
                     return mux
@@ -253,25 +258,7 @@ pub async fn dial_with_source(
                         .await;
                 }
             }
-            let hint_sink = router.hint_sink(&proxy.tag);
-            match proxy.open_with_source(router, target, 1, source).await? {
-                (VlessStream::Plain(stream), _) => {
-                    Box::new(RelayTcp::with_hints(stream, hint_sink))
-                }
-                (VlessStream::Tls(stream), header) if proxy.vision => {
-                    Box::new(vision_cascade(stream, proxy.id, header, hint_sink))
-                }
-                (VlessStream::TlsBoxed(stream), header) if proxy.vision => {
-                    Box::new(vision_cascade(stream, proxy.id, header, hint_sink))
-                }
-                (VlessStream::Tls(stream), _) => Box::new(RelayTcp::with_hints(stream, hint_sink)),
-                (VlessStream::TlsBoxed(stream), _) => {
-                    Box::new(RelayTcp::with_hints(stream, hint_sink))
-                }
-                (VlessStream::Wrapped(stream), _) => {
-                    Box::new(RelayTcp::with_hints(stream, hint_sink))
-                }
-            }
+            proxy.open_tunnel(router, target, 1, source).await?
         }
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
         Egress::Hysteria(server) => Box::new(server.tcp(router, target).await?),

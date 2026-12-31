@@ -496,6 +496,34 @@
       "fixtures": []
     },
     {
+      "id": "vless-smux",
+      "status": "intentional-difference",
+      "reason": "Extension to the stock reference: Jolymmiles/Xray-core 7e7afd3da6072f7ad300325e0c6482ded04b4faa common/singmux, not legacy VLESS command 3.",
+      "upstream": [
+        "infra/conf/xray.go",
+        "proxy/vless/inbound/inbound.go"
+      ],
+      "rust": [
+        "src/smux/mod.rs",
+        "src/smux/engine.rs",
+        "src/smux/wire.rs",
+        "src/smux/client.rs"
+      ],
+      "rust_tests": [
+        "authenticated_carrier_shares_user_limit_and_kick_closes_children",
+        "fin_drains_upload_and_bad_sibling_is_isolated",
+        "pool_isolates_rejection_delivers_before_eof_and_resets",
+        "udp_address_and_datagram_boundaries",
+        "padding_can_split_headers_and_end_mid_frame",
+        "config_rejects_unsupported_options_and_conflicts"
+      ],
+      "go_tests": [],
+      "fixtures": [],
+      "gaps": [
+        "Only sing-mux v0/v1 with SMUX v1; no H2MUX, Brutal, negotiated half-close or replay."
+      ]
+    },
+    {
       "id": "finalmask",
       "status": "partial",
       "reason": "TCP finalmasks (fragment, noise, header-custom, sudoku, realm, xmc) and UDP masks for QUIC transports follow Xray; a UDP finalmask on a TCP transport is refused.",
