@@ -325,20 +325,26 @@ pub struct Certificate {
 
 /// One certificate, reread from its files as a renewal replaces them.
 #[derive(Debug)]
-pub struct Certificates {
+struct CertEntry {
     source: Certificate,
     current: RwLock<(Instant, Arc<CertifiedKey>)>,
     /// One handshake at a time rereads the files, outside of the `current` lock.
     reloading: std::sync::atomic::AtomicBool,
     /// After a failed reload the next attempt waits until then (not a whole period).
     retry_at: std::sync::Mutex<Option<Instant>>,
+}
+
+/// One or more server certificates, selected by SNI and reread from their files as renewals replace them.
+#[derive(Debug)]
+pub struct Certificates {
+    entries: Vec<CertEntry>,
     reject_unknown_sni: bool,
 }
 
 /// How soon a failed certificate reload is tried again.
 const RELOAD_RETRY: Duration = Duration::from_secs(10);
 
-impl Certificates {
+impl CertEntry {
     fn load(source: &Certificate) -> Result<Arc<CertifiedKey>> {
         let pem = |inline: &Option<Vec<String>>, path: &Option<PathBuf>| match (inline, path) {
             (Some(lines), None) => Ok(lines.join("\n").into_bytes()),
@@ -356,14 +362,13 @@ impl Certificates {
         Ok(Arc::new(CertifiedKey::new(chain, key)))
     }
 
-    pub fn new(source: Certificate, reject_unknown_sni: bool) -> Result<Self> {
+    fn new(source: Certificate) -> Result<Self> {
         let loaded = Self::load(&source)?;
         Ok(Self {
             source,
             current: RwLock::new((Instant::now(), loaded)),
             reloading: std::sync::atomic::AtomicBool::new(false),
             retry_at: std::sync::Mutex::new(None),
-            reject_unknown_sni,
         })
     }
 
@@ -418,15 +423,44 @@ impl Certificates {
     }
 }
 
+impl Certificates {
+    pub fn new(sources: Vec<Certificate>, reject_unknown_sni: bool) -> Result<Self> {
+        ensure!(
+            !sources.is_empty(),
+            "expected at least one inbound TLS certificate"
+        );
+        let entries = sources
+            .into_iter()
+            .map(CertEntry::new)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            entries,
+            reject_unknown_sni,
+        })
+    }
+
+    pub(crate) fn resolve_for_sni(&self, sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        if let Some(name) = sni.and_then(|s| ServerName::try_from(s.to_owned()).ok()) {
+            for entry in &self.entries {
+                let key = entry.current_key();
+                if let Some(leaf_der) = key.cert.first()
+                    && let Ok(leaf) = tls::server::ParsedCertificate::try_from(leaf_der)
+                    && tls::client::verify_server_name(&leaf, &name).is_ok()
+                {
+                    return Some(key);
+                }
+            }
+        }
+        if self.reject_unknown_sni {
+            return None;
+        }
+        self.entries.first().map(CertEntry::current_key)
+    }
+}
+
 impl ResolvesServerCert for Certificates {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let key = self.current_key();
-        if self.reject_unknown_sni {
-            let name = ServerName::try_from(hello.server_name()?.to_owned()).ok()?;
-            let leaf = tls::server::ParsedCertificate::try_from(key.cert.first()?).ok()?;
-            tls::client::verify_server_name(&leaf, &name).ok()?;
-        }
-        Some(key)
+        self.resolve_for_sni(hello.server_name())
     }
 }
 
@@ -881,21 +915,22 @@ mod tests {
             ocsp_stapling: 1,
             one_time_loading: false,
         };
-        let certs = Certificates::new(source, false).unwrap();
-        let first = certs.current_key();
+        let certs = Certificates::new(vec![source], false).unwrap();
+        let entry = &certs.entries[0];
+        let first = entry.current_key();
         // Make the held certificate stale, then break the file.
-        certs.current.write().unwrap().0 = Instant::now() - Duration::from_secs(5);
+        entry.current.write().unwrap().0 = Instant::now() - Duration::from_secs(5);
         std::fs::write(&cert_path, b"-----BEGIN CERTIFICATE-----\ntruncated").unwrap();
-        let after_failure = certs.current_key();
+        let after_failure = entry.current_key();
         assert!(Arc::ptr_eq(&first, &after_failure), "old key is kept");
         assert!(
-            certs.current.read().unwrap().0.elapsed() >= Duration::from_secs(5),
+            entry.current.read().unwrap().0.elapsed() >= Duration::from_secs(5),
             "a failed reload must not postpone the next one by a period"
         );
         // Repair the file and let the retry window pass.
         std::fs::write(&cert_path, generated.cert.pem()).unwrap();
-        *certs.retry_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
-        let reloaded = certs.current_key();
+        *entry.retry_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        let reloaded = entry.current_key();
         std::fs::remove_dir_all(&dir).ok();
         assert!(!Arc::ptr_eq(&first, &reloaded), "reloaded on the next tick");
     }

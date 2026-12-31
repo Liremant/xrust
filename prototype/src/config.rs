@@ -932,19 +932,21 @@ impl InboundTlsSettings {
         use crate::quic::{self, Congestion};
         self.keep_server_certificates();
         ensure!(
-            self.certificates.len() == 1,
-            "expected one inbound TLS certificate"
+            !self.certificates.is_empty(),
+            "expected at least one inbound TLS certificate"
         );
-        let certificate = self.certificates.pop().unwrap();
         let certificates = quic::Certificates::new(
-            quic::Certificate {
-                certificate: certificate.certificate,
-                certificate_file: certificate.certificate_file,
-                key: certificate.key,
-                key_file: certificate.key_file,
-                ocsp_stapling: certificate.ocsp_stapling,
-                one_time_loading: certificate.one_time_loading,
-            },
+            self.certificates
+                .into_iter()
+                .map(|certificate| quic::Certificate {
+                    certificate: certificate.certificate,
+                    certificate_file: certificate.certificate_file,
+                    key: certificate.key,
+                    key_file: certificate.key_file,
+                    ocsp_stapling: certificate.ocsp_stapling,
+                    one_time_loading: certificate.one_time_loading,
+                })
+                .collect(),
             self.reject_unknown_sni,
         )?;
         let congestion = params.congestion(Congestion::Bbr)?;
@@ -973,10 +975,10 @@ impl InboundTlsSettings {
         let provider = tls_provider(&self.min_version, &self.max_version)?;
         self.keep_server_certificates();
         ensure!(
-            self.certificates.len() == 1,
-            "expected one inbound TLS certificate"
+            !self.certificates.is_empty(),
+            "expected at least one inbound TLS certificate"
         );
-        let certificate = self.certificates.pop().unwrap();
+        let certificates = self.certificates;
         let alpn: Vec<Vec<u8>> = if self.alpn.is_empty() {
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         } else {
@@ -984,14 +986,18 @@ impl InboundTlsSettings {
         };
         let reject_unknown_sni = self.reject_unknown_sni;
         let enable_session_resumption = self.enable_session_resumption;
-        let reload_paths = match (&certificate.certificate_file, &certificate.key_file) {
-            (Some(cert), Some(key)) if !certificate.one_time_loading => {
-                Some((cert.clone(), key.clone()))
+        let mut reload_paths = Vec::new();
+        for certificate in &certificates {
+            if !certificate.one_time_loading
+                && let (Some(cert), Some(key)) =
+                    (&certificate.certificate_file, &certificate.key_file)
+            {
+                reload_paths.push(cert.clone());
+                reload_paths.push(key.clone());
             }
-            _ => None,
-        };
+        }
         let source = CertificateSource {
-            certificate,
+            certificates,
             provider,
         };
         let build = move || {
@@ -1002,11 +1008,10 @@ impl InboundTlsSettings {
                 enable_session_resumption,
             )
         };
-        let acceptor = match reload_paths {
-            Some((cert_path, key_path)) => {
-                crate::cert_reload::ReloadableTlsAcceptor::from_files(cert_path, key_path, build)?
-            }
-            None => crate::cert_reload::ReloadableTlsAcceptor::static_config(build()?),
+        let acceptor = if reload_paths.is_empty() {
+            crate::cert_reload::ReloadableTlsAcceptor::static_config(build()?)
+        } else {
+            crate::cert_reload::ReloadableTlsAcceptor::from_file_paths(reload_paths, build)?
         };
         Ok(Arc::new(acceptor))
     }
@@ -1036,7 +1041,7 @@ fn build_inbound_tls_config(
 }
 #[derive(Debug)]
 struct CertificateSource {
-    certificate: InboundTlsCertificate,
+    certificates: Vec<InboundTlsCertificate>,
     provider: rustls::crypto::CryptoProvider,
 }
 
@@ -1047,53 +1052,67 @@ struct Loaded {
 }
 
 impl CertificateSource {
-    fn load(&self) -> Result<Loaded> {
-        let certificate_pem = tls_pem(
-            self.certificate.certificate.as_deref(),
-            self.certificate.certificate_file.as_deref(),
-        )?;
-        let key_pem = tls_pem(
-            self.certificate.key.as_deref(),
-            self.certificate.key_file.as_deref(),
-        )?;
-        let chain = CertificateDer::pem_slice_iter(&certificate_pem)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("invalid inbound TLS certificate PEM")?;
-        let leaf = chain
-            .first()
-            .context("missing inbound TLS certificate")?
-            .clone();
-        let identity =
-            Identity::from_cert_chain(chain).context("missing inbound TLS certificate")?;
-        let key = PrivateKeyDer::from_pem_slice(&key_pem).context("invalid inbound TLS key PEM")?;
-        let credentials = Credentials::from_der(Arc::new(identity), key, &self.provider)
-            .context("invalid inbound TLS credentials")?;
-        Ok(Loaded {
-            leaf,
-            credential: SingleCredential::from(credentials),
-        })
+    fn load(&self) -> Result<Vec<Loaded>> {
+        self.certificates
+            .iter()
+            .map(|certificate| {
+                let certificate_pem = tls_pem(
+                    certificate.certificate.as_deref(),
+                    certificate.certificate_file.as_deref(),
+                )?;
+                let key_pem = tls_pem(certificate.key.as_deref(), certificate.key_file.as_deref())?;
+                let chain = CertificateDer::pem_slice_iter(&certificate_pem)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .context("invalid inbound TLS certificate PEM")?;
+                let leaf = chain
+                    .first()
+                    .context("missing inbound TLS certificate")?
+                    .clone();
+                let identity =
+                    Identity::from_cert_chain(chain).context("missing inbound TLS certificate")?;
+                let key = PrivateKeyDer::from_pem_slice(&key_pem)
+                    .context("invalid inbound TLS key PEM")?;
+                let credentials = Credentials::from_der(Arc::new(identity), key, &self.provider)
+                    .context("invalid inbound TLS credentials")?;
+                Ok(Loaded {
+                    leaf,
+                    credential: SingleCredential::from(credentials),
+                })
+            })
+            .collect()
     }
 }
 
-/// One loaded certificate snapshot, optionally enforcing SNI matching.
+/// Loaded certificate snapshots, selected by SNI and optionally rejecting unknown SNI.
 #[derive(Debug)]
 struct StaticCertificate {
-    loaded: Loaded,
+    loaded: Vec<Loaded>,
     reject_unknown_sni: bool,
 }
 
 impl ServerCredentialResolver for StaticCertificate {
     fn resolve(&self, hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
-        if self.reject_unknown_sni {
-            let name = hello
-                .server_name()
-                .ok_or_else(|| rustls::Error::General("no server name".into()))?;
-            rustls::client::verify_server_name(
-                &rustls::server::ParsedCertificate::try_from(&self.loaded.leaf)?,
-                &rustls::pki_types::ServerName::DnsName(name.to_owned()),
-            )?;
+        if let Some(name) = hello.server_name() {
+            let server_name = rustls::pki_types::ServerName::DnsName(name.to_owned());
+            for entry in &self.loaded {
+                if let Ok(parsed) = rustls::server::ParsedCertificate::try_from(&entry.leaf)
+                    && rustls::client::verify_server_name(&parsed, &server_name).is_ok()
+                {
+                    return entry.credential.resolve(hello);
+                }
+            }
         }
-        self.loaded.credential.resolve(hello)
+        if self.reject_unknown_sni {
+            return Err(rustls::Error::General(
+                if hello.server_name().is_some() {
+                    "unknown server name"
+                } else {
+                    "no server name"
+                }
+                .into(),
+            ));
+        }
+        self.loaded[0].credential.resolve(hello)
     }
 }
 

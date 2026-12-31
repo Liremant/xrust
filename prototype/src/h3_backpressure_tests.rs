@@ -17,7 +17,7 @@ const FRAMES: usize = 4000;
 async fn a_slow_reader_holds_the_sender_to_the_window() {
     let key = rcgen::generate_simple_self_signed(vec!["a.test".into()]).unwrap();
     let certificates = quic::Certificates::new(
-        quic::Certificate {
+        vec![quic::Certificate {
             certificate: Some(key.cert.pem().lines().map(str::to_owned).collect()),
             certificate_file: None,
             key: Some(
@@ -30,7 +30,7 @@ async fn a_slow_reader_holds_the_sender_to_the_window() {
             key_file: None,
             ocsp_stapling: 0,
             one_time_loading: true,
-        },
+        }],
         false,
     )
     .unwrap();

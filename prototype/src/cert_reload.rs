@@ -11,10 +11,9 @@ type FileStamp = (Option<SystemTime>, Option<u64>);
 type ConfigBuilder = Arc<dyn Fn() -> Result<Arc<ServerConfig>> + Send + Sync>;
 
 struct FileReloader {
-    cert_path: PathBuf,
-    key_path: PathBuf,
+    paths: Vec<PathBuf>,
     builder: ConfigBuilder,
-    last_mtimes: Mutex<(FileStamp, FileStamp)>,
+    last_mtimes: Mutex<Vec<FileStamp>>,
 }
 
 /// Shared, hot-reloadable TLS server configuration holder.
@@ -41,13 +40,20 @@ impl ReloadableTlsAcceptor {
     where
         F: Fn() -> Result<Arc<ServerConfig>> + Send + Sync + 'static,
     {
-        let initial_mtimes = (file_mtime(&cert_path), file_mtime(&key_path));
+        Self::from_file_paths(vec![cert_path, key_path], builder)
+    }
+
+    /// Creates a reloadable holder backed by one or more certificate/key paths on disk.
+    pub fn from_file_paths<F>(paths: Vec<PathBuf>, builder: F) -> Result<Self>
+    where
+        F: Fn() -> Result<Arc<ServerConfig>> + Send + Sync + 'static,
+    {
+        let initial_mtimes = paths.iter().map(|p| file_mtime(p)).collect();
         let initial_config = builder().context("load initial TLS certificate")?;
         Ok(Self {
             current: RwLock::new(initial_config),
             reloader: Some(FileReloader {
-                cert_path,
-                key_path,
+                paths,
                 builder: Arc::new(builder),
                 last_mtimes: Mutex::new(initial_mtimes),
             }),
@@ -67,10 +73,7 @@ impl ReloadableTlsAcceptor {
         let Some(reloader) = &self.reloader else {
             return Ok(());
         };
-        let mtimes = (
-            file_mtime(&reloader.cert_path),
-            file_mtime(&reloader.key_path),
-        );
+        let mtimes: Vec<FileStamp> = reloader.paths.iter().map(|p| file_mtime(p)).collect();
         match (reloader.builder)() {
             Ok(next) => {
                 *self.current.write().unwrap() = next;
@@ -81,11 +84,15 @@ impl ReloadableTlsAcceptor {
                 // Remember the files that failed, so the periodic check does not
                 // repeat the warning until they change again.
                 *reloader.last_mtimes.lock().unwrap() = mtimes;
+                let display_path = reloader
+                    .paths
+                    .first()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<none>".to_owned());
                 crate::log::error(
                     "transport/internet/tls",
                     &format!(
-                        "certificate reload failed for {} (keeping last known good cert): {error:#}",
-                        reloader.cert_path.display()
+                        "certificate reload failed for {display_path} (keeping last known good cert): {error:#}",
                     ),
                 );
                 Err(error)
@@ -93,17 +100,14 @@ impl ReloadableTlsAcceptor {
         }
     }
 
-    /// Checks whether `cert_path` or `key_path` mtime has changed since the last load.
+    /// Checks whether any tracked certificate/key file mtime has changed since the last load.
     /// If changed, triggers [`Self::reload_now`] and returns `true` if the reload succeeded.
     pub fn check_mtime_and_reload(&self) -> bool {
         let Some(reloader) = &self.reloader else {
             return false;
         };
-        let current_mtimes = (
-            file_mtime(&reloader.cert_path),
-            file_mtime(&reloader.key_path),
-        );
-        let prev = *reloader.last_mtimes.lock().unwrap();
+        let current_mtimes: Vec<FileStamp> = reloader.paths.iter().map(|p| file_mtime(p)).collect();
+        let prev = reloader.last_mtimes.lock().unwrap().clone();
         if current_mtimes == prev {
             return false;
         }
@@ -266,14 +270,15 @@ mod tests {
         // A broken file is reported once; the next tick finds nothing new.
         std::fs::write(&cert_path, b"broken").unwrap();
         assert!(!acceptor.check_mtime_and_reload());
-        let stamp = *acceptor
+        let stamp = acceptor
             .reloader
             .as_ref()
             .unwrap()
             .last_mtimes
             .lock()
-            .unwrap();
-        assert_eq!(stamp.0.1, Some(6));
+            .unwrap()
+            .clone();
+        assert_eq!(stamp[0].1, Some(6));
         assert!(!acceptor.check_mtime_and_reload());
         // The same mtime with another size still counts as a change.
         let mtime = std::fs::metadata(&cert_path).unwrap().modified().unwrap();
