@@ -145,6 +145,25 @@ impl AeadState {
             .map_err(|_| anyhow!("VLESS encryption seal failed"))
     }
 
+    fn seal_in_place_separate_tag(
+        &mut self,
+        explicit_nonce: Option<[u8; 12]>,
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<[u8; 16]> {
+        let n = match explicit_nonce {
+            Some(n) => n,
+            None => self.next_nonce(),
+        };
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(n), Aad::from(aad), buf)
+            .map_err(|_| anyhow!("VLESS encryption seal failed"))?;
+        let mut out = [0u8; 16];
+        out.copy_from_slice(tag.as_ref());
+        Ok(out)
+    }
+
     fn open_in_place<'a>(
         &mut self,
         explicit_nonce: Option<[u8; 12]>,
@@ -1226,35 +1245,42 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         let header = encode_header(chunk_len + 16);
         let is_max = self.aead.nonce == MAX_NONCE;
 
-        let mut payload = Vec::with_capacity(chunk_len + 16);
-        payload.extend_from_slice(&buf[..chunk_len]);
-        if let Err(e) = self.aead.seal_in_place(None, &header, &mut payload) {
-            return Poll::Ready(Err(io::Error::other(e)));
-        }
-
-        let mut record = Vec::with_capacity(5 + payload.len());
-        record.extend_from_slice(&header);
-        record.extend_from_slice(&payload);
+        let this = self.get_mut();
+        this.write_buf.clear();
+        let pre_len = if let Some(pre) = this.pre_write.take() {
+            let len = pre.len();
+            this.write_buf.extend_from_slice(&pre);
+            len
+        } else {
+            0
+        };
+        this.write_buf.reserve(5 + chunk_len + 16);
+        this.write_buf.extend_from_slice(&header);
+        let payload_start = this.write_buf.len();
+        this.write_buf.extend_from_slice(&buf[..chunk_len]);
+        let tag = match this.aead.seal_in_place_separate_tag(
+            None,
+            &header,
+            &mut this.write_buf[payload_start..],
+        ) {
+            Ok(t) => t,
+            Err(e) => return Poll::Ready(Err(io::Error::other(e))),
+        };
+        this.write_buf.extend_from_slice(&tag);
 
         if is_max {
-            self.aead = AeadState::new(&record, &self.united_key, self.use_aes);
+            this.aead = AeadState::new(&this.write_buf[pre_len..], &this.united_key, this.use_aes);
         }
 
-        if let Some(mut pre) = self.pre_write.take() {
-            pre.extend_from_slice(&record);
-            record = pre;
-        }
-
-        if let Some(ref mut out_xor) = self.out_xor {
-            if let Err(e) = out_xor.transform_out(&mut record) {
+        if let Some(ref mut out_xor) = this.out_xor {
+            if let Err(e) = out_xor.transform_out(&mut this.write_buf) {
                 return Poll::Ready(Err(io::Error::other(e)));
             }
         }
 
-        self.write_buf = record;
-        self.write_pos = 0;
+        this.write_pos = 0;
         // Opportunistically push bytes out immediately; if pending, poll_flush/next poll_write will finish.
-        let _ = self.poll_drain_write(cx)?;
+        let _ = this.poll_drain_write(cx)?;
         Poll::Ready(Ok(chunk_len))
     }
 

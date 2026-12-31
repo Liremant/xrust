@@ -543,19 +543,40 @@ impl Session {
         fd: Option<i32>,
     ) -> Result<()> {
         let write = async {
+            const MAX_BATCH: usize = 64 * 1024;
             let mut left = if padding { PAD_RECORDS } else { 0 };
+            let mut batch = Vec::new();
             while let Some(mut buf) = queue.recv().await {
                 if left > 0 {
                     buf = padded(&buf)?;
                     left -= 1;
                 }
-                timeout(WRITE_TIMEOUT, async {
-                    if let Some(id) = vision.take() {
-                        crate::vless::vision_first(&mut writer, id, &buf).await?;
-                    } else {
-                        writer.write_all(&buf).await?;
-                        writer.flush().await?;
+                if let Some(id) = vision.take() {
+                    timeout(
+                        WRITE_TIMEOUT,
+                        crate::vless::vision_first(&mut writer, id, &buf),
+                    )
+                    .await??;
+                    self.activity.touch();
+                    continue;
+                }
+                batch.clear();
+                batch.extend_from_slice(&buf);
+                while batch.len() < MAX_BATCH {
+                    match queue.try_recv() {
+                        Ok(mut next) => {
+                            if left > 0 {
+                                next = padded(&next)?;
+                                left -= 1;
+                            }
+                            batch.extend_from_slice(&next);
+                        }
+                        Err(_) => break,
                     }
+                }
+                timeout(WRITE_TIMEOUT, async {
+                    writer.write_all(&batch).await?;
+                    writer.flush().await?;
                     Ok::<_, anyhow::Error>(())
                 })
                 .await??;

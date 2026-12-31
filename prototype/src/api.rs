@@ -575,6 +575,46 @@ pub async fn serve_with_reloader(
         .await
 }
 
+/// Starts the configured management API server(s) according to `api_mode`.
+///
+/// Defaults to Xray gRPC (`ApiMode::XrayGrpc`). When `api_mode` selects
+/// Clash REST (`"clash"` / `"rest"`) or `"both"`, spawns `crate::api_clash::serve`.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_configured(
+    api_mode: crate::api_clash::ApiMode,
+    grpc_socket: Option<String>,
+    grpc_tcp: Option<std::net::SocketAddr>,
+    clash_config: Option<crate::api_clash::ClashApiConfig>,
+    state: Arc<State>,
+    backend: Arc<Backend>,
+    reloader: Option<Arc<crate::reload::ConfigReloader>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let mut clash_task = None;
+    if api_mode.enable_clash_rest() {
+        let cfg = clash_config.unwrap_or_default();
+        let clash_state = Arc::new(crate::api_clash::ClashApiState::new(None));
+        let rx = shutdown.clone();
+        clash_task = Some(tokio::spawn(async move {
+            crate::api_clash::serve(cfg, clash_state, rx).await
+        }));
+    }
+
+    if api_mode.enable_xray_grpc() {
+        if let Some(socket) = grpc_socket {
+            serve_with_reloader(socket, state, backend, reloader).await?;
+        } else if let Some(addr) = grpc_tcp {
+            serve_tcp_with_reloader(addr, state, backend, reloader).await?;
+        } else if let Some(task) = clash_task.take() {
+            task.await.context("Clash API task panicked")??;
+        }
+    } else if let Some(task) = clash_task.take() {
+        task.await.context("Clash API task panicked")??;
+    }
+
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl LoggerService for Api {
     async fn restart_logger(

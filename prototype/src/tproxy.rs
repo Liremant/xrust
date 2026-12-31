@@ -1,0 +1,1033 @@
+//! Linux `TPROXY` / `REDIRECT` socket helpers and `nftables` `auto_redirect`
+//! manager.
+//!
+//! All Linux-specific `setsockopt` / `getsockopt` / `recvmsg` / `nft` / `ip`
+//! operations are gated behind `#[cfg(target_os = "linux")]` with safe
+//! non-Linux stubs so macOS and Windows builds succeed without conditional
+//! compilation at call sites.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+use anyhow::{Context, Result, bail, ensure};
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+/// Transparent proxy interception mode used by [`AutoRedirectConfig`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RedirectMode {
+    /// Linux `TPROXY` (supports both TCP and UDP without NAT conntrack).
+    #[default]
+    Tproxy,
+    /// Linux `REDIRECT` (TCP NAT redirect, uses `SO_ORIGINAL_DST`).
+    Redirect,
+}
+
+/// Default private/special CIDRs bypassed by `auto_redirect` when the user
+/// does not specify an explicit `bypassCidrs` list.
+pub fn default_bypass_cidrs() -> Vec<IpNet> {
+    [
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    ]
+    .into_iter()
+    .map(|cidr| cidr.parse().expect("valid built-in bypass CIDR"))
+    .collect()
+}
+
+fn default_tproxy_port() -> u16 {
+    12345
+}
+
+fn default_fwmark() -> u32 {
+    0x1
+}
+
+fn default_route_table() -> u32 {
+    100
+}
+
+fn default_bypass_mark() -> u32 {
+    255
+}
+
+fn default_table_name() -> String {
+    "xrust_tproxy".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Configuration for automatic Linux `nftables` `TPROXY` / `REDIRECT` setup.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRedirectConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: RedirectMode,
+    #[serde(default = "default_tproxy_port")]
+    pub tproxy_port: u16,
+    #[serde(default = "default_fwmark")]
+    pub fwmark: u32,
+    #[serde(default = "default_route_table")]
+    pub route_table: u32,
+    /// Socket `SO_MARK` set on xrust's own outbound sockets to avoid loops.
+    #[serde(default = "default_bypass_mark")]
+    pub bypass_mark: u32,
+    #[serde(default = "default_table_name")]
+    pub table_name: String,
+    #[serde(default = "default_true")]
+    pub enable_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub enable_udp: bool,
+    /// Optional local port to hijack DNS (UDP/TCP port 53) traffic to.
+    #[serde(default)]
+    pub dns_hijack_port: Option<u16>,
+    /// CIDRs that bypass redirection. Defaults to [`default_bypass_cidrs`] if empty.
+    #[serde(default)]
+    pub bypass_cidrs: Vec<IpNet>,
+    /// Optional ingress network interfaces to restrict `prerouting` rules to.
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    /// Optional local UIDs to exclude in the `output` chain.
+    #[serde(default)]
+    pub exclude_uids: Vec<u32>,
+}
+
+impl Default for AutoRedirectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: RedirectMode::Tproxy,
+            tproxy_port: default_tproxy_port(),
+            fwmark: default_fwmark(),
+            route_table: default_route_table(),
+            bypass_mark: default_bypass_mark(),
+            table_name: default_table_name(),
+            enable_ipv6: true,
+            enable_udp: true,
+            dns_hijack_port: None,
+            bypass_cidrs: Vec::new(),
+            interfaces: Vec::new(),
+            exclude_uids: Vec::new(),
+        }
+    }
+}
+
+impl AutoRedirectConfig {
+    /// Validates configuration invariants before generating or applying rules.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.table_name.is_empty()
+                && self
+                    .table_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "invalid nftables table name: {:?}",
+            self.table_name
+        );
+        ensure!(
+            self.tproxy_port != 0,
+            "auto_redirect tproxyPort must be non-zero"
+        );
+        if self.mode == RedirectMode::Tproxy {
+            ensure!(
+                self.fwmark != 0,
+                "auto_redirect fwmark must be non-zero in tproxy mode"
+            );
+            ensure!(
+                self.route_table != 0,
+                "auto_redirect routeTable must be non-zero in tproxy mode"
+            );
+        }
+        ensure!(
+            self.fwmark != self.bypass_mark || self.mode == RedirectMode::Redirect,
+            "auto_redirect fwmark ({}) must differ from bypassMark ({})",
+            self.fwmark,
+            self.bypass_mark
+        );
+        if let Some(port) = self.dns_hijack_port {
+            ensure!(port != 0, "auto_redirect dnsHijackPort must be non-zero");
+        }
+        for iface in &self.interfaces {
+            ensure!(
+                !iface.is_empty()
+                    && iface.len() <= 15
+                    && iface
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+                "invalid interface name: {iface:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn effective_bypass_cidrs(&self) -> Vec<IpNet> {
+        if self.bypass_cidrs.is_empty() {
+            default_bypass_cidrs()
+        } else {
+            self.bypass_cidrs.clone()
+        }
+    }
+}
+
+/// Manages lifecycle of `nftables` rules and Linux policy routing for
+/// `auto_redirect`.
+pub struct NftablesRedirect {
+    config: AutoRedirectConfig,
+    applied: bool,
+}
+
+impl NftablesRedirect {
+    /// Creates a new manager after validating `config`.
+    pub fn new(config: AutoRedirectConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            applied: false,
+        })
+    }
+
+    pub fn config(&self) -> &AutoRedirectConfig {
+        &self.config
+    }
+
+    pub fn is_applied(&self) -> bool {
+        self.applied
+    }
+
+    /// Generates an idempotent `nft -f -` ruleset for the configured mode.
+    pub fn render_ruleset(&self) -> String {
+        let cfg = &self.config;
+        let table = &cfg.table_name;
+        let cidrs = cfg.effective_bypass_cidrs();
+        let v4_cidrs: Vec<String> = cidrs
+            .iter()
+            .filter(|c| matches!(c, IpNet::V4(_)))
+            .map(ToString::to_string)
+            .collect();
+        let v6_cidrs: Vec<String> = cidrs
+            .iter()
+            .filter(|c| matches!(c, IpNet::V6(_)))
+            .map(ToString::to_string)
+            .collect();
+
+        let mut out = String::new();
+        out.push_str(&format!("table inet {table}\n"));
+        out.push_str(&format!("flush table inet {table}\n"));
+        out.push_str(&format!("table inet {table} {{\n"));
+
+        if !v4_cidrs.is_empty() {
+            out.push_str("    set bypass_v4 {\n");
+            out.push_str("        type ipv4_addr\n");
+            out.push_str("        flags interval\n");
+            out.push_str(&format!("        elements = {{ {} }}\n", v4_cidrs.join(", ")));
+            out.push_str("    }\n\n");
+        }
+        if cfg.enable_ipv6 && !v6_cidrs.is_empty() {
+            out.push_str("    set bypass_v6 {\n");
+            out.push_str("        type ipv6_addr\n");
+            out.push_str("        flags interval\n");
+            out.push_str(&format!("        elements = {{ {} }}\n", v6_cidrs.join(", ")));
+            out.push_str("    }\n\n");
+        }
+
+        let iif_prefix = if cfg.interfaces.is_empty() {
+            String::new()
+        } else {
+            let quoted: Vec<String> = cfg.interfaces.iter().map(|i| format!("\"{i}\"")).collect();
+            format!("iifname {{ {} }} ", quoted.join(", "))
+        };
+
+        match cfg.mode {
+            RedirectMode::Tproxy => {
+                // Prerouting chain for TPROXY.
+                out.push_str("    chain prerouting {\n");
+                out.push_str("        type filter hook prerouting priority mangle; policy accept;\n");
+                if cfg.bypass_mark != 0 {
+                    out.push_str(&format!("        meta mark 0x{:x} return\n", cfg.bypass_mark));
+                }
+                if let Some(dns_port) = cfg.dns_hijack_port {
+                    out.push_str(&format!(
+                        "        {iif_prefix}meta l4proto {{ tcp, udp }} th dport 53 tproxy to :{dns_port} meta mark set 0x{:x} accept\n",
+                        cfg.fwmark
+                    ));
+                }
+                if !v4_cidrs.is_empty() {
+                    out.push_str("        ip daddr @bypass_v4 return\n");
+                }
+                if cfg.enable_ipv6 && !v6_cidrs.is_empty() {
+                    out.push_str("        ip6 daddr @bypass_v6 return\n");
+                }
+                let l4 = if cfg.enable_udp { "{ tcp, udp }" } else { "tcp" };
+                out.push_str(&format!(
+                    "        {iif_prefix}meta l4proto {l4} tproxy ip to :{} meta mark set 0x{:x} accept\n",
+                    cfg.tproxy_port, cfg.fwmark
+                ));
+                if cfg.enable_ipv6 {
+                    out.push_str(&format!(
+                        "        {iif_prefix}meta l4proto {l4} tproxy ip6 to :{} meta mark set 0x{:x} accept\n",
+                        cfg.tproxy_port, cfg.fwmark
+                    ));
+                }
+                out.push_str("    }\n\n");
+
+                // Output chain to re-route locally generated traffic into prerouting.
+                out.push_str("    chain output {\n");
+                out.push_str("        type route hook output priority mangle; policy accept;\n");
+                if cfg.bypass_mark != 0 {
+                    out.push_str(&format!("        meta mark 0x{:x} return\n", cfg.bypass_mark));
+                }
+                for uid in &cfg.exclude_uids {
+                    out.push_str(&format!("        meta skuid {uid} return\n"));
+                }
+                if let Some(dns_port) = cfg.dns_hijack_port {
+                    let _ = dns_port;
+                    out.push_str(&format!(
+                        "        meta l4proto {{ tcp, udp }} th dport 53 meta mark set 0x{:x} accept\n",
+                        cfg.fwmark
+                    ));
+                }
+                if !v4_cidrs.is_empty() {
+                    out.push_str("        ip daddr @bypass_v4 return\n");
+                }
+                if cfg.enable_ipv6 && !v6_cidrs.is_empty() {
+                    out.push_str("        ip6 daddr @bypass_v6 return\n");
+                }
+                out.push_str(&format!(
+                    "        meta l4proto {l4} meta mark set 0x{:x} accept\n",
+                    cfg.fwmark
+                ));
+                out.push_str("    }\n");
+            }
+            RedirectMode::Redirect => {
+                out.push_str("    chain prerouting {\n");
+                out.push_str("        type nat hook prerouting priority dstnat; policy accept;\n");
+                if cfg.bypass_mark != 0 {
+                    out.push_str(&format!("        meta mark 0x{:x} return\n", cfg.bypass_mark));
+                }
+                if let Some(dns_port) = cfg.dns_hijack_port {
+                    out.push_str(&format!(
+                        "        {iif_prefix}meta l4proto {{ tcp, udp }} th dport 53 redirect to :{dns_port}\n"
+                    ));
+                }
+                if !v4_cidrs.is_empty() {
+                    out.push_str("        ip daddr @bypass_v4 return\n");
+                }
+                if cfg.enable_ipv6 && !v6_cidrs.is_empty() {
+                    out.push_str("        ip6 daddr @bypass_v6 return\n");
+                }
+                out.push_str(&format!(
+                    "        {iif_prefix}meta l4proto tcp redirect to :{}\n",
+                    cfg.tproxy_port
+                ));
+                out.push_str("    }\n\n");
+
+                out.push_str("    chain output {\n");
+                out.push_str("        type nat hook output priority -100; policy accept;\n");
+                if cfg.bypass_mark != 0 {
+                    out.push_str(&format!("        meta mark 0x{:x} return\n", cfg.bypass_mark));
+                }
+                for uid in &cfg.exclude_uids {
+                    out.push_str(&format!("        meta skuid {uid} return\n"));
+                }
+                if let Some(dns_port) = cfg.dns_hijack_port {
+                    out.push_str(&format!(
+                        "        meta l4proto {{ tcp, udp }} th dport 53 redirect to :{dns_port}\n"
+                    ));
+                }
+                if !v4_cidrs.is_empty() {
+                    out.push_str("        ip daddr @bypass_v4 return\n");
+                }
+                if cfg.enable_ipv6 && !v6_cidrs.is_empty() {
+                    out.push_str("        ip6 daddr @bypass_v6 return\n");
+                }
+                out.push_str(&format!(
+                    "        meta l4proto tcp redirect to :{}\n",
+                    cfg.tproxy_port
+                ));
+                out.push_str("    }\n");
+            }
+        }
+
+        out.push_str("}\n");
+        out
+    }
+
+    /// Generates an `nft` script that deletes the managed table.
+    pub fn render_cleanup_ruleset(&self) -> String {
+        format!("delete table inet {}\n", self.config.table_name)
+    }
+
+    /// Returns the `ip` policy-routing commands required for TPROXY mode.
+    /// Returns an empty list for [`RedirectMode::Redirect`].
+    pub fn render_ip_rules(&self, remove: bool) -> Vec<Vec<String>> {
+        if self.config.mode != RedirectMode::Tproxy {
+            return Vec::new();
+        }
+        let op = if remove { "del" } else { "add" };
+        let route_op = if remove { "del" } else { "replace" };
+        let fwmark = format!("0x{:x}", self.config.fwmark);
+        let table = self.config.route_table.to_string();
+
+        let mut cmds = vec![
+            vec![
+                "ip".into(),
+                "-4".into(),
+                "rule".into(),
+                op.into(),
+                "fwmark".into(),
+                fwmark.clone(),
+                "lookup".into(),
+                table.clone(),
+            ],
+            vec![
+                "ip".into(),
+                "-4".into(),
+                "route".into(),
+                route_op.into(),
+                "local".into(),
+                "0.0.0.0/0".into(),
+                "dev".into(),
+                "lo".into(),
+                "table".into(),
+                table.clone(),
+            ],
+        ];
+        if self.config.enable_ipv6 {
+            cmds.push(vec![
+                "ip".into(),
+                "-6".into(),
+                "rule".into(),
+                op.into(),
+                "fwmark".into(),
+                fwmark,
+                "lookup".into(),
+                table.clone(),
+            ]);
+            cmds.push(vec![
+                "ip".into(),
+                "-6".into(),
+                "route".into(),
+                route_op.into(),
+                "local".into(),
+                "::/0".into(),
+                "dev".into(),
+                "lo".into(),
+                "table".into(),
+                table,
+            ]);
+        }
+        cmds
+    }
+
+    /// Applies the `nftables` ruleset and (in TPROXY mode) Linux policy routes.
+    #[cfg(target_os = "linux")]
+    pub fn apply(&mut self) -> Result<()> {
+        if !self.config.enabled {
+            return Ok(());
+        }
+        self.config.validate()?;
+        for cmd in self.render_ip_rules(false) {
+            run_command_checked(&cmd)?;
+        }
+        let ruleset = self.render_ruleset();
+        run_nft_stdin(&ruleset)?;
+        self.applied = true;
+        Ok(())
+    }
+
+    /// Non-Linux stub for [`Self::apply`].
+    #[cfg(not(target_os = "linux"))]
+    pub fn apply(&mut self) -> Result<()> {
+        if !self.config.enabled {
+            return Ok(());
+        }
+        bail!("nftables auto_redirect is only supported on Linux")
+    }
+
+    /// Removes the `nftables` table and policy routes if previously applied.
+    #[cfg(target_os = "linux")]
+    pub fn cleanup(&mut self) -> Result<()> {
+        if !self.applied {
+            return Ok(());
+        }
+        let cleanup_script = self.render_cleanup_ruleset();
+        let nft_res = run_nft_stdin(&cleanup_script);
+        for cmd in self.render_ip_rules(true) {
+            let _ = run_command_checked(&cmd);
+        }
+        self.applied = false;
+        nft_res
+    }
+
+    /// Non-Linux stub for [`Self::cleanup`].
+    #[cfg(not(target_os = "linux"))]
+    pub fn cleanup(&mut self) -> Result<()> {
+        self.applied = false;
+        Ok(())
+    }
+}
+
+impl Drop for NftablesRedirect {
+    fn drop(&mut self) {
+        if self.applied {
+            let _ = self.cleanup();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_nft_stdin(script: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn `nft -f -`")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .context("failed to write nftables script to stdin")?;
+    }
+    let output = child.wait_with_output().context("failed to wait on nft")?;
+    ensure!(
+        output.status.success(),
+        "nft exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_checked(args: &[String]) -> Result<()> {
+    use std::process::Command;
+
+    let (program, rest) = args
+        .split_first()
+        .context("empty command in NftablesRedirect")?;
+    let output = Command::new(program)
+        .args(rest)
+        .output()
+        .with_context(|| format!("failed to execute `{}`", args.join(" ")))?;
+    ensure!(
+        output.status.success(),
+        "`{}` exited with {}: {}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Linux TPROXY / socket option helpers (with safe non-Linux stubs)
+// ---------------------------------------------------------------------------
+
+/// Enables `IP_TRANSPARENT` (or `IPV6_TRANSPARENT` when `ipv6` is true).
+#[cfg(target_os = "linux")]
+pub fn set_ip_transparent(sock: &Socket, ipv6: bool) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let (level, optname) = if ipv6 {
+        (libc::SOL_IPV6, libc::IPV6_TRANSPARENT)
+    } else {
+        (libc::SOL_IP, libc::IP_TRANSPARENT)
+    };
+    let val: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            level,
+            optname,
+            (&val as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("setsockopt(IP_TRANSPARENT/IPV6_TRANSPARENT) failed");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_ip_transparent(_sock: &Socket, _ipv6: bool) -> Result<()> {
+    bail!("IP_TRANSPARENT is only supported on Linux")
+}
+
+/// Enables `IP_RECVORIGDSTADDR` (or `IPV6_RECVORIGDSTADDR` when `ipv6` is true)
+/// so `recvmsg` delivers the original destination address for UDP TPROXY.
+#[cfg(target_os = "linux")]
+pub fn set_recv_orig_dst_addr(sock: &Socket, ipv6: bool) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let (level, optname) = if ipv6 {
+        (libc::SOL_IPV6, libc::IPV6_RECVORIGDSTADDR)
+    } else {
+        (libc::SOL_IP, libc::IP_RECVORIGDSTADDR)
+    };
+    let val: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            level,
+            optname,
+            (&val as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("setsockopt(IP_RECVORIGDSTADDR/IPV6_RECVORIGDSTADDR) failed");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_recv_orig_dst_addr(_sock: &Socket, _ipv6: bool) -> Result<()> {
+    bail!("IP_RECVORIGDSTADDR is only supported on Linux")
+}
+
+/// Sets `SO_MARK` on a socket (used to mark outbound sockets for loop bypass).
+#[cfg(target_os = "linux")]
+pub fn set_so_mark(sock: &Socket, mark: u32) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let val: libc::c_int = mark as libc::c_int;
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&val as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("setsockopt(SO_MARK) failed");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_so_mark(_sock: &Socket, _mark: u32) -> Result<()> {
+    bail!("SO_MARK is only supported on Linux")
+}
+
+/// Binds a TCP listener configured with `IP_TRANSPARENT` (and optional `SO_MARK`).
+pub fn bind_tproxy_tcp_listener(
+    addr: SocketAddr,
+    v6only: bool,
+    mark: Option<u32>,
+) -> Result<TcpListener> {
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(v6only)?;
+    }
+    set_ip_transparent(&sock, addr.is_ipv6())?;
+    if let Some(m) = mark
+        && m != 0
+    {
+        set_so_mark(&sock, m)?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())
+        .with_context(|| format!("bind TPROXY TCP listener on {addr}"))?;
+    sock.listen(1024)?;
+    Ok(TcpListener::from_std(sock.into())?)
+}
+
+/// Binds a UDP socket configured with `IP_TRANSPARENT` and `IP_RECVORIGDSTADDR`
+/// (and optional `SO_MARK`).
+pub fn bind_tproxy_udp_socket(
+    addr: SocketAddr,
+    v6only: bool,
+    mark: Option<u32>,
+) -> Result<UdpSocket> {
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(v6only)?;
+    }
+    set_ip_transparent(&sock, addr.is_ipv6())?;
+    set_recv_orig_dst_addr(&sock, addr.is_ipv6())?;
+    if let Some(m) = mark
+        && m != 0
+    {
+        set_so_mark(&sock, m)?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())
+        .with_context(|| format!("bind TPROXY UDP socket on {addr}"))?;
+    Ok(UdpSocket::from_std(sock.into())?)
+}
+
+/// Recovers the original destination of a transparently redirected TCP stream.
+///
+/// On Linux, first queries `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST` (for
+/// `REDIRECT` mode), and falls back to `stream.local_addr()` (which holds the
+/// original destination in `TPROXY` mode).
+#[cfg(target_os = "linux")]
+pub fn original_dst_tcp(stream: &TcpStream) -> Option<SocketAddr> {
+    use std::os::fd::AsRawFd;
+
+    const SO_ORIGINAL_DST: libc::c_int = 80;
+    const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
+
+    let fd = stream.as_raw_fd();
+    let local = stream.local_addr().ok()?;
+    let canonical_ip = local.ip().to_canonical();
+    if canonical_ip.is_ipv4() {
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_IP,
+                SO_ORIGINAL_DST,
+                (&mut addr as *mut libc::sockaddr_in).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            let port = u16::from_be(addr.sin_port);
+            if port != 0 {
+                return Some(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+        }
+    } else {
+        let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_IPV6,
+                IP6T_SO_ORIGINAL_DST,
+                (&mut addr as *mut libc::sockaddr_in6).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
+            let port = u16::from_be(addr.sin6_port);
+            if port != 0 {
+                return Some(SocketAddr::new(IpAddr::V6(ip), port));
+            }
+        }
+    }
+    Some(SocketAddr::new(canonical_ip, local.port()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn original_dst_tcp(stream: &TcpStream) -> Option<SocketAddr> {
+    let local = stream.local_addr().ok()?;
+    Some(SocketAddr::new(local.ip().to_canonical(), local.port()))
+}
+
+/// Parses a raw `sockaddr_in` (16 bytes, `AF_INET`) payload from an
+/// `IP_ORIGDSTADDR` control message.
+///
+/// Layout (Linux `struct sockaddr_in`):
+/// - bytes 0..2: `sin_family` (host endianness, `AF_INET`)
+/// - bytes 2..4: `sin_port` (network byte order / big-endian)
+/// - bytes 4..8: `sin_addr` (4 bytes IPv4)
+pub fn parse_orig_dst_v4(data: &[u8]) -> Option<SocketAddr> {
+    if data.len() < 8 {
+        return None;
+    }
+    let port = u16::from_be_bytes([data[2], data[3]]);
+    if port == 0 {
+        return None;
+    }
+    let ip = Ipv4Addr::new(data[4], data[5], data[6], data[7]);
+    Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+}
+
+/// Parses a raw `sockaddr_in6` (28 bytes, `AF_INET6`) payload from an
+/// `IPV6_ORIGDSTADDR` control message.
+///
+/// Layout (Linux `struct sockaddr_in6`):
+/// - bytes 0..2: `sin6_family`
+/// - bytes 2..4: `sin6_port` (big-endian)
+/// - bytes 4..8: `sin6_flowinfo`
+/// - bytes 8..24: `sin6_addr` (16 bytes IPv6)
+pub fn parse_orig_dst_v6(data: &[u8]) -> Option<SocketAddr> {
+    if data.len() < 24 {
+        return None;
+    }
+    let port = u16::from_be_bytes([data[2], data[3]]);
+    if port == 0 {
+        return None;
+    }
+    let mut octets = [0u8; 16];
+    octets.copy_from_slice(&data[8..24]);
+    let ip = Ipv6Addr::from(octets);
+    Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)))
+}
+
+/// Dispatches an ancillary control message `(cmsg_level, cmsg_type, data)` to
+/// [`parse_orig_dst_v4`] or [`parse_orig_dst_v6`].
+pub fn parse_orig_dst_cmsg(level: i32, ty: i32, data: &[u8]) -> Option<SocketAddr> {
+    // Linux constants: SOL_IP = 0, IP_ORIGDSTADDR = 20, SOL_IPV6 = 41, IPV6_ORIGDSTADDR = 74.
+    const LINUX_SOL_IP: i32 = 0;
+    const LINUX_IP_ORIGDSTADDR: i32 = 20;
+    const LINUX_SOL_IPV6: i32 = 41;
+    const LINUX_IPV6_ORIGDSTADDR: i32 = 74;
+
+    match (level, ty) {
+        (LINUX_SOL_IP, LINUX_IP_ORIGDSTADDR) => parse_orig_dst_v4(data),
+        (LINUX_SOL_IPV6, LINUX_IPV6_ORIGDSTADDR) => parse_orig_dst_v6(data),
+        _ => None,
+    }
+}
+
+/// Receives a UDP datagram along with its peer address and (on Linux with
+/// `IP_RECVORIGDSTADDR`) its original destination address.
+#[cfg(target_os = "linux")]
+pub async fn recv_from_with_orig_dst(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> Result<(usize, SocketAddr, Option<SocketAddr>)> {
+    use std::os::fd::AsRawFd;
+
+    socket
+        .async_io(tokio::io::Interest::READABLE, || {
+            let fd = socket.as_raw_fd();
+            let mut src_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let mut cmsg_buf = [0u8; 128];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_name = (&mut src_storage as *mut libc::sockaddr_storage).cast();
+            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_buf.len();
+
+            let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let peer = sockaddr_storage_to_addr(&src_storage).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid peer sockaddr")
+            })?;
+
+            let mut orig_dst = None;
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+                while !cmsg.is_null() {
+                    let level = (*cmsg).cmsg_level;
+                    let ty = (*cmsg).cmsg_type;
+                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    let hdr_len = libc::CMSG_LEN(0) as usize;
+                    let total_len = (*cmsg).cmsg_len;
+                    if total_len >= hdr_len {
+                        let data_len = total_len - hdr_len;
+                        let data = std::slice::from_raw_parts(data_ptr, data_len);
+                        if let Some(addr) = parse_orig_dst_cmsg(level, ty, data) {
+                            orig_dst = Some(addr);
+                            break;
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                }
+            }
+
+            Ok((n as usize, peer, orig_dst))
+        })
+        .await
+        .context("recvmsg(IP_ORIGDSTADDR) failed")
+}
+
+#[cfg(target_os = "linux")]
+fn sockaddr_storage_to_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match storage.ss_family as libc::c_int {
+        libc::AF_INET => {
+            let sin = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        }
+        libc::AF_INET6 => {
+            let sin6 = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                ip,
+                port,
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn recv_from_with_orig_dst(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> Result<(usize, SocketAddr, Option<SocketAddr>)> {
+    let (len, peer) = socket.recv_from(buf).await?;
+    Ok((len, peer, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_validation_rejects_invalid_values() {
+        let valid = AutoRedirectConfig::default();
+        assert!(valid.validate().is_ok());
+
+        let bad_table = AutoRedirectConfig {
+            table_name: "bad table; drop".into(),
+            ..Default::default()
+        };
+        assert!(bad_table.validate().is_err());
+
+        let zero_port = AutoRedirectConfig {
+            tproxy_port: 0,
+            ..Default::default()
+        };
+        assert!(zero_port.validate().is_err());
+
+        let same_mark = AutoRedirectConfig {
+            fwmark: 255,
+            bypass_mark: 255,
+            ..Default::default()
+        };
+        assert!(same_mark.validate().is_err());
+
+        let zero_dns = AutoRedirectConfig {
+            dns_hijack_port: Some(0),
+            ..Default::default()
+        };
+        assert!(zero_dns.validate().is_err());
+
+        let bad_iface = AutoRedirectConfig {
+            interfaces: vec!["eth0;rm -rf /".into()],
+            ..Default::default()
+        };
+        assert!(bad_iface.validate().is_err());
+    }
+
+    #[test]
+    fn renders_tproxy_nftables_ruleset() {
+        let cfg = AutoRedirectConfig {
+            enabled: true,
+            mode: RedirectMode::Tproxy,
+            tproxy_port: 12345,
+            fwmark: 0x1,
+            route_table: 100,
+            bypass_mark: 0xff,
+            table_name: "xrust_tproxy".into(),
+            enable_ipv6: true,
+            enable_udp: true,
+            dns_hijack_port: Some(1053),
+            bypass_cidrs: vec!["10.0.0.0/8".parse().unwrap(), "fc00::/7".parse().unwrap()],
+            interfaces: vec!["eth0".into()],
+            exclude_uids: vec![0, 1000],
+        };
+        let mgr = NftablesRedirect::new(cfg).unwrap();
+        let script = mgr.render_ruleset();
+
+        assert!(script.contains("table inet xrust_tproxy"));
+        assert!(script.contains("flush table inet xrust_tproxy"));
+        assert!(script.contains("10.0.0.0/8"));
+        assert!(script.contains("fc00::/7"));
+        assert!(script.contains("meta mark 0xff return"));
+        assert!(script.contains("meta skuid 0 return"));
+        assert!(script.contains("meta skuid 1000 return"));
+        assert!(script.contains("th dport 53 tproxy to :1053 meta mark set 0x1 accept"));
+        assert!(script.contains("iifname { \"eth0\" } meta l4proto { tcp, udp } tproxy ip to :12345 meta mark set 0x1 accept"));
+        assert!(script.contains("tproxy ip6 to :12345 meta mark set 0x1 accept"));
+        assert_eq!(mgr.render_cleanup_ruleset(), "delete table inet xrust_tproxy\n");
+
+        let ip_rules = mgr.render_ip_rules(false);
+        assert_eq!(ip_rules.len(), 4);
+        assert_eq!(
+            ip_rules[0],
+            vec!["ip", "-4", "rule", "add", "fwmark", "0x1", "lookup", "100"]
+        );
+        assert_eq!(
+            ip_rules[2],
+            vec!["ip", "-6", "rule", "add", "fwmark", "0x1", "lookup", "100"]
+        );
+    }
+
+    #[test]
+    fn renders_redirect_nftables_ruleset() {
+        let cfg = AutoRedirectConfig {
+            enabled: true,
+            mode: RedirectMode::Redirect,
+            tproxy_port: 12346,
+            enable_ipv6: false,
+            dns_hijack_port: Some(5353),
+            ..Default::default()
+        };
+        let mgr = NftablesRedirect::new(cfg).unwrap();
+        let script = mgr.render_ruleset();
+
+        assert!(script.contains("type nat hook prerouting priority dstnat;"));
+        assert!(script.contains("meta l4proto tcp redirect to :12346"));
+        assert!(script.contains("th dport 53 redirect to :5353"));
+        assert!(!script.contains(" tproxy "));
+        assert!(mgr.render_ip_rules(false).is_empty());
+    }
+
+    #[test]
+    fn parses_orig_dst_cmsg_v4_and_v6() {
+        // IPv4: 1.1.1.1:443
+        let mut v4_buf = [0u8; 16];
+        v4_buf[2..4].copy_from_slice(&443u16.to_be_bytes());
+        v4_buf[4..8].copy_from_slice(&[1, 1, 1, 1]);
+        assert_eq!(
+            parse_orig_dst_cmsg(0, 20, &v4_buf),
+            Some("1.1.1.1:443".parse().unwrap())
+        );
+
+        // IPv6: [2606:4700:4700::1111]:853
+        let mut v6_buf = [0u8; 28];
+        v6_buf[2..4].copy_from_slice(&853u16.to_be_bytes());
+        let ip6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        v6_buf[8..24].copy_from_slice(&ip6.octets());
+        assert_eq!(
+            parse_orig_dst_cmsg(41, 74, &v6_buf),
+            Some("[2606:4700:4700::1111]:853".parse().unwrap())
+        );
+
+        // Truncated or unknown cmsg returns None.
+        assert_eq!(parse_orig_dst_cmsg(0, 20, &v4_buf[..4]), None);
+        assert_eq!(parse_orig_dst_cmsg(41, 74, &v6_buf[..10]), None);
+        assert_eq!(parse_orig_dst_cmsg(99, 99, &v4_buf), None);
+    }
+}

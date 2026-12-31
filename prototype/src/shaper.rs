@@ -321,6 +321,7 @@ pub fn resolve_speed_fields(
 pub struct AtomicBucket {
     rate_bps: AtomicU64,
     burst_bytes: AtomicU64,
+    burst_ns: AtomicU64,
     tat_ns: AtomicU64,
     last_active_ns: AtomicU64,
 }
@@ -332,12 +333,23 @@ impl Default for AtomicBucket {
 }
 
 impl AtomicBucket {
+    #[inline]
+    fn compute_burst_ns(rate_bps: u64, effective_burst: u64) -> u64 {
+        if rate_bps == 0 {
+            return 0;
+        }
+        let burst = effective_burst.max(1);
+        u64::try_from((burst as u128) * 1_000_000_000u128 / (rate_bps as u128)).unwrap_or(u64::MAX)
+    }
+
     pub fn new(rate_bps: u64, burst_bytes: u64) -> Self {
         let now = now_ns();
         let effective_burst = SpeedLimit::effective_burst(rate_bps, burst_bytes);
+        let burst_ns = Self::compute_burst_ns(rate_bps, effective_burst);
         Self {
             rate_bps: AtomicU64::new(rate_bps),
             burst_bytes: AtomicU64::new(effective_burst),
+            burst_ns: AtomicU64::new(burst_ns),
             tat_ns: AtomicU64::new(now),
             last_active_ns: AtomicU64::new(now),
         }
@@ -346,8 +358,10 @@ impl AtomicBucket {
     /// Atomically updates rate and burst (hot-reload safe).
     pub fn configure(&self, rate_bps: u64, burst_bytes: u64) {
         let effective_burst = SpeedLimit::effective_burst(rate_bps, burst_bytes);
+        let burst_ns = Self::compute_burst_ns(rate_bps, effective_burst);
         let prev_rate = self.rate_bps.swap(rate_bps, Ordering::Release);
         self.burst_bytes.store(effective_burst, Ordering::Release);
+        self.burst_ns.store(burst_ns, Ordering::Release);
         if prev_rate != rate_bps {
             // Reset virtual schedule to `now` so a rate increase/decrease takes effect immediately.
             let now = now_ns();
@@ -390,12 +404,10 @@ impl AtomicBucket {
         if rate == 0 {
             return Duration::ZERO;
         }
-        let burst = self.burst_bytes.load(Ordering::Acquire).max(1);
         let increment_ns =
             u64::try_from(((bytes as u128) * 1_000_000_000u128).div_ceil(rate as u128))
                 .unwrap_or(u64::MAX);
-        let burst_ns =
-            u64::try_from((burst as u128) * 1_000_000_000u128 / (rate as u128)).unwrap_or(u64::MAX);
+        let burst_ns = self.burst_ns.load(Ordering::Acquire);
 
         let now = now_ns();
         self.last_active_ns.store(now, Ordering::Relaxed);

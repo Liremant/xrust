@@ -1301,6 +1301,7 @@ mod tests {
                     "settings": {
                         "mtu": 1500,
                         "tunFd": tun_raw,
+                        "packetInfo": false,
                         "address": ["198.18.0.1/30", "fdfe:dcba:9876::1/126"]
                     },
                     "sniffing": {
@@ -1460,7 +1461,8 @@ mod tests {
                     "protocol": "tun",
                     "settings": {
                         "mtu": 1500,
-                        "tunFd": tun_raw
+                        "tunFd": tun_raw,
+                        "packetInfo": false
                     },
                     "sniffing": {
                         "enabled": true,
@@ -1598,6 +1600,7 @@ mod tests {
                     "settings": {
                         "mtu": 1420,
                         "tunFd": tun_raw,
+                        "packetInfo": false,
                         "address": ["fdfe:dcba:9876::1/126"]
                     }
                 }],

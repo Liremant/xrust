@@ -187,11 +187,14 @@ impl Input {
         cx: &mut Context<'_>,
         needed: usize,
     ) -> Poll<io::Result<usize>> {
-        if self.record + needed.max(1) > self.bytes.len() || self.filled == self.bytes.len() {
+        let cap = self.bytes.capacity();
+        if self.record + needed.max(1) > cap || self.filled == cap {
             let size = (self.record - self.start + needed).max(self.target);
             if self.start == self.filled && self.bytes.is_empty() {
                 self.bytes = take_tls_buf(size);
-                self.bytes.resize(size, 0);
+                if self.bytes.capacity() < size {
+                    self.bytes.reserve(size);
+                }
                 self.record = 0;
                 self.filled = 0;
                 self.start = 0;
@@ -200,13 +203,16 @@ impl Input {
                 self.record -= self.start;
                 self.filled -= self.start;
                 self.start = 0;
-                if size > self.bytes.len() {
-                    self.bytes.resize(size, 0);
+                self.bytes.truncate(self.filled);
+                if size > self.bytes.capacity() {
+                    self.bytes.reserve(size - self.filled);
                 }
             }
         }
-        let mut free = ReadBuf::new(&mut self.bytes[self.filled..]);
-        let room = free.remaining();
+        debug_assert_eq!(self.bytes.len(), self.filled);
+        let spare = self.bytes.spare_capacity_mut();
+        let room = spare.len();
+        let mut free = ReadBuf::uninit(spare);
         match Pin::new(socket).poll_read(cx, &mut free) {
             Poll::Pending => {
                 self.release();
@@ -219,6 +225,11 @@ impl Input {
                     self.eof = true;
                 }
                 self.filled += got;
+                // SAFETY: `poll_read` initialized `got` bytes at the start of
+                // `spare`, and `self.bytes.len()` was `self.filled - got`.
+                unsafe {
+                    self.bytes.set_len(self.filled);
+                }
                 if got == room {
                     self.target = (self.target * 2).min(MAX_READ);
                 } else if got < self.target / 4 {
@@ -347,6 +358,41 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
             fragment,
         )
         .await
+    }
+
+    /// `accept_masked` with optional server-side ECH decryption.
+    ///
+    /// When `ech` is `Some` and `preface` contains an encrypted ClientHello that
+    /// decrypts cleanly, the outer ClientHello TLS record prefix is replaced
+    /// with the reconstructed inner ClientHello record before continuing the
+    /// TLS handshake. On `NotEch`, `FallbackToOuter`, or parse failure, the
+    /// handshake continues with the original outer `preface`.
+    pub async fn accept_ech(
+        socket: Io,
+        config: Arc<ServerConfig>,
+        mut preface: Vec<u8>,
+        fragment: Option<&Fragment>,
+        ech: Option<&crate::ech_server::EchServerConfig>,
+    ) -> io::Result<Self> {
+        if let Some(ech_cfg) = ech
+            && let Ok(crate::ech_server::EchDecryptOutcome::Decrypted {
+                inner_tls_record, ..
+            }) = ech_cfg.process_client_hello(&preface)
+        {
+            let outer_record_len = if preface.len() >= HEADER_SIZE && preface[0] == 0x16 {
+                let len = HEADER_SIZE + usize::from(u16::from_be_bytes([preface[3], preface[4]]));
+                len.min(preface.len())
+            } else {
+                preface.len()
+            };
+            let mut replaced = Vec::with_capacity(
+                inner_tls_record.len() + preface.len().saturating_sub(outer_record_len),
+            );
+            replaced.extend_from_slice(&inner_tls_record);
+            replaced.extend_from_slice(&preface[outer_record_len..]);
+            preface = replaced;
+        }
+        Self::accept_masked(socket, config, preface, fragment).await
     }
 
     /// The first bytes from the client, still unread afterwards.
@@ -690,9 +736,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if size == 0 {
             return Ok(());
         }
+        let needed = size + size / WRITE_RECORD * 32 + 256;
         if self.outgoing.capacity() == 0 {
-            self.outgoing = take_tls_buf(size + size / WRITE_RECORD * 32 + 256);
+            self.outgoing = take_tls_buf(needed);
         }
+        self.outgoing.reserve(needed);
         let mut start = 0;
         while start < size {
             let mut end = (start + WRITE_RECORD).min(size);

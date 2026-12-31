@@ -1,0 +1,2 @@
+# keep in sync with .rustfmt.unstable.toml
+chain_width = 40

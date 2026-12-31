@@ -96,7 +96,7 @@ impl Sniffing {
                 result.protocol
             };
             self.dest_override.iter().any(|protocol| protocol == source)
-                && !self.domains_excluded.matches(name)
+                && !self.domains_excluded.matches_normalized(name)
                 && !target_ip.is_some_and(|ip| self.ips_excluded.matches(ip))
         })
     }
@@ -202,21 +202,27 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
     ];
     if METHODS.iter().any(|method| bytes.starts_with(method)) {
         let last_nl = bytes.iter().rposition(|&b| b == b'\n')?;
-        // Go parses headers bytewise; a latin-1 header or a binary body must not
-        // make the sniffer wait out its whole deadline.
-        let text = String::from_utf8_lossy(&bytes[..last_nl]);
+        // Scan headers bytewise so a latin-1 header or binary body never allocates
+        // or makes the sniffer wait out its whole deadline.
+        let mut lines = bytes[..last_nl].split(|&b| b == b'\n');
+        let first_line_bytes = lines.next().unwrap_or_default();
         let mut saw_end = false;
         let mut domain = None;
-        for raw in text.split('\n').skip(1) {
-            let line = raw.trim_end_matches('\r');
+        for raw in lines {
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
             if line.is_empty() {
                 saw_end = true;
                 break;
             }
-            if let Some((key, value)) = line.split_once(':')
-                && key.eq_ignore_ascii_case("host")
+            if let Some(colon) = line.iter().position(|&b| b == b':')
+                && line[..colon].eq_ignore_ascii_case(b"host")
             {
-                domain = normalize(value.trim().split(':').next().unwrap_or_default());
+                let trimmed = trim_ascii_bytes(&line[colon + 1..]);
+                let host_bytes = match trimmed.iter().position(|&b| b == b':') {
+                    Some(i) => &trimmed[..i],
+                    None => trimmed,
+                };
+                domain = std::str::from_utf8(host_bytes).ok().and_then(normalize);
                 // The Host header was found; nothing more to wait for.
                 saw_end = true;
                 break;
@@ -225,8 +231,12 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
         if domain.is_none() && !saw_end {
             return None;
         }
-        let first_line = text.split('\n').next().unwrap_or_default();
-        let protocol = if is_http_bittorrent_tracker(first_line) {
+        let first_line_bytes = first_line_bytes
+            .strip_suffix(b"\r")
+            .unwrap_or(first_line_bytes);
+        let protocol = if std::str::from_utf8(first_line_bytes)
+            .is_ok_and(is_http_bittorrent_tracker)
+        {
             "bittorrent"
         } else {
             "http"
@@ -240,6 +250,25 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
         return None;
     }
     Some(Detected::default())
+}
+
+#[inline]
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 fn normalize(domain: &str) -> Option<String> {
@@ -587,9 +616,12 @@ fn varint(input: &mut &[u8]) -> Option<usize> {
     usize::try_from(number).ok()
 }
 
+const TLS_RECORD_HEADER_LEN: usize = 5;
+
 #[derive(Default)]
 pub struct QuicProbe {
     id: Vec<u8>,
+    /// Stores 5 leading TLS record header bytes followed by reassembled CRYPTO bytes.
     crypto: Vec<u8>,
     present: Vec<bool>,
 }
@@ -613,14 +645,20 @@ impl QuicProbe {
             return None;
         }
         let contiguous = self.present.iter().take_while(|byte| **byte).count();
-        let bytes = &self.crypto[..contiguous];
-        let mut records = vec![22, 3, 3];
-        records.extend((bytes.len() as u16).to_be_bytes());
-        records.extend_from_slice(bytes);
-        let domain = RealityClientHelloProbe::from_tls_records(&records)
+        let domain = if contiguous > 0 {
+            self.crypto[0] = 22;
+            self.crypto[1] = 3;
+            self.crypto[2] = 3;
+            self.crypto[3..5].copy_from_slice(&(contiguous as u16).to_be_bytes());
+            RealityClientHelloProbe::from_tls_records(
+                &self.crypto[..TLS_RECORD_HEADER_LEN + contiguous],
+            )
             .ok()
             .flatten()
-            .and_then(|hello| hello.server_name().and_then(normalize));
+            .and_then(|hello| hello.server_name().and_then(normalize))
+        } else {
+            None
+        };
         Some(Detected {
             protocol: "quic",
             domain,
@@ -651,11 +689,12 @@ impl QuicProbe {
                     let length = varint(&mut plaintext)?;
                     let end = offset.checked_add(length).filter(|end| *end <= 16 * 1024)?;
                     let part = take(&mut plaintext, length)?;
-                    if self.crypto.len() < end {
-                        self.crypto.resize(end, 0);
+                    let needed = TLS_RECORD_HEADER_LEN + end;
+                    if self.crypto.len() < needed {
+                        self.crypto.resize(needed, 0);
                         self.present.resize(end, false);
                     }
-                    self.crypto[offset..end].copy_from_slice(part);
+                    self.crypto[TLS_RECORD_HEADER_LEN + offset..needed].copy_from_slice(part);
                     self.present[offset..end].fill(true);
                 }
                 _ => break,
@@ -687,7 +726,8 @@ fn quic_initial(datagram: &[u8]) -> Option<(&[u8], &[u8], Vec<u8>)> {
     let pn_offset = datagram.len() - input.len();
     let suite = Suite::try_from(rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256).ok()?;
     let keys = suite.keys(dcid, Side::Server, version).remote;
-    let mut number = input.get(..4)?.to_vec();
+    let mut number = [0u8; 4];
+    number.copy_from_slice(input.get(..4)?);
     let mut first = first;
     keys.header
         .decrypt_in_place(
@@ -697,22 +737,36 @@ fn quic_initial(datagram: &[u8]) -> Option<(&[u8], &[u8], Vec<u8>)> {
         )
         .ok()?;
     let number_len = usize::from(first & 3) + 1;
-    let mut header = datagram.get(..pn_offset)?.to_vec();
-    header[0] = first;
-    header.extend_from_slice(&number[..number_len]);
+    let header_len = pn_offset + number_len;
+    let mut header_stack = [0u8; 128];
+    let mut header_heap;
+    let header: &[u8] = if header_len <= header_stack.len() {
+        header_stack[..pn_offset].copy_from_slice(datagram.get(..pn_offset)?);
+        header_stack[0] = first;
+        header_stack[pn_offset..header_len].copy_from_slice(&number[..number_len]);
+        &header_stack[..header_len]
+    } else {
+        header_heap = Vec::with_capacity(header_len);
+        header_heap.extend_from_slice(datagram.get(..pn_offset)?);
+        header_heap[0] = first;
+        header_heap.extend_from_slice(&number[..number_len]);
+        &header_heap
+    };
     let packet_number = number[..number_len]
         .iter()
         .fold(0, |n, byte| (n << 8) | u64::from(*byte));
     let mut encrypted = input.get(number_len..packet_len)?.to_vec();
-    let plaintext = keys
+    let plain_len = keys
         .packet
-        .decrypt_in_place(packet_number, &header, &mut encrypted, None)
-        .ok()?;
+        .decrypt_in_place(packet_number, header, &mut encrypted, None)
+        .ok()?
+        .len();
+    encrypted.truncate(plain_len);
     let mut rest = input.get(packet_len..)?;
     while rest.first() == Some(&0) {
         rest = &rest[1..];
     }
-    Some((rest, dcid, plaintext.to_vec()))
+    Some((rest, dcid, encrypted))
 }
 
 #[cfg(test)]
