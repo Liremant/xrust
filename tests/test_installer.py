@@ -3,10 +3,12 @@ import hashlib
 import http.server
 import json
 import os
-import threading
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -350,6 +352,59 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(install.sha256(data / 'bin' / pending), self.digest)
         shutil.copy(os.environ['XRAY'], data / 'stock/xray')
         subprocess.run(['sh', updater, 'selftest'], env=env, check=True, timeout=45)
+        self.check_wrapper(data, env, pending, url, (public / 'releases/latest').read_bytes())
+
+    def check_wrapper(self, data, env, pending, url, expected):
+        # Exercise the production wrapper, not just its markers. No Docker or live node.
+        wrapper = Path(install.__file__).parent / 'deploy/xrust-auto/xray-wrapper.sh'
+        state = data / 'state'
+        api = f'xtls-test-{self.root.name}'
+        control = 'REMNAWAVE_API_INBOUND'
+        with socket.socket() as reserve:
+            reserve.bind(('127.0.0.1', 0))
+            port = reserve.getsockname()[1]
+        config = self.root / 'trial.json'
+        config.write_text(json.dumps({
+            'stats': {}, 'api': {'tag': 'api', 'services': ['StatsService']},
+            'inbounds': [{'tag': control, 'protocol': 'tunnel', 'listen': '@' + api},
+                         {'protocol': 'socks', 'listen': '127.0.0.1', 'port': port}],
+            'outbounds': [{'protocol': 'freedom'}],
+            'routing': {'rules': [{'inboundTag': [control], 'outboundTag': 'api'}]},
+        }))
+        env = dict(env, XTLS_API_SOCKET_PATH=api, XRUST_PROBE_API='5', XRUST_PROBE_OK='2')
+        for trial in ('promote', 'rollback'):
+            if trial == 'rollback':
+                # Digest-valid but fails preflight on a config accepted by stock Xray.
+                bad = data / 'bin/v1000'
+                bad.write_text('#!/bin/sh\nexit 23\n')
+                bad.chmod(0o755)
+                (data / 'trusted/v1000').write_text(install.sha256(bad) + '\n')
+                (state / 'pending').write_text('v1000\n')
+            with subprocess.Popen(['sh', wrapper, '-config', config], env=env) as proc:
+                try:
+                    deadline = time.monotonic() + 15
+                    while (state / 'pending').exists() or not (state / 'running').exists():
+                        self.assertIsNone(proc.poll(), trial)
+                        self.assertLess(time.monotonic(), deadline, trial)
+                        time.sleep(.05)
+                    self.assertTrue((state / 'good').exists(), (state / 'last-failure').read_text()
+                                    if (state / 'last-failure').exists() else trial)
+                    self.assertEqual((state / 'good').read_text().strip(), pending)
+                    self.assertEqual((state / 'running').read_text().strip(), str(data / 'bin' / pending))
+                    if trial == 'rollback':
+                        self.assertTrue((data / 'bad/v1000').exists())
+                    result = subprocess.run(['curl', '-q', '-fsS', '--retry', '3', '--retry-connrefused',
+                                             '--noproxy', '', '--socks5-hostname', f'127.0.0.1:{port}',
+                                             url + '/releases/latest'], capture_output=True, timeout=12, check=True)
+                    self.assertEqual(result.stdout, expected)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        raise
+            self.assertFalse((state / 'running').exists())
 
 
 if __name__ == '__main__':
