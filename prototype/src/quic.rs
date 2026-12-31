@@ -325,20 +325,26 @@ pub struct Certificate {
 
 /// One certificate, reread from its files as a renewal replaces them.
 #[derive(Debug)]
-pub struct Certificates {
+struct CertEntry {
     source: Certificate,
     current: RwLock<(Instant, Arc<CertifiedKey>)>,
     /// One handshake at a time rereads the files, outside of the `current` lock.
     reloading: std::sync::atomic::AtomicBool,
     /// After a failed reload the next attempt waits until then (not a whole period).
     retry_at: std::sync::Mutex<Option<Instant>>,
+}
+
+/// One or more server certificates, selected by SNI and reread from their files as renewals replace them.
+#[derive(Debug)]
+pub struct Certificates {
+    entries: Vec<Arc<CertEntry>>,
     reject_unknown_sni: bool,
 }
 
 /// How soon a failed certificate reload is tried again.
 const RELOAD_RETRY: Duration = Duration::from_secs(10);
 
-impl Certificates {
+impl CertEntry {
     fn load(source: &Certificate) -> Result<Arc<CertifiedKey>> {
         let pem = |inline: &Option<Vec<String>>, path: &Option<PathBuf>| match (inline, path) {
             (Some(lines), None) => Ok(lines.join("\n").into_bytes()),
@@ -356,28 +362,31 @@ impl Certificates {
         Ok(Arc::new(CertifiedKey::new(chain, key)))
     }
 
-    pub fn new(source: Certificate, reject_unknown_sni: bool) -> Result<Self> {
+    fn new(source: Certificate) -> Result<Self> {
         let loaded = Self::load(&source)?;
         Ok(Self {
             source,
             current: RwLock::new((Instant::now(), loaded)),
             reloading: std::sync::atomic::AtomicBool::new(false),
             retry_at: std::sync::Mutex::new(None),
-            reject_unknown_sni,
         })
     }
 
     /// The certificate to serve, reread from its files when its period is up.
-    /// The files are read without holding the lock, so handshakes never wait on
-    /// disk; a failed reload keeps the old certificate and is retried soon
-    /// instead of a whole period later.
-    fn current_key(&self) -> Arc<CertifiedKey> {
+    /// Reloading runs on a blocking worker thread so TLS handshakes on the
+    /// Tokio runtime never stall on disk I/O; a failed reload keeps the old
+    /// certificate and is retried soon instead of a whole period later.
+    fn current_key(self: &Arc<Self>) -> Arc<CertifiedKey> {
         use std::sync::atomic::Ordering;
         let period = Duration::from_secs(match self.source.ocsp_stapling {
             0 => 3600,
             seconds => seconds,
         });
-        let (since, key) = self.current.read().unwrap().clone();
+        let (since, key) = self
+            .current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if self.source.one_time_loading || since.elapsed() < period {
             return key;
         }
@@ -396,37 +405,77 @@ impl Certificates {
         {
             return key;
         }
-        let loaded = Self::load(&self.source);
-        let key = match loaded {
-            Ok(loaded) => {
-                *self.current.write().unwrap() = (Instant::now(), loaded.clone());
-                *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                loaded
+        let entry = Arc::clone(self);
+        let reload = move || {
+            match Self::load(&entry.source) {
+                Ok(loaded) => {
+                    *entry.current.write().unwrap_or_else(|e| e.into_inner()) =
+                        (Instant::now(), loaded);
+                    *entry.retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                Err(error) => {
+                    crate::log::error(
+                        "transport/internet/tls",
+                        &format!("certificate reload failed: {error:#}"),
+                    );
+                    *entry.retry_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now() + RELOAD_RETRY);
+                }
             }
-            Err(error) => {
-                crate::log::error(
-                    "transport/internet/tls",
-                    &format!("certificate reload failed: {error:#}"),
-                );
-                *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + RELOAD_RETRY);
-                key
-            }
+            entry.reloading.store(false, Ordering::Release);
         };
-        self.reloading.store(false, Ordering::Release);
-        key
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(reload);
+            key
+        } else {
+            reload();
+            self.current
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .clone()
+        }
+    }
+}
+
+impl Certificates {
+    pub fn new(sources: Vec<Certificate>, reject_unknown_sni: bool) -> Result<Self> {
+        ensure!(
+            !sources.is_empty(),
+            "expected at least one inbound TLS certificate"
+        );
+        let entries = sources
+            .into_iter()
+            .map(|source| CertEntry::new(source).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            entries,
+            reject_unknown_sni,
+        })
+    }
+
+    pub(crate) fn resolve_for_sni(&self, sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        if let Some(name) = sni.and_then(|s| ServerName::try_from(s.to_owned()).ok()) {
+            for entry in &self.entries {
+                let key = entry.current_key();
+                if let Some(leaf_der) = key.cert.first()
+                    && let Ok(leaf) = tls::server::ParsedCertificate::try_from(leaf_der)
+                    && tls::client::verify_server_name(&leaf, &name).is_ok()
+                {
+                    return Some(key);
+                }
+            }
+        }
+        if self.reject_unknown_sni {
+            return None;
+        }
+        self.entries.first().map(CertEntry::current_key)
     }
 }
 
 impl ResolvesServerCert for Certificates {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let key = self.current_key();
-        if self.reject_unknown_sni {
-            let name = ServerName::try_from(hello.server_name()?.to_owned()).ok()?;
-            let leaf = tls::server::ParsedCertificate::try_from(key.cert.first()?).ok()?;
-            tls::client::verify_server_name(&leaf, &name).ok()?;
-        }
-        Some(key)
+        self.resolve_for_sni(hello.server_name())
     }
 }
 
@@ -462,17 +511,16 @@ impl ServerCertVerifier for Pins {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
+        _intermediates: &[CertificateDer<'_>],
         _name: &ServerName<'_>,
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, tls::Error> {
-        let pinned = std::iter::once(end_entity)
-            .chain(intermediates)
-            .any(|certificate| {
-                let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate);
-                self.pins.iter().any(|pin| pin[..] == *digest.as_ref())
-            });
+        // Pin exclusively against the leaf (end_entity) certificate so an
+        // attacker cannot present a self-signed leaf alongside a pinned
+        // intermediate without proving a valid signature chain.
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity);
+        let pinned = self.pins.iter().any(|pin| pin[..] == *digest.as_ref());
         match pinned {
             true => Ok(ServerCertVerified::assertion()),
             false => Err(tls::Error::InvalidCertificate(
@@ -881,21 +929,22 @@ mod tests {
             ocsp_stapling: 1,
             one_time_loading: false,
         };
-        let certs = Certificates::new(source, false).unwrap();
-        let first = certs.current_key();
+        let certs = Certificates::new(vec![source], false).unwrap();
+        let entry = &certs.entries[0];
+        let first = entry.current_key();
         // Make the held certificate stale, then break the file.
-        certs.current.write().unwrap().0 = Instant::now() - Duration::from_secs(5);
+        entry.current.write().unwrap().0 = Instant::now() - Duration::from_secs(5);
         std::fs::write(&cert_path, b"-----BEGIN CERTIFICATE-----\ntruncated").unwrap();
-        let after_failure = certs.current_key();
+        let after_failure = entry.current_key();
         assert!(Arc::ptr_eq(&first, &after_failure), "old key is kept");
         assert!(
-            certs.current.read().unwrap().0.elapsed() >= Duration::from_secs(5),
+            entry.current.read().unwrap().0.elapsed() >= Duration::from_secs(5),
             "a failed reload must not postpone the next one by a period"
         );
         // Repair the file and let the retry window pass.
         std::fs::write(&cert_path, generated.cert.pem()).unwrap();
-        *certs.retry_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
-        let reloaded = certs.current_key();
+        *entry.retry_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        let reloaded = entry.current_key();
         std::fs::remove_dir_all(&dir).ok();
         assert!(!Arc::ptr_eq(&first, &reloaded), "reloaded on the next tick");
     }
@@ -1223,5 +1272,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pins_reject_unchained_leaf_with_pinned_intermediate() {
+        let leaf = CertificateDer::from(vec![0x30, 0x82, 0x01, 0x01]);
+        let pinned_intermediate = CertificateDer::from(vec![0x30, 0x82, 0x02, 0x02]);
+        let intermediate_digest =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &pinned_intermediate);
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(intermediate_digest.as_ref());
+
+        let verifier = Pins {
+            pins: vec![pin],
+            algorithms: provider().signature_verification_algorithms,
+        };
+        let name = ServerName::try_from("example.test").unwrap();
+        let now = UnixTime::now();
+
+        // Unpinned leaf + pinned intermediate MUST be rejected.
+        assert!(
+            verifier
+                .verify_server_cert(&leaf, &[pinned_intermediate.clone()], &name, &[], now)
+                .is_err()
+        );
+        // Pinned leaf MUST be accepted.
+        assert!(
+            verifier
+                .verify_server_cert(&pinned_intermediate, &[], &name, &[], now)
+                .is_ok()
+        );
     }
 }

@@ -753,7 +753,7 @@ fn parse_ip_endpoint(
     }
     let ip: IpAddr = text
         .parse()
-        .with_context(|| format!("DNS upstream must be an IP, localhost, tcp://, tls://, https://, or quic:// (got {text:?})"))?;
+        .with_context(|| format!("DNS upstream must be an IP, localhost, udp://, tcp://, tls://, https://, or quic:// (got {text:?})"))?;
     let port = explicit_port.unwrap_or(default_port);
     ensure!(port != 0, "invalid DNS upstream port");
     Ok(SocketAddr::new(ip, port))
@@ -916,6 +916,12 @@ impl Resolver {
                     .or_else(|| obj.address.strip_prefix("tcp://"))
                 {
                     ServerAddress::Tcp(parse_ip_endpoint(authority, obj.port, 53)?)
+                } else if let Some(authority) = obj
+                    .address
+                    .strip_prefix("udp+local://")
+                    .or_else(|| obj.address.strip_prefix("udp://"))
+                {
+                    ServerAddress::Udp(parse_ip_endpoint(authority, obj.port, 53)?)
                 } else {
                     ServerAddress::Udp(parse_ip_endpoint(&obj.address, obj.port, 53)?)
                 };
@@ -3686,6 +3692,35 @@ mod audit_fix_tests {
         .await??;
         assert_eq!(reply.metadata.id, 7);
         task.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn udp_and_udp_local_schemes_parse_with_default_port_53() -> Result<()> {
+        let resolver = compile(serde_json::json!({
+            "servers": [
+                "udp://1.1.1.1",
+                "udp+local://8.8.8.8",
+                "udp://9.9.9.9:5353",
+                { "address": "udp+local://1.0.0.1", "port": 5300 }
+            ]
+        }))?;
+        assert!(matches!(
+            resolver.servers[0].address,
+            ServerAddress::Udp(addr) if addr == "1.1.1.1:53".parse::<SocketAddr>().unwrap()
+        ));
+        assert!(matches!(
+            resolver.servers[1].address,
+            ServerAddress::Udp(addr) if addr == "8.8.8.8:53".parse::<SocketAddr>().unwrap()
+        ));
+        assert!(matches!(
+            resolver.servers[2].address,
+            ServerAddress::Udp(addr) if addr == "9.9.9.9:5353".parse::<SocketAddr>().unwrap()
+        ));
+        assert!(matches!(
+            resolver.servers[3].address,
+            ServerAddress::Udp(addr) if addr == "1.0.0.1:5300".parse::<SocketAddr>().unwrap()
+        ));
         Ok(())
     }
 }

@@ -55,6 +55,7 @@ mod reverse;
 mod routing;
 mod shadowsocks;
 mod shaper;
+pub mod shaper_sync;
 mod smux;
 mod sniff;
 mod splice;
@@ -532,6 +533,10 @@ pub async fn run_cli() -> Result<()> {
     }
     // Expired tblocker bans are otherwise only swept when a table fills up.
     services.spawn(sweep_bans_periodically(Duration::from_secs(60)));
+    services.spawn(shaper_sync::run_sync_loop(
+        config.state.stats.shaper.clone(),
+        shutdown_rx.clone(),
+    ));
     let api_socket = remnanode_api_socket(
         config.api_socket.take(),
         std::env::var("XTLS_API_SOCKET_PATH").ok(),
@@ -1048,16 +1053,42 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
+    handshake_done: std::time::Instant,
 ) -> Result<()> {
     if !inbound.fallbacks.is_empty() {
-        let head = timeout(CONNECT_TIMEOUT, stream.peek()).await??.to_vec();
+        // Anchor the header/fallback read timeout to TLS handshake completion
+        // rather than restarting it after the first data byte.
+        let header_budget = CONNECT_TIMEOUT.saturating_sub(handshake_done.elapsed());
+        let head = match timeout(header_budget, stream.peek()).await {
+            Ok(result) => result?.to_vec(),
+            Err(_elapsed) => {
+                // On idle h2 timeout before first client bytes, send GOAWAY (NO_ERROR).
+                if stream.alpn().eq_ignore_ascii_case("h2") {
+                    let _ = stream
+                        .write_all(&fallback::h2_goaway_frame(fallback::H2_NO_ERROR))
+                        .await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                }
+                return Ok(());
+            }
+        };
         // Closed without a word: Xray does not fall back either.
         if head.is_empty() {
             return Ok(());
         }
-        // A version byte and a known account, as Xray tells its clients apart.
+        // A version byte, a known account, and (when present in the initial flight)
+        // a valid VLESS command byte so malformed headers fall back instead of
+        // leaking a UUID oracle.
+        let valid_command = if head.len() >= 18 {
+            let cmd_pos = 18 + usize::from(head[17]);
+            head.len() <= cmd_pos || vless::VlessCommand::from_u8(head[cmd_pos]).is_ok()
+        } else {
+            false
+        };
         let ours = head.len() >= 18
             && head[0] == 0
+            && valid_command
             && Uuid::from_slice(&head[1..17]).is_ok_and(|id| {
                 inbound
                     .users
@@ -1073,6 +1104,17 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             );
         }
         if !ours {
+            // When ALPN negotiated h2 and the client did not send the HTTP/2
+            // connection preface, respond with GOAWAY (PROTOCOL_ERROR) instead
+            // of forwarding non-h2 bytes to an h2c backend.
+            if stream.alpn().eq_ignore_ascii_case("h2") && !fallback::is_h2_preface(&head) {
+                let _ = stream
+                    .write_all(&fallback::h2_goaway_frame(fallback::H2_PROTOCOL_ERROR))
+                    .await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
             let fallback = fallback::select(
                 &inbound.fallbacks,
                 stream.server_name(),
@@ -1088,7 +1130,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 peer,
                 listener,
             };
-            let mut target = site.open(&[]).await?;
+            let mut target = site.open_with_retry(&[]).await?;
             let (mut client_read, mut client_write) = tokio::io::split(stream);
             let (mut target_read, mut target_write) = tokio::io::split(target.io());
             let progress = half_close::Progress::default();
@@ -1104,7 +1146,12 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 let _ = client_write.shutdown().await;
                 Ok::<_, anyhow::Error>(())
             };
-            half_close::join(up, down, progress.clone()).await?;
+            half_close::until_idle(
+                half_close::join(up, down, progress.clone()),
+                progress.clone(),
+                FALLBACK_CONN_IDLE,
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -1424,7 +1471,16 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ))
                 .await;
             }
-            raw_session(stream, peer, listener, inbound, backend, traffic).await
+            raw_session(
+                stream,
+                peer,
+                listener,
+                inbound,
+                backend,
+                traffic,
+                std::time::Instant::now(),
+            )
+            .await
         }
         Transport::Raw => {
             Box::pin(vless_session(
@@ -1527,7 +1583,16 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ))
                 .await;
             }
-            raw_session(stream, peer, listener, inbound, backend, traffic).await
+            raw_session(
+                stream,
+                peer,
+                listener,
+                inbound,
+                backend,
+                traffic,
+                std::time::Instant::now(),
+            )
+            .await
         }
     }
 }
@@ -1555,6 +1620,38 @@ impl RealitySite<'_> {
         let mut site = self.connect().await?;
         self.forward(&mut site, preface).await?;
         Ok(site)
+    }
+
+    /// Connects and forwards what the client has sent so far, retrying transient
+    /// dial failures with exponential backoff.
+    async fn open_with_retry(&self, preface: &[u8]) -> Result<RealityConnection> {
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut backoff = Duration::from_millis(50);
+        let mut last_error = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.open(preface).await {
+                Ok(conn) => return Ok(conn),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < MAX_ATTEMPTS {
+                        tokio::time::sleep(backoff).await;
+                        backoff = backoff.saturating_mul(2);
+                    }
+                }
+            }
+        }
+        let error = last_error.expect("at least one dial attempt");
+        log::warn(
+            "proxy/vless/inbound",
+            &format!(
+                "from {}: failed to dial to fallback target {:?}: {error:#}",
+                self.peer, self.target
+            ),
+        );
+        Err(error.context(format!(
+            "failed to dial to fallback target {:?}",
+            self.target
+        )))
     }
 
     async fn connect(&self) -> Result<RealityConnection> {
@@ -1717,7 +1814,7 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 && let Some(tcp) =
                     (&mut socket as &mut dyn std::any::Any).downcast_mut::<TcpStream>()
             {
-                splice::copy_tcp(tcp, &mut site).await?;
+                splice::copy_tcp(tcp, &mut site, FALLBACK_CONN_IDLE).await?;
             } else {
                 let (mut cr, mut cw) = tokio::io::split(socket);
                 let (mut sr, mut sw) = site.split();
@@ -1771,7 +1868,7 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// Completes one handshake with the target to see what it sends afterwards.
-async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> Vec<usize> {
+async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> Option<Vec<usize>> {
     static ROOTS: std::sync::LazyLock<Option<Arc<rustls::RootCertStore>>> =
         std::sync::LazyLock::new(|| dns::system_roots().ok().map(Arc::new));
     let probe = async {
@@ -1832,22 +1929,23 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
         let lengths = try_probe(build_probe_cfg(profile)?).await?;
         Ok::<_, anyhow::Error>(lengths)
     };
-    // As upstream, a failed probe means no post-handshake records for this key.
+    // Return None on error/timeout so PostHandshake retries after cooldown
+    // instead of permanently caching an empty flight.
     match timeout(mimic::PROBE_TIMEOUT, probe).await {
-        Ok(Ok(lengths)) => lengths,
+        Ok(Ok(lengths)) => Some(lengths),
         Ok(Err(error)) => {
             log::warn(
                 "transport/internet/reality",
                 &format!("target probe failed for {name}: {error:#}"),
             );
-            Vec::new()
+            None
         }
         Err(_) => {
             log::warn(
                 "transport/internet/reality",
                 &format!("target probe timed out for {name}"),
             );
-            Vec::new()
+            None
         }
     }
 }
@@ -1875,14 +1973,13 @@ pub(crate) fn start_probes(inbound: &Arc<Inbound>) {
                 else {
                     return;
                 };
-                let unknown = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
                 let site = RealitySite {
                     target,
                     fragment: None,
                     proxy_version: *fallback_proxy_version,
                     limits: Default::default(),
-                    peer: unknown,
-                    listener: unknown,
+                    peer: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 12345)),
+                    listener: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 443)),
                 };
                 post_handshake
                     .lengths(&name, class, || probe_post_handshake(&site, &name, class))
@@ -1924,7 +2021,9 @@ async fn connect_reality_target(
         )?)),
         RealityTarget::Domain(target) => {
             let mut addresses = target.addresses().await?;
-            addresses.retain(|address| canonical_address(*address) != listener);
+            addresses.retain(|address| {
+                !RealityTarget::Address(canonical_address(*address)).points_to(listener)
+            });
             ensure!(
                 !addresses.is_empty(),
                 "REALITY fallback has no usable address"
@@ -2304,7 +2403,7 @@ async fn vless_session_inner(
 }
 
 /// Never returns: it must not end a service set that treats exits as failures.
-async fn sweep_bans_periodically(period: Duration) -> Result<()> {
+pub(crate) async fn sweep_bans_periodically(period: Duration) -> Result<()> {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await;
@@ -2339,15 +2438,15 @@ async fn open_metered_tcp_level(
     let (origin, tag) = Box::pin(backend.open_tcp(flow, target, sniffing, detected)).await?;
     Ok(Metered::new(
         origin,
-        Meter::new_with_id(
+        Meter::new_with_id_level(
             traffic,
             flow.inbound,
             tag.as_deref(),
             flow.email,
             flow.id,
             flow.peer.ip(),
-        )
-        .with_level(level),
+            level,
+        ),
     ))
 }
 

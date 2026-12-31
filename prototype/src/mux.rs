@@ -631,6 +631,8 @@ impl Udp443Policy {
 pub struct MuxConfig {
     pub tcp_concurrency: Option<usize>,
     pub xudp_concurrency: Option<usize>,
+    pub tcp_max_reuse: usize,
+    pub xudp_max_reuse: usize,
     pub udp443: Udp443Policy,
 }
 
@@ -662,6 +664,68 @@ impl MuxConfig {
         Ok(Some(Self {
             tcp_concurrency,
             xudp_concurrency,
+            tcp_max_reuse: CLIENT_MAX_CONNECTIONS,
+            xudp_max_reuse: CLIENT_MAX_CONNECTIONS,
+            udp443,
+        }))
+    }
+
+    /// Compiles VLESS `settings.multiplex` configuration.
+    /// Rejects negative values for `maxInnerConns`, `xudpMaxInnerConns`,
+    /// `maxReuseTimes`, and `xudpMaxReuseTimes`.
+    pub fn compile_multiplex(
+        enabled: bool,
+        max_inner_conns: i32,
+        xudp_max_inner_conns: i32,
+        xudp_proxy_udp443: &str,
+        max_reuse_times: i32,
+        xudp_max_reuse_times: i32,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            max_inner_conns >= 0,
+            "multiplex maxInnerConns must not be negative: {max_inner_conns}"
+        );
+        ensure!(
+            xudp_max_inner_conns >= 0,
+            "multiplex xudpMaxInnerConns must not be negative: {xudp_max_inner_conns}"
+        );
+        ensure!(
+            max_reuse_times >= 0,
+            "multiplex maxReuseTimes must not be negative: {max_reuse_times}"
+        );
+        ensure!(
+            xudp_max_reuse_times >= 0,
+            "multiplex xudpMaxReuseTimes must not be negative: {xudp_max_reuse_times}"
+        );
+        let udp443 = Udp443Policy::parse(xudp_proxy_udp443)?;
+        if !enabled {
+            return Ok(None);
+        }
+        let tcp_concurrency = if max_inner_conns == 0 {
+            Some(8)
+        } else {
+            Some(max_inner_conns as usize)
+        };
+        let xudp_concurrency = if xudp_max_inner_conns == 0 {
+            Some(16)
+        } else {
+            Some(xudp_max_inner_conns as usize)
+        };
+        let tcp_max_reuse = if max_reuse_times == 0 {
+            CLIENT_MAX_CONNECTIONS
+        } else {
+            max_reuse_times as usize
+        };
+        let xudp_max_reuse = if xudp_max_reuse_times == 0 {
+            CLIENT_MAX_CONNECTIONS
+        } else {
+            xudp_max_reuse_times as usize
+        };
+        Ok(Some(Self {
+            tcp_concurrency,
+            xudp_concurrency,
+            tcp_max_reuse,
+            xudp_max_reuse,
             udp443,
         }))
     }
@@ -1076,9 +1140,13 @@ pub struct MuxPool {
 
 impl MuxPool {
     pub fn new(max_concurrency: usize) -> Self {
+        Self::with_max_connections(max_concurrency, CLIENT_MAX_CONNECTIONS)
+    }
+
+    pub fn with_max_connections(max_concurrency: usize, max_connections: usize) -> Self {
         Self {
             max_concurrency: max_concurrency.max(1),
-            max_connections: CLIENT_MAX_CONNECTIONS,
+            max_connections: max_connections.max(1),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             workers: Arc::new(AsyncMutex::new(Vec::new())),
         }
@@ -1178,8 +1246,12 @@ pub struct MuxClient {
 impl MuxClient {
     pub fn new(config: MuxConfig) -> Self {
         Self {
-            tcp_pool: config.tcp_concurrency.map(MuxPool::new),
-            xudp_pool: config.xudp_concurrency.map(MuxPool::new),
+            tcp_pool: config
+                .tcp_concurrency
+                .map(|c| MuxPool::with_max_connections(c, config.tcp_max_reuse)),
+            xudp_pool: config
+                .xudp_concurrency
+                .map(|c| MuxPool::with_max_connections(c, config.xudp_max_reuse)),
             udp443: config.udp443,
         }
     }

@@ -36,7 +36,7 @@ pub struct Inbound {
     /// Local port -> (rewrite host, rewrite port), see Xray `portMap`.
     port_map: HashMap<u16, (Option<Host>, Option<u16>)>,
     socket_options: crate::config::SocketOptions,
-    sniffing: Sniffing,
+    pub(crate) sniffing: Sniffing,
 }
 
 /// Xray `NetworkList`: either `"tcp,udp"` or `["tcp", "udp"]`.

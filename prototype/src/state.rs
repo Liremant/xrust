@@ -574,9 +574,9 @@ impl RuntimePolicy {
         self.downlink_only_secs
             .store(default_level.downlink_only_secs, Ordering::Release);
         let has_non_zero = levels.keys().any(|&k| k != 0);
-        *self.level0.write().unwrap() = default_level;
-        *self.levels.write().unwrap() = levels;
-        *self.system.write().unwrap() = system;
+        *self.level0.write().unwrap_or_else(|e| e.into_inner()) = default_level;
+        *self.levels.write().unwrap_or_else(|e| e.into_inner()) = levels;
+        *self.system.write().unwrap_or_else(|e| e.into_inner()) = system;
         self.enforce_stats.store(true, Ordering::Release);
         self.has_non_zero_levels
             .store(has_non_zero, Ordering::Release);
@@ -604,20 +604,20 @@ impl RuntimePolicy {
     }
 
     pub fn system(&self) -> SystemPolicy {
-        *self.system.read().unwrap()
+        *self.system.read().unwrap_or_else(|e| e.into_inner())
     }
 
     #[inline]
     pub fn level(&self, level: u32) -> LevelPolicy {
         if level == 0 {
-            return *self.level0.read().unwrap();
+            return *self.level0.read().unwrap_or_else(|e| e.into_inner());
         }
         if !self.has_non_zero_levels.load(Ordering::Acquire) {
             return LevelPolicy::default();
         }
         self.levels
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&level)
             .copied()
             .unwrap_or_default()
@@ -963,7 +963,21 @@ impl Traffic {
 
     /// Counts one session of `email` from `ip` until the guard is dropped.
     /// Anonymous and loopback sessions are not listed, as in Xray.
+    /// Respects `policy.levels[0].statsUserOnline` when stats policy is enforced.
     pub fn track_online(self: &Arc<Self>, email: &str, ip: IpAddr) -> Option<OnlineGuard> {
+        self.track_online_level(email, ip, 0)
+    }
+
+    /// Like [`Self::track_online`], evaluating `statsUserOnline` against `level`.
+    pub fn track_online_level(
+        self: &Arc<Self>,
+        email: &str,
+        ip: IpAddr,
+        level: u32,
+    ) -> Option<OnlineGuard> {
+        if self.policy.stats_flags_enforced() && !self.policy.level(level).stats_user_online {
+            return None;
+        }
         let ip = ip.to_canonical();
         let local =
             ip == IpAddr::from(Ipv4Addr::LOCALHOST) || ip == IpAddr::from(Ipv6Addr::LOCALHOST);
@@ -1155,7 +1169,19 @@ impl Meter {
         id: Uuid,
         ip: IpAddr,
     ) -> Self {
-        let online = stats.track_online(email, ip);
+        Self::new_with_id_level(stats, inbound, outbound, email, id, ip, 0)
+    }
+
+    pub fn new_with_id_level(
+        stats: Arc<Traffic>,
+        inbound: &str,
+        outbound: Option<&str>,
+        email: &str,
+        id: Uuid,
+        ip: IpAddr,
+        level: u32,
+    ) -> Self {
+        let online = stats.track_online_level(email, ip, level);
         let id_key = (email.is_empty() && !id.is_nil()).then(|| id.to_string().into_boxed_str());
         let outbound_len = outbound.map_or(0, str::len);
         let mut names = String::with_capacity(email.len() + inbound.len() + outbound_len);
@@ -1174,7 +1200,7 @@ impl Meter {
             down: OnceLock::new(),
             bucket: OnceLock::new(),
             shard: NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS,
-            level: 0,
+            level,
         }))
     }
 
@@ -1261,13 +1287,9 @@ impl Meter {
             };
             let registry = &inner.stats.counters;
             let mut handles: Handles = Default::default();
-            if inbound_on {
-                handles[0] = Some(traffic_counter(
-                    registry,
-                    "inbound",
-                    display_tag(inner.inbound()),
-                    direction,
-                ));
+            let inbound_tag = display_tag(inner.inbound());
+            if inbound_on && !inbound_tag.is_empty() {
+                handles[0] = Some(traffic_counter(registry, "inbound", inbound_tag, direction));
             }
             if outbound_on && let Some(tag) = inner.outbound() {
                 handles[1] = Some(traffic_counter(registry, "outbound", tag, direction));
@@ -1915,5 +1937,72 @@ mod tests {
         let user = User::new("d@test".into(), "").unwrap();
         assert!(!user.is_dynamic());
         assert!(user.with_dynamic().is_dynamic());
+    }
+
+    #[test]
+    fn stats_user_online_policy_is_enforced() {
+        let stats = Arc::new(Traffic::default());
+        let mut level0 = LevelPolicy::default();
+        level0.stats_user_online = false;
+        let mut level1 = LevelPolicy::default();
+        level1.stats_user_online = true;
+        let mut levels = HashMap::new();
+        levels.insert(1, level1);
+        stats.policy.apply(level0, levels);
+
+        let _m0 = Meter::new_with_id_level(
+            stats.clone(),
+            "in",
+            Some("out"),
+            "off@test",
+            Uuid::nil(),
+            ip("198.51.100.1"),
+            0,
+        );
+        assert!(stats.online_ips("off@test").is_none());
+
+        let _m1 = Meter::new_with_id_level(
+            stats.clone(),
+            "in",
+            Some("out"),
+            "on@test",
+            Uuid::nil(),
+            ip("198.51.100.2"),
+            1,
+        );
+        assert!(stats.online_ips("on@test").is_some());
+    }
+
+    #[test]
+    fn untagged_inbound_does_not_register_empty_inbound_counter() {
+        let stats = Arc::new(Traffic::default());
+        let meter = Meter::new(
+            stats.clone(),
+            "",
+            Some("direct"),
+            "u@test",
+            ip("198.51.100.3"),
+        );
+        meter.add(42, true);
+        meter.add(84, false);
+
+        assert!(
+            stats
+                .counters
+                .get("inbound>>>>>>traffic>>>uplink")
+                .is_none()
+        );
+        assert!(
+            stats
+                .counters
+                .get("inbound>>>>>>traffic>>>downlink")
+                .is_none()
+        );
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "u@test", "uplink", false),
+            Some(42)
+        );
     }
 }

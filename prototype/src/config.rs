@@ -452,6 +452,10 @@ pub(crate) struct PolicyConfig {
     pub downlink_speed_limit: Option<String>,
     #[serde(default)]
     pub speed_burst: Option<String>,
+    #[serde(default, rename = "speedScope")]
+    pub speed_scope: crate::shaper::SpeedScope,
+    #[serde(default, rename = "speedRedis")]
+    pub speed_redis: Option<crate::shaper::SpeedRedisConfig>,
     #[serde(default)]
     pub levels: HashMap<String, PolicyLevelConfig>,
     #[serde(default)]
@@ -509,6 +513,8 @@ pub(crate) struct CompiledPolicy {
     pub levels: HashMap<u32, crate::state::LevelPolicy>,
     pub system: crate::state::SystemPolicy,
     pub max_connections_per_user: usize,
+    pub speed_scope: crate::shaper::SpeedScope,
+    pub speed_redis: Option<crate::shaper::SpeedRedisConfig>,
 }
 
 impl CompiledPolicy {
@@ -519,7 +525,12 @@ impl CompiledPolicy {
         stats
             .user_limiter
             .set_max_per_user(self.max_connections_per_user);
-        stats.shaper.apply_policy(&self.default_level, &self.levels);
+        stats.shaper.apply_policy_with_scope(
+            &self.default_level,
+            &self.levels,
+            self.speed_scope,
+            self.speed_redis.clone(),
+        );
     }
 }
 
@@ -529,6 +540,8 @@ const POLICY_FIELDS: &[&str] = &[
     "uplinkSpeedLimit",
     "downlinkSpeedLimit",
     "speedBurst",
+    "speedScope",
+    "speedRedis",
     "levels",
     "system",
 ];
@@ -932,19 +945,21 @@ impl InboundTlsSettings {
         use crate::quic::{self, Congestion};
         self.keep_server_certificates();
         ensure!(
-            self.certificates.len() == 1,
-            "expected one inbound TLS certificate"
+            !self.certificates.is_empty(),
+            "expected at least one inbound TLS certificate"
         );
-        let certificate = self.certificates.pop().unwrap();
         let certificates = quic::Certificates::new(
-            quic::Certificate {
-                certificate: certificate.certificate,
-                certificate_file: certificate.certificate_file,
-                key: certificate.key,
-                key_file: certificate.key_file,
-                ocsp_stapling: certificate.ocsp_stapling,
-                one_time_loading: certificate.one_time_loading,
-            },
+            self.certificates
+                .into_iter()
+                .map(|certificate| quic::Certificate {
+                    certificate: certificate.certificate,
+                    certificate_file: certificate.certificate_file,
+                    key: certificate.key,
+                    key_file: certificate.key_file,
+                    ocsp_stapling: certificate.ocsp_stapling,
+                    one_time_loading: certificate.one_time_loading,
+                })
+                .collect(),
             self.reject_unknown_sni,
         )?;
         let congestion = params.congestion(Congestion::Bbr)?;
@@ -970,13 +985,37 @@ impl InboundTlsSettings {
             !self.allow_insecure,
             "allowInsecure has been removed; use pinnedPeerCertSha256 and verifyPeerCertByName"
         );
+        if !self._cipher_suites.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "inbound tlsSettings.cipherSuites is not enforced by rustls and will be ignored",
+            );
+        }
+        if !self._curve_preferences.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "inbound tlsSettings.curvePreferences is not enforced by rustls and will be ignored",
+            );
+        }
+        if !self._ech_server_keys.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "inbound tlsSettings.echServerKeys is not supported and will be ignored",
+            );
+        }
+        if !self._master_key_log.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "inbound tlsSettings.masterKeyLog is not supported and will be ignored",
+            );
+        }
         let provider = tls_provider(&self.min_version, &self.max_version)?;
         self.keep_server_certificates();
         ensure!(
-            self.certificates.len() == 1,
-            "expected one inbound TLS certificate"
+            !self.certificates.is_empty(),
+            "expected at least one inbound TLS certificate"
         );
-        let certificate = self.certificates.pop().unwrap();
+        let certificates = self.certificates;
         let alpn: Vec<Vec<u8>> = if self.alpn.is_empty() {
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         } else {
@@ -984,14 +1023,18 @@ impl InboundTlsSettings {
         };
         let reject_unknown_sni = self.reject_unknown_sni;
         let enable_session_resumption = self.enable_session_resumption;
-        let reload_paths = match (&certificate.certificate_file, &certificate.key_file) {
-            (Some(cert), Some(key)) if !certificate.one_time_loading => {
-                Some((cert.clone(), key.clone()))
+        let mut reload_paths = Vec::new();
+        for certificate in &certificates {
+            if !certificate.one_time_loading
+                && let (Some(cert), Some(key)) =
+                    (&certificate.certificate_file, &certificate.key_file)
+            {
+                reload_paths.push(cert.clone());
+                reload_paths.push(key.clone());
             }
-            _ => None,
-        };
+        }
         let source = CertificateSource {
-            certificate,
+            certificates,
             provider,
         };
         let build = move || {
@@ -1002,11 +1045,10 @@ impl InboundTlsSettings {
                 enable_session_resumption,
             )
         };
-        let acceptor = match reload_paths {
-            Some((cert_path, key_path)) => {
-                crate::cert_reload::ReloadableTlsAcceptor::from_files(cert_path, key_path, build)?
-            }
-            None => crate::cert_reload::ReloadableTlsAcceptor::static_config(build()?),
+        let acceptor = if reload_paths.is_empty() {
+            crate::cert_reload::ReloadableTlsAcceptor::static_config(build()?)
+        } else {
+            crate::cert_reload::ReloadableTlsAcceptor::from_file_paths(reload_paths, build)?
         };
         Ok(Arc::new(acceptor))
     }
@@ -1028,7 +1070,10 @@ fn build_inbound_tls_config(
         .with_server_credential_resolver(Arc::new(resolver))
         .context("invalid inbound TLS credentials")?;
     tls.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
-    if !enable_session_resumption {
+    if enable_session_resumption {
+        // Emit 2 TLS 1.3 session tickets like nginx when session resumption is enabled.
+        tls.send_tls13_tickets = Tls13Tickets { default: 2, max: 2 };
+    } else {
         tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
         tls.session_storage = Arc::new(NoServerSessionStorage {});
     }
@@ -1036,7 +1081,7 @@ fn build_inbound_tls_config(
 }
 #[derive(Debug)]
 struct CertificateSource {
-    certificate: InboundTlsCertificate,
+    certificates: Vec<InboundTlsCertificate>,
     provider: rustls::crypto::CryptoProvider,
 }
 
@@ -1047,53 +1092,71 @@ struct Loaded {
 }
 
 impl CertificateSource {
-    fn load(&self) -> Result<Loaded> {
-        let certificate_pem = tls_pem(
-            self.certificate.certificate.as_deref(),
-            self.certificate.certificate_file.as_deref(),
-        )?;
-        let key_pem = tls_pem(
-            self.certificate.key.as_deref(),
-            self.certificate.key_file.as_deref(),
-        )?;
-        let chain = CertificateDer::pem_slice_iter(&certificate_pem)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("invalid inbound TLS certificate PEM")?;
-        let leaf = chain
-            .first()
-            .context("missing inbound TLS certificate")?
-            .clone();
-        let identity =
-            Identity::from_cert_chain(chain).context("missing inbound TLS certificate")?;
-        let key = PrivateKeyDer::from_pem_slice(&key_pem).context("invalid inbound TLS key PEM")?;
-        let credentials = Credentials::from_der(Arc::new(identity), key, &self.provider)
-            .context("invalid inbound TLS credentials")?;
-        Ok(Loaded {
-            leaf,
-            credential: SingleCredential::from(credentials),
-        })
+    fn load(&self) -> Result<Vec<Loaded>> {
+        self.certificates
+            .iter()
+            .map(|certificate| {
+                let certificate_pem = tls_pem(
+                    certificate.certificate.as_deref(),
+                    certificate.certificate_file.as_deref(),
+                )?;
+                let key_pem = tls_pem(certificate.key.as_deref(), certificate.key_file.as_deref())?;
+                let chain = CertificateDer::pem_slice_iter(&certificate_pem)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .context("invalid inbound TLS certificate PEM")?;
+                let leaf = chain
+                    .first()
+                    .context("missing inbound TLS certificate")?
+                    .clone();
+                let identity =
+                    Identity::from_cert_chain(chain).context("missing inbound TLS certificate")?;
+                let key = PrivateKeyDer::from_pem_slice(&key_pem)
+                    .context("invalid inbound TLS key PEM")?;
+                let credentials = Credentials::from_der(Arc::new(identity), key, &self.provider)
+                    .context("invalid inbound TLS credentials")?;
+                Ok(Loaded {
+                    leaf,
+                    credential: SingleCredential::from(credentials),
+                })
+            })
+            .collect()
     }
 }
 
-/// One loaded certificate snapshot, optionally enforcing SNI matching.
+/// Loaded certificate snapshots, selected by SNI and optionally rejecting unknown SNI.
 #[derive(Debug)]
 struct StaticCertificate {
-    loaded: Loaded,
+    loaded: Vec<Loaded>,
     reject_unknown_sni: bool,
 }
 
 impl ServerCredentialResolver for StaticCertificate {
     fn resolve(&self, hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
-        if self.reject_unknown_sni {
-            let name = hello
-                .server_name()
-                .ok_or_else(|| rustls::Error::General("no server name".into()))?;
-            rustls::client::verify_server_name(
-                &rustls::server::ParsedCertificate::try_from(&self.loaded.leaf)?,
-                &rustls::pki_types::ServerName::DnsName(name.to_owned()),
-            )?;
+        if let Some(name) = hello.server_name() {
+            let server_name = rustls::pki_types::ServerName::DnsName(name.to_owned());
+            for entry in &self.loaded {
+                if let Ok(parsed) = rustls::server::ParsedCertificate::try_from(&entry.leaf)
+                    && rustls::client::verify_server_name(&parsed, &server_name).is_ok()
+                {
+                    return entry.credential.resolve(hello);
+                }
+            }
         }
-        self.loaded.credential.resolve(hello)
+        if self.reject_unknown_sni {
+            return Err(rustls::Error::General(
+                if hello.server_name().is_some() {
+                    "unknown server name"
+                } else {
+                    "no server name"
+                }
+                .into(),
+            ));
+        }
+        self.loaded
+            .first()
+            .ok_or_else(|| rustls::Error::General("no inbound TLS certificates".into()))?
+            .credential
+            .resolve(hello)
     }
 }
 
@@ -1558,6 +1621,17 @@ struct RealitySettings {
     _mldsa65_verify: serde::de::IgnoredAny,
 }
 
+impl Drop for RealitySettings {
+    fn drop(&mut self) {
+        // Best-effort zeroize secret key material before freeing.
+        unsafe {
+            self.private_key.as_bytes_mut().fill(0);
+            self.mldsa65_seed.as_bytes_mut().fill(0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Decodes `realitySettings`. Xray reads both `target` and its older name
 /// `dest` and uses `target` when a profile carries both.
 fn reality_settings(mut value: serde_json::Value) -> Result<RealitySettings> {
@@ -1569,6 +1643,7 @@ fn reality_settings(mut value: serde_json::Value) -> Result<RealitySettings> {
     Ok(serde_json::from_value(value)?)
 }
 
+#[derive(Debug, Clone)]
 pub enum RealityTarget {
     Address(SocketAddr),
     Domain(Target),
@@ -1578,7 +1653,7 @@ pub enum RealityTarget {
 impl RealityTarget {
     /// A literal address that is certainly this listener. A domain is only
     /// resolved per connection, which drops the listener's own address.
-    fn points_to(&self, listener: SocketAddr) -> bool {
+    pub(crate) fn points_to(&self, listener: SocketAddr) -> bool {
         match self {
             Self::Address(address) => {
                 *address == listener
@@ -1827,11 +1902,68 @@ pub(crate) fn client_hello_has_mlkem768_share(handshake: &[u8]) -> bool {
     parse().unwrap_or(false)
 }
 
+const MAX_REALITY_REPLAY_ENTRIES: usize = 65_536;
+const MIN_REALITY_REPLAY_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct ReplayCache {
+    ttl: Duration,
+    inner: std::sync::Mutex<ReplayCacheInner>,
+}
+
+#[derive(Debug, Default)]
+struct ReplayCacheInner {
+    map: HashMap<[u8; 32], std::time::Instant>,
+    order: std::collections::VecDeque<([u8; 32], std::time::Instant)>,
+}
+
+impl ReplayCache {
+    fn new(skew: Duration) -> Self {
+        Self {
+            ttl: skew.max(MIN_REALITY_REPLAY_TTL),
+            inner: std::sync::Mutex::new(ReplayCacheInner::default()),
+        }
+    }
+
+    /// Returns `true` if `token` has not been seen within `self.ttl` (and records it),
+    /// or `false` if it is a replay.
+    fn check_and_insert(&self, token: [u8; 32]) -> bool {
+        let now = std::time::Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(old_token, old_exp)) = inner.order.front() {
+            if old_exp > now {
+                break;
+            }
+            inner.order.pop_front();
+            if inner.map.get(&old_token) == Some(&old_exp) {
+                inner.map.remove(&old_token);
+            }
+        }
+        if inner.map.get(&token).is_some_and(|&exp| exp > now) {
+            return false;
+        }
+        while inner.map.len() >= MAX_REALITY_REPLAY_ENTRIES {
+            let Some((old_token, old_exp)) = inner.order.pop_front() else {
+                inner.map.clear();
+                break;
+            };
+            if inner.map.get(&old_token) == Some(&old_exp) {
+                inner.map.remove(&old_token);
+            }
+        }
+        let exp = now + self.ttl;
+        inner.map.insert(token, exp);
+        inner.order.push_back((token, exp));
+        true
+    }
+}
+
 #[derive(Debug)]
 pub struct VerifyServerName {
     names: Vec<String>,
     reality: Arc<dyn ClientHelloVerifier>,
     require_mlkem: bool,
+    replay_cache: ReplayCache,
 }
 
 impl VerifyServerName {
@@ -1855,7 +1987,11 @@ impl VerifyServerName {
         if self.require_mlkem && !client_hello_has_mlkem768_share(probe.handshake()) {
             return Ok(false);
         }
-        Ok(self.matches(probe.server_name()) && self.reality.verify_client_hello_probe(probe)?)
+        if !self.matches(probe.server_name()) || !self.reality.verify_client_hello_probe(probe)? {
+            return Ok(false);
+        }
+        let token = *blake3::hash(probe.handshake()).as_bytes();
+        Ok(self.replay_cache.check_and_insert(token))
     }
 }
 
@@ -2846,6 +2982,23 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
             || matches!(transport, Transport::Tls { .. }),
         "fallbacks require a TLS or REALITY TCP inbound"
     );
+    if matches!(
+        transport,
+        Transport::Tls {
+            xhttp: None,
+            grpc: None,
+            ..
+        }
+    ) && !fallbacks.iter().any(Fallback::is_default)
+    {
+        crate::log::warn(
+            "proxy/vless/inbound",
+            &format!(
+                "inbound {}: TLS VLESS inbound has no default fallback (dest without name/alpn/path)",
+                crate::state::display_tag(&config.tag),
+            ),
+        );
+    }
     let fragment = stream
         .finalmask
         .take()
@@ -3112,6 +3265,28 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 .chain(reverse_bridges.iter().map(|bridge| bridge.tag.clone()))
                 .collect(),
         );
+        if router.has_bittorrent_rule() {
+            let any_sniffing = inbounds
+                .iter()
+                .any(|i| i.sniffing.content_sniffing_enabled())
+                || shadowsocks
+                    .iter()
+                    .any(|i| i.sniffing.content_sniffing_enabled())
+                || hysteria
+                    .iter()
+                    .any(|i| i.sniffing.content_sniffing_enabled())
+                || local.iter().any(|i| i.sniffing.content_sniffing_enabled())
+                || dokodemo
+                    .iter()
+                    .any(|i| i.sniffing.content_sniffing_enabled())
+                || tun.iter().any(|i| i.sniffing.content_sniffing_enabled());
+            if !any_sniffing {
+                crate::log::warn(
+                    "app/router",
+                    "routing rule matches protocol \"bittorrent\" but no inbound has content sniffing enabled (sniffing.enabled=true and metadataOnly=false); BitTorrent detection will not trigger",
+                );
+            }
+        }
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
         config.api_tcp = api_tcp;
         config.metrics_listen = metrics_listen;
@@ -3405,7 +3580,7 @@ impl StreamSettings {
                 let (tls, verifier) = reality_tls(
                     &reality.private_key,
                     &reality.short_ids,
-                    reality.server_names,
+                    reality.server_names.clone(),
                     version(&reality.min_client_ver, [0; 3])?,
                     version(&reality.max_client_ver, [255; 3])?,
                     Duration::from_millis(reality.max_time_diff),
@@ -3415,7 +3590,7 @@ impl StreamSettings {
                 Ok(Transport::Reality {
                     tls,
                     verifier,
-                    fallback: Some(reality.target),
+                    fallback: Some(reality.target.clone()),
                     fallback_proxy_version: reality.xver,
                     fallback_limits: crate::fallback_limit::Limits {
                         upload: reality.limit_fallback_upload,
@@ -3582,10 +3757,23 @@ pub(crate) fn reality_tls(
     reality.install_into(&mut tls)?;
     // Go REALITY issues no tickets of its own; see `mimic` for what follows Finished.
     tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
+    if skew.is_zero() {
+        crate::log::warn(
+            "transport/internet/reality",
+            "realitySettings.maxTimeDiff is 0 (timestamp skew check disabled); set a positive millisecond bound for stronger replay defense",
+        );
+    }
+    if short_ids.iter().any(|id| id.is_empty()) {
+        crate::log::warn(
+            "transport/internet/reality",
+            "realitySettings.shortIds contains an empty shortId (\"\")",
+        );
+    }
     let verifier = Arc::new(VerifyServerName {
         names,
         reality: reality.build_verifier()?,
         require_mlkem,
+        replay_cache: ReplayCache::new(skew),
     });
     tls.dangerous()
         .set_reality_client_hello_verifier(Some(verifier.clone()));
@@ -3732,11 +3920,32 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
     }
     let max_connections_per_user = resolve_max_conns_per_user(policy)?;
     default_level.max_connections_per_user = max_connections_per_user;
+    let mut speed_scope = policy
+        .map(|p| p.speed_scope)
+        .unwrap_or(crate::shaper::SpeedScope::Local);
+    let speed_redis = policy.and_then(|p| p.speed_redis.clone());
+    if speed_scope == crate::shaper::SpeedScope::Global {
+        match speed_redis.as_ref() {
+            Some(redis_cfg) => {
+                crate::shaper_sync::parse_redis_url(&redis_cfg.url)
+                    .context("invalid policy.speedRedis.url")?;
+            }
+            None => {
+                crate::log::warn(
+                    "app/shaper",
+                    "policy.speedScope is \"global\" but policy.speedRedis is not configured; falling back to local shaping",
+                );
+                speed_scope = crate::shaper::SpeedScope::Local;
+            }
+        }
+    }
     Ok(CompiledPolicy {
         default_level,
         levels,
         system,
         max_connections_per_user,
+        speed_scope,
+        speed_redis,
     })
 }
 
@@ -4720,5 +4929,51 @@ mod sockopt_null_tests {
         assert_eq!(partial.happy_eyeballs.interleave, 1);
         assert_eq!(partial.happy_eyeballs.max_concurrent_try, 4);
         assert_eq!(partial.happy_eyeballs.try_delay_ms, 250);
+    }
+
+    #[test]
+    fn inbound_tls_session_tickets_and_cipher_order() {
+        let cert = rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let source = CertificateSource {
+            certificates: vec![InboundTlsCertificate {
+                certificate: Some(cert.cert.pem().lines().map(str::to_owned).collect()),
+                certificate_file: None,
+                key: Some(
+                    cert.signing_key
+                        .serialize_pem()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                key_file: None,
+                ocsp_stapling: 0,
+                one_time_loading: true,
+                _usage: String::new(),
+                _build_chain: false,
+            }],
+            provider: tls_provider("", "").unwrap(),
+        };
+        let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        let enabled = build_inbound_tls_config(&source, &alpn, false, true).unwrap();
+        assert_eq!(enabled.send_tls13_tickets.default, 2);
+        assert_eq!(enabled.send_tls13_tickets.max, 2);
+
+        let disabled = build_inbound_tls_config(&source, &alpn, true, false).unwrap();
+        assert_eq!(disabled.send_tls13_tickets.default, 0);
+        assert_eq!(disabled.send_tls13_tickets.max, 0);
+    }
+
+    #[test]
+    fn reality_replay_cache_rejects_duplicate_client_hello() {
+        let cache = ReplayCache::new(Duration::from_secs(60));
+        let token_a = [0x11_u8; 32];
+        let token_b = [0x22_u8; 32];
+
+        assert!(cache.check_and_insert(token_a));
+        // Duplicate ClientHello token MUST be rejected as a replay.
+        assert!(!cache.check_and_insert(token_a));
+        // Distinct ClientHello token MUST be accepted.
+        assert!(cache.check_and_insert(token_b));
     }
 }

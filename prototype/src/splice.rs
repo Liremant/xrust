@@ -326,19 +326,40 @@ mod imp {
         ))
     }
 
-    pub async fn copy_tcp(a: &mut TcpStream, b: &mut TcpStream) -> io::Result<()> {
+    pub async fn copy_tcp(
+        a: &mut TcpStream,
+        b: &mut TcpStream,
+        idle: std::time::Duration,
+    ) -> io::Result<()> {
         use tokio::net::tcp::{ReadHalf, WriteHalf};
-        async fn relay(mut read: ReadHalf<'_>, mut write: WriteHalf<'_>) -> io::Result<()> {
-            if let Transfer::Buffered(tail) = copy(read.as_ref(), write.as_ref(), |_| {}).await? {
+        let progress = crate::half_close::Progress::default();
+        async fn relay(
+            mut read: ReadHalf<'_>,
+            mut write: WriteHalf<'_>,
+            progress: crate::half_close::Progress,
+        ) -> io::Result<()> {
+            if let Transfer::Buffered(tail) =
+                copy(read.as_ref(), write.as_ref(), |n| progress.add(n)).await?
+            {
                 write.write_all(&tail).await?;
-                crate::half_close::copy(&mut read, &mut write).await?;
+                let mut reader = progress.reader(&mut read);
+                crate::half_close::copy(&mut reader, &mut write).await?;
             }
             write.shutdown().await
         }
         let (a_read, a_write) = a.split();
         let (b_read, b_write) = b.split();
-        tokio::try_join!(relay(a_read, b_write), relay(b_read, a_write))?;
-        Ok(())
+        let up = relay(a_read, b_write, progress.clone());
+        let down = relay(b_read, a_write, progress.clone());
+        crate::half_close::until_idle(
+            async move {
+                tokio::try_join!(up, down)?;
+                Ok(())
+            },
+            progress,
+            idle,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -664,9 +685,33 @@ mod imp {
         ))
     }
 
-    pub async fn copy_tcp(a: &mut TcpStream, b: &mut TcpStream) -> io::Result<()> {
-        tokio::io::copy_bidirectional(a, b).await?;
-        Ok(())
+    pub async fn copy_tcp(
+        a: &mut TcpStream,
+        b: &mut TcpStream,
+        idle: std::time::Duration,
+    ) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (mut a_read, mut a_write) = a.split();
+        let (mut b_read, mut b_write) = b.split();
+        let progress = crate::half_close::Progress::default();
+        let up = async {
+            let mut reader = progress.reader(&mut a_read);
+            crate::half_close::copy(&mut reader, &mut b_write).await?;
+            let _ = b_write.shutdown().await;
+            Ok::<_, io::Error>(())
+        };
+        let down = async {
+            let mut reader = progress.reader(&mut b_read);
+            crate::half_close::copy(&mut reader, &mut a_write).await?;
+            let _ = a_write.shutdown().await;
+            Ok::<_, io::Error>(())
+        };
+        crate::half_close::until_idle(
+            crate::half_close::join(up, down, progress.clone()),
+            progress,
+            idle,
+        )
+        .await
     }
 }
 

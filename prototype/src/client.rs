@@ -35,7 +35,7 @@ pub struct Inbound {
     udp: bool,
     udp_ip: Option<IpAddr>,
     pub(crate) socket_options: crate::config::SocketOptions,
-    sniffing: Sniffing,
+    pub(crate) sniffing: Sniffing,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,7 +80,7 @@ struct Settings {
     #[serde(default)]
     udp: bool,
     #[serde(default)]
-    ip: Option<IpAddr>,
+    ip: Option<String>,
     #[serde(default)]
     user_level: u32,
 }
@@ -141,7 +141,10 @@ impl Inbound {
             protocol,
             accounts,
             udp: settings.udp,
-            udp_ip: settings.ip,
+            udp_ip: settings
+                .ip
+                .as_deref()
+                .and_then(|s| s.trim().parse::<IpAddr>().ok()),
             socket_options,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
@@ -1371,5 +1374,40 @@ mod tests {
                 .as_deref(),
             Some("my-username")
         );
+    }
+
+    #[tokio::test]
+    async fn http_rejects_https_scheme_in_non_connect_request() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 8080}));
+        let (mut client, server) = tokio::io::duplex(2048);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server);
+            handshake(&mut reader, &proxy).await
+        });
+        client
+            .write_all(b"GET https://example.com/path HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn socks_empty_or_non_ip_udp_setting_does_not_fail_or_panic() {
+        for bad_ip in ["", "   ", "not-an-ip", "localhost"] {
+            let socks = inbound(serde_json::json!({
+                "protocol": "socks",
+                "port": 1080,
+                "settings": {"auth": "noauth", "udp": true, "ip": bad_ip}
+            }));
+            assert!(socks.udp);
+            assert_eq!(socks.udp_ip, None);
+        }
+        let valid = inbound(serde_json::json!({
+            "protocol": "socks",
+            "port": 1080,
+            "settings": {"auth": "noauth", "udp": true, "ip": "127.0.0.1"}
+        }));
+        assert_eq!(valid.udp_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 }

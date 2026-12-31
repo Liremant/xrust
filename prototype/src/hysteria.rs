@@ -200,7 +200,7 @@ pub struct Inbound {
     pub users: Arc<Users>,
     /// One password for everybody, used while there are no accounts.
     auth: String,
-    sniffing: Sniffing,
+    pub(crate) sniffing: Sniffing,
     certificates: Arc<Certificates>,
     udp_idle: Duration,
     masquerade: Arc<Masquerade>,
@@ -364,15 +364,12 @@ impl Inbound {
                 "duplicate Hysteria auth"
             );
         }
-        let mut certificates = stream.tls_settings.certificates;
+        let certificates = stream.tls_settings.certificates;
         ensure!(
-            certificates.len() == 1,
-            "expected one inbound TLS certificate"
+            !certificates.is_empty(),
+            "expected at least one inbound TLS certificate"
         );
-        let certificates = Certificates::new(
-            certificates.pop().unwrap(),
-            stream.tls_settings.reject_unknown_sni,
-        )?;
+        let certificates = Certificates::new(certificates, stream.tls_settings.reject_unknown_sni)?;
         let listen =
             crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
                 .context("invalid Hysteria listen address")?;
@@ -651,9 +648,11 @@ async fn connection(
         backend,
         traffic,
     });
-    let _online = session
-        .traffic
-        .track_online(&session.client.user.email, session.peer.ip());
+    let _online = session.traffic.track_online_level(
+        &session.client.user.email,
+        session.peer.ip(),
+        session.client.user.level,
+    );
     let mut streams = JoinSet::new();
     let tcp = async {
         loop {
@@ -824,23 +823,25 @@ async fn tcp_stream(
 
     let sniffing = &session.inbound.sniffing;
     let origin = if sniffing.enabled {
-        crate::open_sniffed_tcp(
+        crate::open_sniffed_tcp_level(
             &mut receive,
             &session.backend,
             &target,
             sniffing,
             session.flow(),
             session.traffic.clone(),
+            session.client.user.level,
         )
         .await?
     } else {
-        crate::open_metered_tcp(
+        crate::open_metered_tcp_level(
             &session.backend,
             &target,
             sniffing,
             session.flow(),
             session.traffic.clone(),
             &Detected::default(),
+            session.client.user.level,
         )
         .await?
     };
@@ -2170,6 +2171,140 @@ mod tests {
         services.abort_all();
         tcp_task.abort();
         udp_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn multi_certificate_sni_resolution_and_reject_unknown_sni() -> Result<()> {
+        let cert_a = rcgen::generate_simple_self_signed(vec!["alpha.example.test".into()])?;
+        let cert_b = rcgen::generate_simple_self_signed(vec!["beta.example.test".into()])?;
+        let cert_a_der = cert_a.cert.der().to_vec();
+        let cert_b_der = cert_b.cert.der().to_vec();
+        assert_ne!(cert_a_der, cert_b_der);
+
+        let cert_a_pem: Vec<String> = cert_a.cert.pem().lines().map(str::to_owned).collect();
+        let key_a_pem: Vec<String> = cert_a
+            .signing_key
+            .serialize_pem()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let cert_b_pem: Vec<String> = cert_b.cert.pem().lines().map(str::to_owned).collect();
+        let key_b_pem: Vec<String> = cert_b
+            .signing_key
+            .serialize_pem()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+
+        let make_inbound = |reject_unknown_sni: bool| -> Result<Inbound> {
+            Inbound::parse(serde_json::json!({
+                "tag": "hy2-multi-cert",
+                "listen": "127.0.0.1",
+                "port": 4430,
+                "protocol": "hysteria",
+                "settings": {
+                    "version": 2,
+                    "clients": [{ "auth": "pass", "email": "u@example.test" }]
+                },
+                "streamSettings": {
+                    "network": "hysteria",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "rejectUnknownSni": reject_unknown_sni,
+                        "certificates": [
+                            { "certificate": cert_a_pem, "key": key_a_pem },
+                            { "certificate": cert_b_pem, "key": key_b_pem }
+                        ]
+                    }
+                }
+            }))
+        };
+
+        // rejectUnknownSni = false: matches by SNI, falls back to first cert.
+        let inbound = make_inbound(false)?;
+        let defaults = quic::Defaults {
+            stream_window: 8 << 20,
+            connection_window: 20 << 20,
+            idle: 30,
+            keep_alive: 0,
+            streams: 1024,
+        };
+        let transport =
+            inbound
+                .quic
+                .transport(&defaults, inbound.congestion, Arc::new(AtomicU64::new(0)))?;
+        let _server_cfg = quic::server_config(inbound.certificates.clone(), b"h3", transport)?;
+
+        let resolved_a = inbound
+            .certificates
+            .resolve_for_sni(Some("alpha.example.test"))
+            .expect("alpha SNI must resolve");
+        assert_eq!(resolved_a.cert[0].as_ref(), cert_a_der.as_slice());
+
+        let resolved_b = inbound
+            .certificates
+            .resolve_for_sni(Some("beta.example.test"))
+            .expect("beta SNI must resolve");
+        assert_eq!(resolved_b.cert[0].as_ref(), cert_b_der.as_slice());
+
+        let fallback_unknown = inbound
+            .certificates
+            .resolve_for_sni(Some("unknown.example.test"))
+            .expect("unknown SNI must fall back to default cert");
+        assert_eq!(fallback_unknown.cert[0].as_ref(), cert_a_der.as_slice());
+
+        let fallback_none = inbound
+            .certificates
+            .resolve_for_sni(None)
+            .expect("missing SNI must fall back to default cert");
+        assert_eq!(fallback_none.cert[0].as_ref(), cert_a_der.as_slice());
+
+        // rejectUnknownSni = true: matches by SNI, rejects unknown or missing SNI.
+        let strict = make_inbound(true)?;
+        let resolved_a = strict
+            .certificates
+            .resolve_for_sni(Some("alpha.example.test"))
+            .expect("alpha SNI must resolve in strict mode");
+        assert_eq!(resolved_a.cert[0].as_ref(), cert_a_der.as_slice());
+
+        let resolved_b = strict
+            .certificates
+            .resolve_for_sni(Some("beta.example.test"))
+            .expect("beta SNI must resolve in strict mode");
+        assert_eq!(resolved_b.cert[0].as_ref(), cert_b_der.as_slice());
+
+        assert!(
+            strict
+                .certificates
+                .resolve_for_sni(Some("unknown.example.test"))
+                .is_none(),
+            "unknown SNI must be rejected when rejectUnknownSni is true"
+        );
+        assert!(
+            strict.certificates.resolve_for_sni(None).is_none(),
+            "missing SNI must be rejected when rejectUnknownSni is true"
+        );
+
+        // Empty certificates array must fail.
+        let empty = Inbound::parse(serde_json::json!({
+            "tag": "hy2-empty-cert",
+            "listen": "127.0.0.1",
+            "port": 4431,
+            "protocol": "hysteria",
+            "settings": {
+                "version": 2,
+                "clients": [{ "auth": "pass", "email": "u@example.test" }]
+            },
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": {
+                    "certificates": []
+                }
+            }
+        }));
+        assert!(empty.is_err(), "empty certificates list must be rejected");
         Ok(())
     }
 }

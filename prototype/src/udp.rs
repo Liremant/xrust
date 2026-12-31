@@ -381,8 +381,8 @@ pub async fn relay(
 ) -> Result<()> {
     let xudp = target.is_none();
     let udp_idle = ctx.traffic.policy.conn_idle_timeout().min(UDP_IDLE);
-    let (sender, mut replies) = mpsc::channel::<Packet>(32);
-    let (input, packets) = mpsc::channel::<Packet>(16);
+    let (sender, mut replies) = mpsc::channel::<Packet>(64);
+    let (input, packets) = mpsc::channel::<Packet>(64);
     // Downlink traffic keeps the session alive too (Go ActivityTimer).
     let downlink = Arc::new(AtomicBool::new(false));
     let uplink_downlink = downlink.clone();
@@ -569,7 +569,8 @@ async fn relay_packets_inner(
                     while let Some(packet) = next.take() {
                         taken += 1;
                         if let Err(packet) =
-                            send_routed(packet, &mut sockets, &mut torrent_sockets, direct).await
+                            send_routed(packet, ctx, &mut sockets, &mut torrent_sockets, direct)
+                                .await
                         {
                             unrouted = Some(packet);
                             break;
@@ -679,11 +680,17 @@ fn withdraw_route(
 /// [`classify`].
 async fn send_routed(
     packet: Packet,
+    ctx: &ContextInfo<'_>,
     sockets: &mut HashMap<Target, RouteEntry>,
     torrent_sockets: &mut HashMap<Target, RouteEntry>,
     direct: Option<&Direct>,
 ) -> Result<(), Packet> {
     if sockets.contains_key(&packet.target) {
+        // Do not let an established non-BT route permanently exempt subsequent
+        // BitTorrent/DHT/uTP packets sent to the same target.
+        if matches!(ctx.backend, Backend::Native(_)) && ctx.sniffing.udp_bittorrent(&packet.data) {
+            return Err(packet);
+        }
         let sent = send_on(
             sockets.get_mut(&packet.target).expect("checked route"),
             &packet.data,
@@ -749,16 +756,7 @@ async fn classify(
 ) -> Result<(Target, Vec<Vec<u8>>, Detected)> {
     let Packet { target, data } = packet;
     let native = matches!(ctx.backend, Backend::Native(_));
-    // A target that already has a socket keeps it: a second outbound socket
-    // would break a µTP stream whose first packets were not classified.
-    let routes = if sockets.contains_key(&target) {
-        Some(&mut *sockets)
-    } else if torrent_sockets.contains_key(&target) {
-        Some(&mut *torrent_sockets)
-    } else {
-        None
-    };
-    if routes.is_none() && native && ctx.sniffing.udp_bittorrent(&data) {
+    if !torrent_sockets.contains_key(&target) && native && ctx.sniffing.udp_bittorrent(&data) {
         return Ok((
             target,
             vec![data],
@@ -768,6 +766,15 @@ async fn classify(
             },
         ));
     }
+    // A target that already has a socket keeps it: a second outbound socket
+    // would break a µTP stream whose first packets were not classified.
+    let routes = if sockets.contains_key(&target) {
+        Some(&mut *sockets)
+    } else if torrent_sockets.contains_key(&target) {
+        Some(&mut *torrent_sockets)
+    } else {
+        None
+    };
     if let Some(routes) = routes {
         if let Some((socket, meter, active, _)) = routes.get_mut(&target) {
             active.store(true, Relaxed);
@@ -837,15 +844,15 @@ async fn open(
             let route = router
                 .route(&target, "udp", flow, ctx.sniffing, detected)
                 .await?;
-            let meter = Meter::new_with_id(
+            let meter = Meter::new_with_id_level(
                 ctx.traffic.clone(),
                 flow.inbound,
                 Some(&route.tag),
                 flow.email,
                 flow.id,
                 flow.peer.ip(),
-            )
-            .with_level(user_level());
+                user_level(),
+            );
             let dial_started = tokio::time::Instant::now();
             let opened: Result<(Sender, tokio::task::AbortHandle)> = async {
                 Ok(match route.egress.as_ref() {
@@ -1000,7 +1007,7 @@ async fn open(
                     }
                     Egress::Dns(dns_out) => {
                         let dns_out = dns_out.clone();
-                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
                         let resolver = router.dns_resolver();
                         let meter = meter.clone();
                         let active = active.clone();
@@ -1097,15 +1104,15 @@ async fn open(
                 .open(flow.inbound, flow.id, flow.peer, flow.listener, &target, 2)
                 .await?;
             let (reader, writer) = tokio::io::split(stream);
-            let meter = Meter::new_with_id(
+            let meter = Meter::new_with_id_level(
                 ctx.traffic.clone(),
                 flow.inbound,
                 None,
                 flow.email,
                 flow.id,
                 flow.peer.ip(),
-            )
-            .with_level(user_level());
+                user_level(),
+            );
             let abort = tasks.spawn(receive_stream(
                 reader,
                 true,
@@ -1449,7 +1456,7 @@ mod sender_tests {
         let socket = Arc::new(socket);
         let traffic = Arc::new(Traffic::default());
         let meter = Meter::new(
-            traffic,
+            Arc::clone(&traffic),
             "in",
             Some("direct"),
             "udp@test",
@@ -1472,11 +1479,37 @@ mod sender_tests {
         // itself is still healthy and handled by the relay.
         direct.forget(Some(&target));
         assert!(direct.route.lock().unwrap().is_none());
+        let outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            None,
+            None,
+        )
+        .unwrap();
+        let backend = Backend::Native(router);
+        let sniffing = Sniffing::default();
+        let ctx = ContextInfo {
+            backend: &backend,
+            traffic,
+            flow: Flow {
+                inbound: "in",
+                email: "udp@test",
+                id: uuid::Uuid::nil(),
+                route: 0,
+                peer: "127.0.0.1:0".parse().unwrap(),
+                listener: "127.0.0.1:0".parse().unwrap(),
+            },
+            sniffing: &sniffing,
+        };
         let sent = send_routed(
             Packet {
                 target: target.clone(),
                 data: b"bt".to_vec(),
             },
+            &ctx,
             &mut sockets,
             &mut torrent_sockets,
             Some(&direct),

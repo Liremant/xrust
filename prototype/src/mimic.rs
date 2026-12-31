@@ -6,11 +6,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::server::RealityRecordShape;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::OnceCell;
 
 /// Upstream's buffer for one target flight.
 const MAX_FLIGHT: usize = 17 * 1024;
@@ -59,7 +58,8 @@ fn record(bytes: &[u8]) -> Result<Option<(u8, usize)>, ()> {
         return Ok(None);
     }
     let length = 5 + usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
-    if bytes[1..3] != [3, 3] || length > MAX_FLIGHT {
+    // RFC 8446 §5.1 permits legacy_record_version 0x0303 or 0x0301.
+    if !matches!(bytes[1..3], [3, 3] | [3, 1]) || length > MAX_FLIGHT {
         return Err(());
     }
     Ok((bytes.len() >= length).then_some((bytes[0], length)))
@@ -67,30 +67,57 @@ fn record(bytes: &[u8]) -> Result<Option<(u8, usize)>, ()> {
 
 fn parse_flight(raw: &[u8]) -> Parsed {
     let mut offset = 0;
-    let mut server_hello = Vec::new();
+    // Record 0: ServerHello (handshake record, type 22).
+    let (kind, length) = match record(&raw[offset..]) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Parsed::Incomplete,
+        Err(()) => return Parsed::Unusable,
+    };
+    if kind != 22 {
+        return Parsed::Unusable;
+    }
+    let Some(server_hello) = usable_server_hello(&raw[offset + 5..offset + length]) else {
+        return Parsed::Unusable;
+    };
+    let server_hello = server_hello.to_vec();
+    offset += length;
+
+    // Optional middlebox-compatibility ChangeCipherSpec (type 20, length 6).
     let mut encrypted = [0; 4];
-    // ServerHello, ChangeCipherSpec, then four encrypted records or one large one.
-    for index in 0..6 {
-        let rest = &raw[offset..];
-        let (kind, length) = match record(rest) {
-            Ok(Some(found)) => found,
-            Ok(None) => return Parsed::Incomplete,
-            Err(()) => return Parsed::Unusable,
-        };
-        match index {
-            0 if kind == 22 => match usable_server_hello(&rest[5..length]) {
-                Some(message) => server_hello = message.to_vec(),
-                None => return Parsed::Unusable,
-            },
-            1 if kind == 20 && length == 6 => {}
-            2.. if kind == 23 => encrypted[index - 2] = length,
-            _ => return Parsed::Unusable,
+    let mut enc_index = 0;
+    match record(&raw[offset..]) {
+        Ok(Some((20, 6))) => {
+            offset += 6;
         }
-        offset += length;
-        if index == 2 && length > 512 {
-            break;
+        Ok(Some((23, len))) => {
+            encrypted[0] = len;
+            enc_index = 1;
+            offset += len;
+        }
+        Ok(Some(_)) | Err(()) => return Parsed::Unusable,
+        Ok(None) => return Parsed::Incomplete,
+    }
+
+    // Remaining encrypted handshake records: four small ones or one large (> 512).
+    if !(enc_index == 1 && encrypted[0] > 512) {
+        while enc_index < 4 {
+            let (kind, length) = match record(&raw[offset..]) {
+                Ok(Some(found)) => found,
+                Ok(None) => return Parsed::Incomplete,
+                Err(()) => return Parsed::Unusable,
+            };
+            if kind != 23 {
+                return Parsed::Unusable;
+            }
+            encrypted[enc_index] = length;
+            offset += length;
+            if enc_index == 0 && length > 512 {
+                break;
+            }
+            enc_index += 1;
         }
     }
+
     // A ticket the target has already sent behind its Finished.
     let ticket = match record(&raw[offset..]) {
         Ok(Some((23, length))) => length,
@@ -149,43 +176,80 @@ pub fn alpn_class(first_alpn: Option<&[u8]>) -> u8 {
 }
 
 /// Sizes of the records a target sends once the handshake is complete, learned
-/// once per (server name, ALPN class). The CCS tolerance is fixed (32) in the
-/// REALITY rustls patch, so it is not probed.
+/// once per (server name, ALPN class). Failed probes are retried after a cooldown
+/// instead of being cached permanently.
 #[derive(Default)]
 pub struct PostHandshake {
-    cells: std::sync::Mutex<HashMap<(String, u8), Arc<OnceCell<Vec<usize>>>>>,
+    cells: std::sync::Mutex<HashMap<(String, u8), Arc<PostHandshakeSlot>>>,
+}
+
+#[derive(Default)]
+struct PostHandshakeSlot {
+    ready: std::sync::RwLock<Option<Vec<usize>>>,
+    state: tokio::sync::Mutex<ProbeState>,
+}
+
+#[derive(Default)]
+enum ProbeState {
+    #[default]
+    Unprobed,
+    Ready(Vec<usize>),
+    Failed {
+        retry_at: Instant,
+    },
 }
 
 const MAX_POST_HANDSHAKE_ENTRIES: usize = 1024;
+const PROBE_FAILURE_RETRY: Duration = Duration::from_secs(60);
 
 impl PostHandshake {
     /// Waits for the probe of this key, starting it if nobody has yet.
     ///
-    /// `probe` makes the probe only when it is needed: a probe future is large
-    /// (a whole TLS client), and every handshake would otherwise carry one
-    /// although nearly all of them find the answer cached.
+    /// `probe` returns `Some(lengths)` on a completed probe (cached permanently)
+    /// or `None` on a transient error/timeout (retried after `PROBE_FAILURE_RETRY`).
     pub async fn lengths<F>(&self, name: &str, class: u8, probe: impl FnOnce() -> F) -> Vec<usize>
     where
-        F: Future<Output = Vec<usize>>,
+        F: Future<Output = Option<Vec<usize>>>,
     {
         if let Some(cached) = self.cached(name, class) {
             return cached;
         }
-        let cell = self.cell(name, class);
-        cell.get_or_init(|| Box::pin(probe())).await.clone()
+        let slot = self.slot(name, class);
+        let mut guard = slot.state.lock().await;
+        match &*guard {
+            ProbeState::Ready(lengths) => return lengths.clone(),
+            ProbeState::Failed { retry_at } if Instant::now() < *retry_at => {
+                return Vec::new();
+            }
+            ProbeState::Unprobed | ProbeState::Failed { .. } => {}
+        }
+        match Box::pin(probe()).await {
+            Some(lengths) => {
+                *slot.ready.write().unwrap_or_else(|e| e.into_inner()) = Some(lengths.clone());
+                *guard = ProbeState::Ready(lengths.clone());
+                lengths
+            }
+            None => {
+                *guard = ProbeState::Failed {
+                    retry_at: Instant::now() + PROBE_FAILURE_RETRY,
+                };
+                Vec::new()
+            }
+        }
     }
 
     fn cached(&self, name: &str, class: u8) -> Option<Vec<usize>> {
-        let cells = self.cells.lock().unwrap();
+        let cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         let key = (name.to_ascii_lowercase(), class);
-        cells.get(&key)?.get().cloned()
+        let slot = cells.get(&key)?;
+        slot.ready.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn cell(&self, name: &str, class: u8) -> Arc<OnceCell<Vec<usize>>> {
+    fn slot(&self, name: &str, class: u8) -> Arc<PostHandshakeSlot> {
         let key = (name.to_ascii_lowercase(), class);
-        let mut cells = self.cells.lock().unwrap();
-        if let Some(cell) = cells.get(&key) {
-            cell.clone()
+        let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = cells.get(&key) {
+            slot.clone()
         } else {
             if cells.len() >= MAX_POST_HANDSHAKE_ENTRIES {
                 cells.clear();
@@ -314,18 +378,55 @@ mod tests {
     #[tokio::test]
     async fn a_probe_runs_once_per_key() {
         let cache = PostHandshake::default();
-        assert_eq!(cache.lengths("a.test", 2, || async { vec![1] }).await, [1]);
-        assert_eq!(cache.lengths("A.test", 2, || async { vec![2] }).await, [1]);
-        assert_eq!(cache.lengths("a.test", 0, || async { vec![3] }).await, [3]);
+        assert_eq!(
+            cache.lengths("a.test", 2, || async { Some(vec![1]) }).await,
+            [1]
+        );
+        assert_eq!(
+            cache.lengths("A.test", 2, || async { Some(vec![2]) }).await,
+            [1]
+        );
+        assert_eq!(
+            cache.lengths("a.test", 0, || async { Some(vec![3]) }).await,
+            [3]
+        );
         // A cached key does not even build its probe.
         let built = std::cell::Cell::new(false);
         let probe = || {
             built.set(true);
-            async { vec![4] }
+            async { Some(vec![4]) }
         };
         assert_eq!(cache.lengths("a.test", 2, probe).await, [1]);
         assert!(!built.get());
         assert_eq!(alpn_class(Some(b"h2")), 2);
         assert_eq!(alpn_class(Some(b"http/1.1")), 1);
+    }
+
+    #[tokio::test]
+    async fn parse_flight_accepts_omitted_ccs_and_legacy_0301_record_version() {
+        let hello = server_hello(0x1301, 0x001d, 32);
+        // ServerHello with legacy_record_version 0x0301, followed directly by
+        // a large encrypted handshake record (no CCS).
+        let mut wire = vec![22, 3, 1];
+        wire.extend((hello.len() as u16).to_be_bytes());
+        wire.extend(&hello);
+        wire.extend(wrap(23, &[0; 3000]));
+
+        let (found, _) = parse(&wire).await;
+        let parsed = found.expect("valid TLS 1.3 flight without CCS / with 0x0301");
+        assert_eq!(parsed.server_hello, hello);
+        assert_eq!(parsed.shape.encrypted[0], 3005);
+    }
+
+    #[tokio::test]
+    async fn failed_probe_is_not_permanently_cached() {
+        let cache = PostHandshake::default();
+        assert!(
+            cache
+                .lengths("flaky.test", 2, || async { None })
+                .await
+                .is_empty()
+        );
+        assert!(cache.cached("flaky.test", 2).is_none());
     }
 }
