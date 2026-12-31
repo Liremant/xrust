@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! One reader and FIFO writer per carrier. Logical streams never await one another.
+//! One reader and FIFO writer per carrier. A full inbox can briefly delay the reader.
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -21,6 +21,7 @@ use crate::mux;
 pub(super) const LIMIT: usize = 64;
 const WINDOW: usize = 256 * 1024;
 const CHUNK: usize = 16 * 1024;
+const CREDIT_TIMEOUT: Duration = Duration::from_millis(125);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Chunk = (std::io::Cursor<Vec<u8>>, OwnedSemaphorePermit);
@@ -251,16 +252,14 @@ impl Session {
         };
 
         // A ready carrier can fill the entire window in one Tokio turn.
-        // Give the consumer one timer tick to return credit for this frame.
-        // Never grow the window or wait indefinitely for a stalled stream.
+        // Allow a short reader scheduling pause without increasing the window.
+        // This wait also delays siblings, so it must stay bounded.
         let enqueue = async {
             let credit = window.acquire_many_owned(data.len() as u32).await.ok()?;
             sender.send((io::Cursor::new(data), credit)).await.ok()
         };
-        if !matches!(
-            timeout(Duration::from_millis(1), enqueue).await,
-            Ok(Some(()))
-        ) && let Some(stream) = self.streams.lock().unwrap().get_mut(&id)
+        if !matches!(timeout(CREDIT_TIMEOUT, enqueue).await, Ok(Some(())))
+            && let Some(stream) = self.streams.lock().unwrap().get_mut(&id)
         {
             stream.abort.cancel();
             stream.sender = None;
