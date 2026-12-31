@@ -452,6 +452,10 @@ pub(crate) struct PolicyConfig {
     pub downlink_speed_limit: Option<String>,
     #[serde(default)]
     pub speed_burst: Option<String>,
+    #[serde(default, rename = "speedScope")]
+    pub speed_scope: crate::shaper::SpeedScope,
+    #[serde(default, rename = "speedRedis")]
+    pub speed_redis: Option<crate::shaper::SpeedRedisConfig>,
     #[serde(default)]
     pub levels: HashMap<String, PolicyLevelConfig>,
     #[serde(default)]
@@ -509,6 +513,8 @@ pub(crate) struct CompiledPolicy {
     pub levels: HashMap<u32, crate::state::LevelPolicy>,
     pub system: crate::state::SystemPolicy,
     pub max_connections_per_user: usize,
+    pub speed_scope: crate::shaper::SpeedScope,
+    pub speed_redis: Option<crate::shaper::SpeedRedisConfig>,
 }
 
 impl CompiledPolicy {
@@ -519,7 +525,12 @@ impl CompiledPolicy {
         stats
             .user_limiter
             .set_max_per_user(self.max_connections_per_user);
-        stats.shaper.apply_policy(&self.default_level, &self.levels);
+        stats.shaper.apply_policy_with_scope(
+            &self.default_level,
+            &self.levels,
+            self.speed_scope,
+            self.speed_redis.clone(),
+        );
     }
 }
 
@@ -529,6 +540,8 @@ const POLICY_FIELDS: &[&str] = &[
     "uplinkSpeedLimit",
     "downlinkSpeedLimit",
     "speedBurst",
+    "speedScope",
+    "speedRedis",
     "levels",
     "system",
 ];
@@ -3909,11 +3922,32 @@ pub(crate) fn compile_policy(policy: Option<&PolicyConfig>) -> Result<CompiledPo
     }
     let max_connections_per_user = resolve_max_conns_per_user(policy)?;
     default_level.max_connections_per_user = max_connections_per_user;
+    let mut speed_scope = policy
+        .map(|p| p.speed_scope)
+        .unwrap_or(crate::shaper::SpeedScope::Local);
+    let speed_redis = policy.and_then(|p| p.speed_redis.clone());
+    if speed_scope == crate::shaper::SpeedScope::Global {
+        match speed_redis.as_ref() {
+            Some(redis_cfg) => {
+                crate::shaper_sync::parse_redis_url(&redis_cfg.url)
+                    .context("invalid policy.speedRedis.url")?;
+            }
+            None => {
+                crate::log::warn(
+                    "app/shaper",
+                    "policy.speedScope is \"global\" but policy.speedRedis is not configured; falling back to local shaping",
+                );
+                speed_scope = crate::shaper::SpeedScope::Local;
+            }
+        }
+    }
     Ok(CompiledPolicy {
         default_level,
         levels,
         system,
         max_connections_per_user,
+        speed_scope,
+        speed_redis,
     })
 }
 

@@ -10,8 +10,75 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
+use serde::Deserialize;
 
 use crate::state::LevelPolicy;
+
+/// Scope of per-user bandwidth shaping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeedScope {
+    #[default]
+    Local,
+    Global,
+}
+
+/// Redis configuration for distributed (`speedScope: "global"`) speed shaping.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedRedisConfig {
+    pub url: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub key_prefix: Option<String>,
+    #[serde(default)]
+    pub sync_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub ttl_sec: Option<u64>,
+}
+
+impl SpeedRedisConfig {
+    pub fn effective_sync_interval_ms(&self) -> u64 {
+        self.sync_interval_ms.unwrap_or(1000).clamp(250, 10_000)
+    }
+
+    pub fn effective_ttl_sec(&self) -> u64 {
+        self.ttl_sec
+            .unwrap_or_else(|| (self.effective_sync_interval_ms() * 3).div_ceil(1000).max(4))
+            .max(1)
+    }
+
+    pub fn effective_key_prefix(&self) -> &str {
+        self.key_prefix
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("xrust:speed:")
+    }
+
+    pub fn effective_node_id(&self) -> String {
+        self.node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(default_node_id)
+    }
+}
+
+fn default_node_id() -> String {
+    static NODE_ID: OnceLock<String> = OnceLock::new();
+    NODE_ID
+        .get_or_init(|| {
+            let pid = std::process::id();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            format!("node-{pid}-{:08x}", (now as u32) ^ pid.rotate_left(13))
+        })
+        .clone()
+}
 
 /// Minimum automatic burst (16 KiB = one `half_close::COPY_BUFFER` chunk).
 const MIN_AUTO_BURST_BYTES: u64 = 16 * 1024;
@@ -353,21 +420,36 @@ impl AtomicBucket {
     }
 }
 
+/// Measured per-interval demand for an active shaped user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserDemand {
+    pub user_key: String,
+    pub up_bps: u64,
+    pub down_bps: u64,
+    pub base_limit: SpeedLimit,
+}
+
 /// Shared per-user bidirectional token bucket (uplink + downlink).
 pub struct UserBucket {
     pub uplink: AtomicBucket,
     pub downlink: AtomicBucket,
     level: AtomicU32,
     override_limit: Mutex<Option<SpeedLimit>>,
+    base_limit: Mutex<SpeedLimit>,
+    up_window: AtomicU64,
+    down_window: AtomicU64,
 }
 
 impl UserBucket {
-    fn new(level: u32, override_limit: Option<SpeedLimit>, effective: SpeedLimit) -> Self {
+    fn new(level: u32, override_limit: Option<SpeedLimit>, base: SpeedLimit) -> Self {
         Self {
-            uplink: AtomicBucket::new(effective.uplink_bps, effective.burst_bytes),
-            downlink: AtomicBucket::new(effective.downlink_bps, effective.burst_bytes),
+            uplink: AtomicBucket::new(base.uplink_bps, base.burst_bytes),
+            downlink: AtomicBucket::new(base.downlink_bps, base.burst_bytes),
             level: AtomicU32::new(level),
             override_limit: Mutex::new(override_limit),
+            base_limit: Mutex::new(base),
+            up_window: AtomicU64::new(0),
+            down_window: AtomicU64::new(0),
         }
     }
 
@@ -382,13 +464,39 @@ impl UserBucket {
     }
 
     #[inline]
+    pub fn reserve_up(&self, bytes: usize) -> Duration {
+        self.reserve(bytes, true)
+    }
+
+    #[inline]
+    pub fn reserve_down(&self, bytes: usize) -> Duration {
+        self.reserve(bytes, false)
+    }
+
+    #[inline]
     pub fn reserve(&self, bytes: usize, uplink: bool) -> Duration {
+        if bytes > 0 {
+            if uplink {
+                self.up_window.fetch_add(bytes as u64, Ordering::Relaxed);
+            } else {
+                self.down_window.fetch_add(bytes as u64, Ordering::Relaxed);
+            }
+        }
         self.direction(uplink).reserve(bytes)
     }
 
     #[inline]
     pub fn max_chunk(&self, uplink: bool) -> Option<usize> {
         self.direction(uplink).max_chunk()
+    }
+
+    pub fn base_limit(&self) -> SpeedLimit {
+        *self.base_limit.lock().unwrap()
+    }
+
+    fn set_base_and_effective(&self, base: SpeedLimit) {
+        *self.base_limit.lock().unwrap() = base;
+        self.apply_effective(base);
     }
 
     fn apply_effective(&self, effective: SpeedLimit) {
@@ -410,9 +518,12 @@ impl UserBucket {
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 struct ShaperPolicy {
     default_limit: SpeedLimit,
     levels: HashMap<u32, SpeedLimit>,
+    speed_scope: SpeedScope,
+    speed_redis: Option<SpeedRedisConfig>,
 }
 
 impl ShaperPolicy {
@@ -438,11 +549,23 @@ impl ShaperPolicy {
 ///
 /// Keyed by user identifier (`email`, or UUID when email is empty).
 /// Supports lock-free hot-path checks and atomic live hot-reload.
-#[derive(Default)]
 pub struct UserShaper {
     any_enabled: AtomicBool,
     policy: RwLock<ShaperPolicy>,
     buckets: RwLock<HashMap<String, Arc<UserBucket>>>,
+    sync_tx: tokio::sync::watch::Sender<(SpeedScope, Option<SpeedRedisConfig>)>,
+}
+
+impl Default for UserShaper {
+    fn default() -> Self {
+        let (sync_tx, _) = tokio::sync::watch::channel((SpeedScope::Local, None));
+        Self {
+            any_enabled: AtomicBool::new(false),
+            policy: RwLock::new(ShaperPolicy::default()),
+            buckets: RwLock::new(HashMap::new()),
+            sync_tx,
+        }
+    }
 }
 
 impl UserShaper {
@@ -451,27 +574,96 @@ impl UserShaper {
         self.any_enabled.load(Ordering::Relaxed)
     }
 
+    /// Subscribes to `(SpeedScope, Option<SpeedRedisConfig>)` updates for the distributed sync loop.
+    pub fn subscribe_sync_config(
+        &self,
+    ) -> tokio::sync::watch::Receiver<(SpeedScope, Option<SpeedRedisConfig>)> {
+        self.sync_tx.subscribe()
+    }
+
     /// Updates policy speed limits and reconfigures all active user buckets in place.
     pub fn apply_policy(&self, default_level: &LevelPolicy, levels: &HashMap<u32, LevelPolicy>) {
+        self.apply_policy_with_scope(default_level, levels, SpeedScope::Local, None);
+    }
+
+    /// Updates policy speed limits, scope, and Redis config, reconfiguring all active user buckets.
+    pub fn apply_policy_with_scope(
+        &self,
+        default_level: &LevelPolicy,
+        levels: &HashMap<u32, LevelPolicy>,
+        speed_scope: SpeedScope,
+        speed_redis: Option<SpeedRedisConfig>,
+    ) {
         let mut policy_guard = self.policy.write().unwrap();
         policy_guard.default_limit = default_level.speed_limit;
         policy_guard.levels = levels
             .iter()
             .map(|(&level, lp)| (level, lp.speed_limit))
             .collect();
+        policy_guard.speed_scope = speed_scope;
+        policy_guard.speed_redis = speed_redis.clone();
 
         let buckets = self.buckets.read().unwrap();
         let mut any = policy_guard.has_any_limit();
         for bucket in buckets.values() {
             let level = bucket.level.load(Ordering::Relaxed);
             let override_limit = *bucket.override_limit.lock().unwrap();
-            let effective = policy_guard.effective_for(level, override_limit);
-            bucket.apply_effective(effective);
-            if !effective.is_unlimited() {
+            let base = policy_guard.effective_for(level, override_limit);
+            bucket.set_base_and_effective(base);
+            if !base.is_unlimited() {
                 any = true;
             }
         }
         self.any_enabled.store(any, Ordering::Release);
+        drop(buckets);
+        drop(policy_guard);
+        let _ = self.sync_tx.send((speed_scope, speed_redis));
+    }
+
+    /// Snapshots per-interval demand for all active shaped users and resets their interval counters.
+    pub fn snapshot_active_demands(&self, elapsed_secs: f64) -> Vec<UserDemand> {
+        let elapsed = elapsed_secs.max(0.05);
+        let buckets = self.buckets.read().unwrap();
+        let mut out = Vec::new();
+        for (user_key, bucket) in buckets.iter() {
+            let up_bytes = bucket.up_window.swap(0, Ordering::Relaxed);
+            let down_bytes = bucket.down_window.swap(0, Ordering::Relaxed);
+            let base_limit = bucket.base_limit();
+            if base_limit.is_unlimited() {
+                continue;
+            }
+            if up_bytes == 0 && down_bytes == 0 && Arc::strong_count(bucket) <= 1 {
+                continue;
+            }
+            let up_bps = ((up_bytes as f64) / elapsed).round() as u64;
+            let down_bps = ((down_bytes as f64) / elapsed).round() as u64;
+            out.push(UserDemand {
+                user_key: user_key.clone(),
+                up_bps,
+                down_bps,
+                base_limit,
+            });
+        }
+        out
+    }
+
+    /// Atomically updates effective rates for the given users without overwriting their `base_limit`.
+    pub fn apply_effective_limits(&self, updates: &[(String, SpeedLimit)]) {
+        let buckets = self.buckets.read().unwrap();
+        for (user_key, effective) in updates {
+            if let Some(bucket) = buckets.get(user_key) {
+                bucket.apply_effective(*effective);
+            }
+        }
+    }
+
+    /// Restores all user buckets to their configured `base_limit` (fail-safe on Redis outage or switch to local).
+    pub fn reset_effective_limits(&self) {
+        let buckets = self.buckets.read().unwrap();
+        for bucket in buckets.values() {
+            let base = bucket.base_limit();
+            bucket.apply_effective(base);
+        }
     }
 
     /// Registers or updates a user's level and optional per-user speed override.
@@ -501,7 +693,7 @@ impl UserShaper {
             if let Some(bucket) = existing {
                 bucket.level.store(level, Ordering::Relaxed);
                 *bucket.override_limit.lock().unwrap() = override_limit;
-                bucket.apply_effective(effective);
+                bucket.set_base_and_effective(effective);
             } else {
                 // Slow path: insert bucket (write lock).
                 let mut buckets = self.buckets.write().unwrap();
@@ -510,7 +702,7 @@ impl UserShaper {
                     .or_insert_with(|| Arc::new(UserBucket::new(level, override_limit, effective)));
                 bucket.level.store(level, Ordering::Relaxed);
                 *bucket.override_limit.lock().unwrap() = override_limit;
-                bucket.apply_effective(effective);
+                bucket.set_base_and_effective(effective);
             }
             effective
         };

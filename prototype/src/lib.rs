@@ -55,6 +55,7 @@ mod reverse;
 mod routing;
 mod shadowsocks;
 mod shaper;
+pub mod shaper_sync;
 mod smux;
 mod sniff;
 mod splice;
@@ -532,6 +533,10 @@ pub async fn run_cli() -> Result<()> {
     }
     // Expired tblocker bans are otherwise only swept when a table fills up.
     services.spawn(sweep_bans_periodically(Duration::from_secs(60)));
+    services.spawn(shaper_sync::run_sync_loop(
+        config.state.stats.shaper.clone(),
+        shutdown_rx.clone(),
+    ));
     let api_socket = remnanode_api_socket(
         config.api_socket.take(),
         std::env::var("XTLS_API_SOCKET_PATH").ok(),
