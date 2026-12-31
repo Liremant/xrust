@@ -85,9 +85,13 @@ impl Sniffing {
         target_ip: Option<IpAddr>,
     ) -> Option<&'a str> {
         result.domain.as_deref().filter(|name| {
-            self.dest_override
-                .iter()
-                .any(|protocol| protocol == result.protocol)
+            // Only HTTP trackers have both a BitTorrent verdict and a Host.
+            let source = if result.protocol == "bittorrent" {
+                "http"
+            } else {
+                result.protocol
+            };
+            self.dest_override.iter().any(|protocol| protocol == source)
                 && !self.domains_excluded.matches(name)
                 && !target_ip.is_some_and(|ip| self.ips_excluded.matches(ip))
         })
@@ -126,7 +130,12 @@ impl Sniffing {
     }
 
     pub(crate) fn udp_bittorrent(&self, packet: &[u8]) -> bool {
-        self.enabled && !self.metadata_only && (utp(packet) || dht(packet) || udp_tracker(packet))
+        self.enabled
+            && !self.metadata_only
+            && (utp(packet)
+                || dht(packet)
+                || udp_tracker(packet)
+                || packet.starts_with(b"BT-SEARCH * HTTP/1.1\r\n"))
     }
 
     pub fn udp_quic(&self, packet: &[u8]) -> (Detected, Option<QuicProbe>) {
@@ -142,8 +151,10 @@ impl Sniffing {
     }
 }
 
+const BT_HANDSHAKE_PREFIX: &[u8] = b"\x13BitTorrent protocol";
+
 fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
-    if bytes.starts_with(b"\x13BitTorrent protocol") {
+    if bytes.starts_with(BT_HANDSHAKE_PREFIX) {
         return Some(Detected {
             protocol: "bittorrent",
             domain: None,
@@ -204,7 +215,7 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
         };
         return Some(Detected { protocol, domain });
     }
-    if b"\x13BitTorrent protocol".starts_with(bytes)
+    if BT_HANDSHAKE_PREFIX.starts_with(bytes)
         || METHODS.iter().any(|method| method.starts_with(bytes))
         || [22, 3].starts_with(bytes)
     {
@@ -223,28 +234,56 @@ fn normalize(domain: &str) -> Option<String> {
     .then(|| name.to_ascii_lowercase())
 }
 
-/// Detects HTTP BitTorrent tracker requests (BEP-3 announce / scrape with `info_hash=`).
+/// Only whole parameter names in the request target count, not values or headers.
 fn is_http_bittorrent_tracker(request_line: &str) -> bool {
-    let Some(target) = request_line.split_ascii_whitespace().nth(1) else {
+    let mut parts = request_line.split_ascii_whitespace();
+    let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
         return false;
     };
-    let lower = target.to_ascii_lowercase();
-    (lower.contains("info_hash=") && (lower.contains("peer_id=") || lower.contains("announce")))
-        || (lower.contains("/scrape?") && lower.contains("info_hash="))
+    let Some((path, query)) = target.split_once('?') else {
+        return false;
+    };
+    if !path.starts_with('/') || target.contains('#') {
+        return false;
+    }
+    let mut hash = false;
+    let mut peer = false;
+    for param in query.split('&') {
+        let Some((name, value)) = param.split_once('=') else {
+            continue;
+        };
+        if !value.is_empty() {
+            let decoded = percent_encoding::percent_decode(name.as_bytes());
+            hash |= decoded.clone().eq(b"info_hash".iter().copied());
+            peer |= decoded.eq(b"peer_id".iter().copied());
+        }
+    }
+    hash && (peer
+        || path
+            .rsplit('/')
+            .next()
+            .is_some_and(|s| s.starts_with("scrape")))
 }
 
 /// Detects BEP-15 UDP BitTorrent tracker connect packets (magic 0x0000041727101980, action 0).
 fn udp_tracker(packet: &[u8]) -> bool {
     const MAGIC: [u8; 8] = [0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80];
-    packet.len() == 16 && packet[..8] == MAGIC && packet[8..12] == [0, 0, 0, 0]
+    packet.len() >= 16 && packet[..8] == MAGIC && packet[8..12] == [0, 0, 0, 0]
 }
 
 fn utp(data: &[u8]) -> bool {
-    if data.len() < 20 || data[0] != 0x41 || data[8..12] != [0, 0, 0, 0] || data[18..20] != [0, 0] {
+    let Some((header, mut rest)) = data.split_at_checked(20) else {
+        return false;
+    };
+    let syn = match header[0] {
+        0x41 => true,  // ST_SYN v1
+        0x01 => false, // ST_DATA v1
+        _ => return false,
+    };
+    if syn && (header[8..12] != [0, 0, 0, 0] || header[18..20] != [0, 0]) {
         return false;
     }
-    let mut extension = data[1];
-    let mut rest = &data[20..];
+    let mut extension = header[1];
     while extension != 0 {
         if rest.len() < 2 {
             return false;
@@ -264,62 +303,119 @@ fn utp(data: &[u8]) -> bool {
         };
         rest = next;
     }
-    rest.is_empty()
+    if !syn {
+        return rest.starts_with(BT_HANDSHAKE_PREFIX);
+    }
+    // A TURN ChannelData frame on channel 0x41xx has the same first bytes
+    // as a SYN. Its length occupies the uTP connection ID.
+    let id = u16::from_be_bytes([header[2], header[3]]);
+    rest.is_empty() && id != 0 && usize::from(id) != data.len() - 4 && !dns_query(data)
+}
+
+// Only called for SYN-shaped packets (>= 20 bytes, NSCOUNT = ARCOUNT = 0).
+fn dns_query(data: &[u8]) -> bool {
+    let questions = usize::from(u16::from_be_bytes([data[4], data[5]]));
+    let answers = usize::from(u16::from_be_bytes([data[6], data[7]]));
+    data[2] & 0x80 == 0
+        && data[3] & 0x4f == 0
+        && questions != 0
+        && 12 + questions * 5 + answers * 11 <= data.len()
+        && hickory_proto::op::Message::from_vec(data).is_ok()
 }
 
 fn dht(packet: &[u8]) -> bool {
-    fn node_id(value: &[u8]) -> bool {
-        let mut valid_id = false;
-        bencode_fields(value, |key, mut field| {
-            if key == b"id" {
-                valid_id = bencode_string(&mut field).is_some_and(|id| id.len() == 20);
-            }
-        })
-        .is_some()
-            && valid_id
-    }
-
     if packet.first() != Some(&b'd') {
         return false;
     }
     let (mut transaction, mut kind, mut method) = (None, None, None);
-    let (mut arguments, mut response) = (None, None);
-    if bencode_fields(packet, |key, mut value| match key {
-        b"t" => transaction = bencode_string(&mut value),
-        b"y" => kind = bencode_string(&mut value),
-        b"q" => method = bencode_string(&mut value),
-        b"a" => arguments = Some(value),
-        b"r" => response = Some(value),
-        _ => {}
-    })
-    .is_none()
-        || !transaction.is_some_and(|id| !id.is_empty())
-    {
+    let (mut arguments, mut response, mut error) = (None, None, None);
+    let parsed = bencode_fields(packet, |key, mut value| {
+        // Reject ambiguous envelopes, including duplicate message types.
+        let previous = match key {
+            b"t" => transaction.replace(bencode_string(&mut value)?),
+            b"y" => kind.replace(bencode_string(&mut value)?),
+            b"q" => method.replace(bencode_string(&mut value)?),
+            b"a" => arguments.replace(value),
+            b"r" => response.replace(value),
+            b"e" => error.replace(value),
+            _ => return Some(()),
+        };
+        previous.is_none().then_some(())
+    });
+    if parsed.is_none() || !transaction.is_some_and(|t| (1..=16).contains(&t.len())) {
         return false;
     }
-    match kind {
-        Some(b"q") => {
-            matches!(
-                method,
-                Some(
-                    b"ping"
-                        | b"find_node"
-                        | b"get_peers"
-                        | b"announce_peer"
-                        | b"get"
-                        | b"put"
-                        | b"sample_infohashes"
-                )
-            ) && arguments.is_some_and(node_id)
+    match (kind, method, arguments, response, error) {
+        (Some(b"q"), Some(name), Some(args), None, None) => dht_query(name, args).is_some(),
+        (Some(b"r"), None, None, Some(result), None) => {
+            let mut id = false;
+            bencode_fields(result, |key, mut value| {
+                if key == b"id" {
+                    if id || bencode_string(&mut value)?.len() != 20 {
+                        return None;
+                    }
+                    id = true;
+                }
+                Some(())
+            })
+            .is_some()
+                && id
         }
-        Some(b"r") => response.is_some_and(node_id),
+        (Some(b"e"), None, None, None, Some(list)) => {
+            // KRPC error: [integer code, message]. The list was already
+            // structurally validated inside the enclosing dictionary.
+            let Some(mut items) = list.strip_prefix(b"l") else {
+                return false;
+            };
+            bencode_int(&mut items).is_some() && bencode_string(&mut items).is_some()
+        }
         _ => false,
     }
 }
 
+fn dht_query(name: &[u8], args: &[u8]) -> Option<()> {
+    let (mut id, mut target, mut hash, mut token) = (false, false, false, false);
+    let (mut port, mut implied) = (None, None);
+    let (mut key, mut seq, mut sig, mut salt, mut cas, mut value) =
+        (false, false, false, false, false, false);
+    bencode_fields(args, |field, mut raw| {
+        let (seen, valid) = match field {
+            b"id" => (&mut id, bencode_string(&mut raw)?.len() == 20),
+            b"target" => (&mut target, bencode_string(&mut raw)?.len() == 20),
+            b"info_hash" => (&mut hash, bencode_string(&mut raw)?.len() == 20),
+            b"token" => (&mut token, !bencode_string(&mut raw)?.is_empty()),
+            b"k" => (&mut key, bencode_string(&mut raw)?.len() == 32),
+            b"sig" => (&mut sig, bencode_string(&mut raw)?.len() == 64),
+            b"salt" => (&mut salt, bencode_string(&mut raw)?.len() <= 64),
+            b"seq" => (&mut seq, bencode_int(&mut raw)? >= 0),
+            b"cas" => (&mut cas, bencode_int(&mut raw)? >= 0),
+            b"v" => (&mut value, true),
+            b"port" => {
+                let p = u16::try_from(bencode_int(&mut raw)?).ok()?;
+                return port.replace(p).is_none().then_some(());
+            }
+            b"implied_port" => {
+                let flag = bencode_int(&mut raw)?;
+                return (matches!(flag, 0 | 1) && implied.replace(flag).is_none()).then_some(());
+            }
+            _ => return Some(()),
+        };
+        (valid && !std::mem::replace(seen, true)).then_some(())
+    })?;
+    let valid = match name {
+        b"ping" => true,
+        b"find_node" | b"get" | b"sample_infohashes" => target,
+        b"get_peers" => hash,
+        b"announce_peer" => hash && token && port.is_some_and(|p| p != 0 || implied == Some(1)),
+        b"put" => token && value && (!(key || seq || sig || salt || cas) || (key && seq && sig)),
+        _ => false,
+    };
+    (id && valid).then_some(())
+}
+
 fn bencode_fields<'a>(
     mut input: &'a [u8],
-    mut field: impl FnMut(&'a [u8], &'a [u8]),
+    mut field: impl FnMut(&'a [u8], &'a [u8]) -> Option<()>,
 ) -> Option<()> {
     if take(&mut input, 1)? != b"d" {
         return None;
@@ -328,7 +424,7 @@ fn bencode_fields<'a>(
         let key = bencode_string(&mut input)?;
         let value = input;
         skip_bencode_value(&mut input, 8)?;
-        field(key, &value[..value.len() - input.len()]);
+        field(key, &value[..value.len() - input.len()])?;
     }
     take(&mut input, 1)?;
     input.is_empty().then_some(())
@@ -348,19 +444,29 @@ fn bencode_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     take(input, length)
 }
 
+fn bencode_int(input: &mut &[u8]) -> Option<i64> {
+    if take(input, 1)? != b"i" {
+        return None;
+    }
+    let end = input.iter().position(|&b| b == b'e')?;
+    let digits = take(input, end)?;
+    if digits.starts_with(b"+")
+        || digits.starts_with(b"-0")
+        || (digits.len() > 1 && digits[0] == b'0')
+    {
+        return None;
+    }
+    take(input, 1)?;
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
 fn skip_bencode_value(input: &mut &[u8], depth: usize) -> Option<()> {
     match *input.first()? {
         b'0'..=b'9' => {
             bencode_string(input)?;
         }
         b'i' => {
-            take(input, 1)?;
-            let end = input.iter().position(|&byte| byte == b'e')?;
-            std::str::from_utf8(take(input, end)?)
-                .ok()?
-                .parse::<i64>()
-                .ok()?;
-            take(input, 1)?;
+            bencode_int(input)?;
         }
         kind @ (b'd' | b'l') if depth > 0 => {
             take(input, 1)?;
@@ -614,6 +720,100 @@ mod tests {
     }
 
     use std::sync::Arc;
+
+    #[test]
+    fn tracker_checks_whole_query_names_and_keeps_http_host() {
+        let http = sniffing(serde_json::json!({"enabled": true, "destOverride": ["http"]}));
+        let excluded = sniffing(
+            serde_json::json!({"enabled": true, "destOverride": ["http"], "domainsExcluded": ["tracker.test"]}),
+        );
+        for path in [
+            "/ann?peer_id=x&info_hash=%FF",
+            "/?info%5fhash=x&peer%5Fid=y",
+            "/a/scrape.php?info_hash=x",
+        ] {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: TRACKER.test:80\r\n\r\n");
+            let req = req.as_bytes();
+            for i in 1..req.len() - 4 {
+                assert!(tcp_protocol(&req[..i]).is_none());
+            }
+            let hit = tcp_protocol(req).unwrap();
+            assert_eq!(hit.protocol, "bittorrent");
+            assert_eq!(http.routing_domain(&hit, None), Some("tracker.test"));
+            assert_eq!(excluded.routing_domain(&hit, None), None);
+            assert_eq!(Sniffing::default().routing_domain(&hit, None), None);
+        }
+        for line in [
+            "POST /announce?info_hash=x&peer_id=y",
+            "GET /announce?info_hash=x",
+            "GET /?previous_info_hash=x&peer_id=y",
+            "GET /?info_hash=x&no_peer_id=y",
+            "GET /?q=info_hash=x&peer_id=y",
+            "GET /?info%zzhash=x&peer_id=y",
+            "GET /?info_hash=x&peer_id=",
+            "GET /scrape/page?info_hash=x",
+            "GET /?info_hash=x&q=/scrape?",
+        ] {
+            let req = format!("{line} HTTP/1.1\r\nX-Note: info_hash=x&peer_id=y\r\n\r\n");
+            assert_eq!(
+                tcp_protocol(req.as_bytes()).unwrap().protocol,
+                "http",
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn dht_validates_krpc_method_fields_and_datagram_boundaries() {
+        let query = |method: &str, extra: &str| {
+            let data = format!(
+                "d1:ad2:id20:01234567890123456789{extra}e1:q{}:{method}1:t2:aa1:y1:qe",
+                method.len()
+            );
+            dht(data.as_bytes())
+        };
+        let hash = "9:info_hash20:12345678901234567890";
+        for name in ["find_node", "sample_infohashes", "get"] {
+            assert!(query(name, "6:target20:12345678901234567890"));
+            assert!(!query(name, "6:target4:abcd"));
+            assert!(!query(name, ""));
+        }
+        assert!(query("get_peers", hash));
+        assert!(!query("get_peers", ""));
+        for (port, ok) in [
+            ("4:porti6881e", true),
+            ("12:implied_porti1e4:porti0e", true),
+            ("4:porti0e", false),
+            ("4:porti65536e", false),
+            ("4:porti01e", false),
+            ("12:implied_porti1e", false),
+        ] {
+            assert_eq!(
+                query("announce_peer", &format!("{hash}{port}5:token1:x")),
+                ok,
+                "{port}"
+            );
+        }
+        assert!(!query("announce_peer", &format!("{hash}4:porti80e")));
+        assert!(query("put", "5:token1:t1:vd1:xi3ee"));
+        let mutable = format!("1:k32:{}3:seqi1e5:token1:t1:v1:x", "a".repeat(32));
+        assert!(!query("put", &mutable));
+        assert!(query(
+            "put",
+            &format!("{mutable}3:sig64:{}", "b".repeat(64))
+        ));
+        assert!(!query("put", "5:token1:t"));
+        assert!(!query("ping", "2:id20:01234567890123456789"));
+        let error = b"d1:eli201e12:Server Errore1:t2:aa1:y1:ee";
+        assert!(dht(error));
+        for i in 0..error.len() {
+            assert!(!dht(&error[..i]));
+        }
+        assert!(!dht(b"d1:eli201ee1:t2:aa1:y1:ee"));
+        assert!(!dht(b"d1:eli201e1:xe1:t2:aa1:y1:eex"));
+        assert!(!dht(b"d1:eli201e1:xe1:t2:aa1:y1:e1:y1:ee"));
+        assert!(!dht(b"d1:eli201e1:xe1:t17:123456789012345671:y1:ee"));
+    }
 
     #[test]
     fn recognizes_dht_without_matching_unrelated_bencoded_data() {
@@ -896,21 +1096,116 @@ Host: localhost\nfirst_name=John";
         assert!(tcp_protocol(incomplete).is_none());
     }
 
+    fn utp_pkt(pkt_type: u8, ext: u8, ts_diff: u32, payload: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 20];
+        b[0] = (pkt_type << 4) | 1;
+        b[1] = ext;
+        b[2..4].copy_from_slice(&0x4a3fu16.to_be_bytes());
+        b[4..8].copy_from_slice(&0x8c3a91d2u32.to_be_bytes());
+        b[8..12].copy_from_slice(&ts_diff.to_be_bytes());
+        b[12..16].copy_from_slice(&0x00100000u32.to_be_bytes());
+        b[16..18].copy_from_slice(&0x71eeu16.to_be_bytes());
+        b.extend_from_slice(payload);
+        b
+    }
+
+    #[test]
+    fn utp_data_recognizes_peer_handshake_only_with_content_sniffing() {
+        let s = sniffing(serde_json::json!({"enabled": true}));
+        let mut data = utp_pkt(0, 0, 0x5678, b"\x13BitTorrent protocol");
+        data[18..20].copy_from_slice(&42u16.to_be_bytes());
+        assert!(s.udp_bittorrent(&data));
+        assert!(!Sniffing::default().udp_bittorrent(&data));
+        let metadata = sniffing(serde_json::json!({"enabled": true, "metadataOnly": true}));
+        assert!(!metadata.udp_bittorrent(&data));
+    }
+
+    #[test]
+    fn utp_data_recognizes_handshake_after_extensions() {
+        let s = sniffing(serde_json::json!({"enabled": true}));
+        let mut data = utp_pkt(0, 1, 0, &[2, 4, 1, 0, 0, 0]);
+        data.extend([0, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+        data.extend_from_slice(b"\x13BitTorrent protocol\x00\x00");
+        assert!(s.udp_bittorrent(&data));
+    }
+
+    #[test]
+    fn utp_data_requires_v1_and_handshake_at_payload_start() {
+        let s = sniffing(serde_json::json!({"enabled": true}));
+        assert!(!s.udp_bittorrent(b"ordinary UDP application message"));
+        assert!(!s.udp_bittorrent(&utp_pkt(0, 0, 0, b"")));
+        assert!(!s.udp_bittorrent(&utp_pkt(0, 0, 0, b"ordinary application payload")));
+        assert!(!s.udp_bittorrent(&utp_pkt(0, 0, 0, b"\x13BitTorrent protoco")));
+        assert!(!s.udp_bittorrent(&utp_pkt(0, 0, 0, b"x\x13BitTorrent protocol")));
+        let mut data = utp_pkt(0, 0, 0, b"\x13BitTorrent protocol");
+        for header in [0x02, 0x11, 0x21, 0x31, 0x41] {
+            data[0] = header;
+            assert!(!s.udp_bittorrent(&data), "type/version {header:#x}");
+        }
+    }
+
+    #[test]
+    fn utp_data_rejects_invalid_or_truncated_extensions() {
+        let s = sniffing(serde_json::json!({"enabled": true}));
+        for ext in [2, 3] {
+            let mut data = utp_pkt(0, ext, 0, &[0, 4, 1, 2, 3, 4]);
+            data.extend_from_slice(b"\x13BitTorrent protocol");
+            assert!(!s.udp_bittorrent(&data));
+        }
+        let mut data = utp_pkt(0, 1, 0, &[1, 4, 1, 0, 0, 0, 0]);
+        assert!(!s.udp_bittorrent(&data));
+        data.push(24);
+        data.extend_from_slice(b"\x13BitTorrent protocol");
+        assert!(!s.udp_bittorrent(&data));
+    }
+
+    #[test]
+    fn udp_discovery_tracker_and_non_torrent_collisions() {
+        let sniff = sniffing(serde_json::json!({"enabled": true}));
+        let meta = sniffing(serde_json::json!({"enabled": true, "metadataOnly": true}));
+        let lsd = b"BT-SEARCH * HTTP/1.1\r\nPort: 6881\r\nInfohash: 0123456789abcdef0123456789abcdef01234567\r\n\r\n";
+        let connect = b"\x00\x00\x04\x17\x27\x10\x19\x80\0\0\0\0abcdextension";
+        for data in [lsd.as_slice(), connect, &connect[..16]] {
+            assert!(sniff.udp_bittorrent(data));
+            assert!(!meta.udp_bittorrent(data));
+            assert!(!Sniffing::default().udp_bittorrent(data));
+        }
+        let mut turn = utp_pkt(4, 0, 0, &[]);
+        turn[2..4].copy_from_slice(&16u16.to_be_bytes());
+        let mut announce = *connect;
+        announce[11] = 1;
+        let dns = b"\x41\x00\x01\x00\x00\x01\0\0\0\0\0\0\x02io\0\0\x01\0\x01";
+        assert!(dns_query(dns));
+        for data in [
+            turn.as_slice(),
+            dns,
+            &announce,
+            &connect[..15],
+            b"M-SEARCH * HTTP/1.1\r\n",
+            b"BT-SEARCH * HTTP/1.1\r",
+            b"\x00\x01\0\0\x21\x12\xa4\x42abcdefghijkl",
+            &[0; 98],
+        ] {
+            assert!(!sniff.udp_bittorrent(data));
+        }
+    }
+
+    #[test]
+    #[ignore = "bounded fuzz input on stdin"]
+    fn fuzz_bittorrent() {
+        use std::io::Read;
+        let mut data = Vec::new();
+        std::io::stdin().take(65535).read_to_end(&mut data).unwrap();
+        let sniff = sniffing(serde_json::json!({"enabled":true}));
+        let _ = sniff.udp_bittorrent(&data);
+        let _ = is_http_bittorrent_tracker(&String::from_utf8_lossy(&data));
+    }
+
     #[test]
     fn xray_sniff_utp_cases() {
-        let utp_pkt = |pkt_type: u8, ext: u8, ts_diff: u32, payload: &[u8]| {
-            let mut b = vec![0u8; 20];
-            b[0] = (pkt_type << 4) | 1;
-            b[1] = ext;
-            b[2..4].copy_from_slice(&0x4a3fu16.to_be_bytes());
-            b[4..8].copy_from_slice(&0x8c3a91d2u32.to_be_bytes());
-            b[8..12].copy_from_slice(&ts_diff.to_be_bytes());
-            b[12..16].copy_from_slice(&0x00100000u32.to_be_bytes());
-            b[16..18].copy_from_slice(&0x71eeu16.to_be_bytes());
-            b[18..20].copy_from_slice(&0u16.to_be_bytes());
-            b.extend_from_slice(payload);
-            b
-        };
+        let mut syn_with_ack = utp_pkt(4, 0, 0, &[]);
+        syn_with_ack[19] = 1;
+        assert!(!utp(&syn_with_ack));
         let mut wrong_ver = utp_pkt(4, 0, 0, &[]);
         wrong_ver[0] = (4 << 4) | 2;
         let dns_colliding = [
