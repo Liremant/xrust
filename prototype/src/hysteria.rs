@@ -651,9 +651,11 @@ async fn connection(
         backend,
         traffic,
     });
-    let _online = session
-        .traffic
-        .track_online(&session.client.user.email, session.peer.ip());
+    let _online = session.traffic.track_online_level(
+        &session.client.user.email,
+        session.peer.ip(),
+        session.client.user.level,
+    );
     let mut streams = JoinSet::new();
     let tcp = async {
         loop {
@@ -824,23 +826,25 @@ async fn tcp_stream(
 
     let sniffing = &session.inbound.sniffing;
     let origin = if sniffing.enabled {
-        crate::open_sniffed_tcp(
+        crate::open_sniffed_tcp_level(
             &mut receive,
             &session.backend,
             &target,
             sniffing,
             session.flow(),
             session.traffic.clone(),
+            session.client.user.level,
         )
         .await?
     } else {
-        crate::open_metered_tcp(
+        crate::open_metered_tcp_level(
             &session.backend,
             &target,
             sniffing,
             session.flow(),
             session.traffic.clone(),
             &Detected::default(),
+            session.client.user.level,
         )
         .await?
     };

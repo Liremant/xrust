@@ -90,9 +90,12 @@ impl Webhook {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fire(
         &self,
         flow: Flow<'_>,
+        level: u32,
+        inbound_name: &str,
         protocol: &str,
         network: &str,
         original: &Target,
@@ -110,13 +113,18 @@ impl Webhook {
                 return;
             }
         }
+        let inbound_name = if inbound_name.is_empty() {
+            "vless"
+        } else {
+            inbound_name
+        };
         let body = json!({
-            "email": flow.email, "level": 0, "protocol": protocol, "network": network,
+            "email": flow.email, "level": level, "protocol": protocol, "network": network,
             "source": format!("{network}:{}", flow.peer),
             "destination": format!("{network}:{}", route.authority()),
             "originalTarget": format!("{network}:{}", original.authority()),
             "routeTarget": format!("{network}:{}", route.authority()),
-            "inboundTag": crate::state::display_tag(flow.inbound), "inboundName": "vless",
+            "inboundTag": crate::state::display_tag(flow.inbound), "inboundName": inbound_name,
             "inboundLocal": format!("{network}:{}", flow.listener),
             "outboundTag": tag,
             "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),

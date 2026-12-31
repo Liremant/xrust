@@ -844,15 +844,15 @@ async fn open(
             let route = router
                 .route(&target, "udp", flow, ctx.sniffing, detected)
                 .await?;
-            let meter = Meter::new_with_id(
+            let meter = Meter::new_with_id_level(
                 ctx.traffic.clone(),
                 flow.inbound,
                 Some(&route.tag),
                 flow.email,
                 flow.id,
                 flow.peer.ip(),
-            )
-            .with_level(user_level());
+                user_level(),
+            );
             let dial_started = tokio::time::Instant::now();
             let opened: Result<(Sender, tokio::task::AbortHandle)> = async {
                 Ok(match route.egress.as_ref() {
@@ -1104,15 +1104,15 @@ async fn open(
                 .open(flow.inbound, flow.id, flow.peer, flow.listener, &target, 2)
                 .await?;
             let (reader, writer) = tokio::io::split(stream);
-            let meter = Meter::new_with_id(
+            let meter = Meter::new_with_id_level(
                 ctx.traffic.clone(),
                 flow.inbound,
                 None,
                 flow.email,
                 flow.id,
                 flow.peer.ip(),
-            )
-            .with_level(user_level());
+                user_level(),
+            );
             let abort = tasks.spawn(receive_stream(
                 reader,
                 true,

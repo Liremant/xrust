@@ -2430,15 +2430,15 @@ async fn open_metered_tcp_level(
     let (origin, tag) = Box::pin(backend.open_tcp(flow, target, sniffing, detected)).await?;
     Ok(Metered::new(
         origin,
-        Meter::new_with_id(
+        Meter::new_with_id_level(
             traffic,
             flow.inbound,
             tag.as_deref(),
             flow.email,
             flow.id,
             flow.peer.ip(),
-        )
-        .with_level(level),
+            level,
+        ),
     ))
 }
 

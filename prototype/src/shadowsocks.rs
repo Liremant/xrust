@@ -1116,23 +1116,25 @@ async fn tcp_session(
         listener,
     };
     let origin = if inbound.sniffing.enabled {
-        crate::open_sniffed_tcp(
+        crate::open_sniffed_tcp_level(
             &mut ss_reader,
             backend,
             &target,
             &inbound.sniffing,
             flow,
             traffic,
+            client.user.level,
         )
         .await?
     } else {
-        crate::open_metered_tcp(
+        crate::open_metered_tcp_level(
             backend,
             &target,
             &inbound.sniffing,
             flow,
             traffic,
             &Detected::default(),
+            client.user.level,
         )
         .await?
     };
@@ -1196,13 +1198,14 @@ async fn relay_tcp(
     };
     // Xray's RelayInbound dispatches the next hop through the router, so
     // routing rules and the default outbound apply here too.
-    let origin = crate::open_metered_tcp(
+    let origin = crate::open_metered_tcp_level(
         backend,
         &target,
         &inbound.sniffing,
         flow,
         traffic,
         &Detected::default(),
+        client.user.level,
     )
     .await?;
     let progress = half_close::Progress::default();
