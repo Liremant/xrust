@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::state::State;
@@ -18,6 +19,23 @@ const MAX_BAN_ENTRIES: usize = 65_536;
 const SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest ban accepted; keeps `Instant + Duration` far from overflow.
 pub const MAX_BAN: Duration = Duration::from_secs(10 * 365 * 86_400);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BanScope {
+    #[default]
+    Local,
+    Global,
+}
+
+impl BanScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Global => "global",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleAction {
@@ -29,6 +47,15 @@ pub struct RuleAction {
 }
 
 impl RuleAction {
+    pub fn effective_ban_duration_secs(&self) -> u64 {
+        if self.ban_user {
+            self.user_ban_duration.as_secs()
+        } else if self.ban_ip {
+            self.ip_ban_duration.as_secs()
+        } else {
+            0
+        }
+    }
     pub fn compile(
         actions: &[String],
         ip_ban_duration: &str,
@@ -448,6 +475,28 @@ mod tests {
         drop(second);
         registry.ban_user("session@test", Uuid::nil(), DEFAULT_BAN_DURATION);
         assert!(registry.states.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ban_scope_deserializes_local_default_global_and_rejects_invalid() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            #[serde(default, rename = "banScope")]
+            ban_scope: BanScope,
+        }
+        let default_w: Wrapper = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_w.ban_scope, BanScope::Local);
+        assert_eq!(default_w.ban_scope.as_str(), "local");
+
+        let local_w: Wrapper = serde_json::from_str(r#"{"banScope":"local"}"#).unwrap();
+        assert_eq!(local_w.ban_scope, BanScope::Local);
+
+        let global_w: Wrapper = serde_json::from_str(r#"{"banScope":"global"}"#).unwrap();
+        assert_eq!(global_w.ban_scope, BanScope::Global);
+        assert_eq!(global_w.ban_scope.as_str(), "global");
+
+        assert!(serde_json::from_str::<Wrapper>(r#"{"banScope":"cluster"}"#).is_err());
+        assert!(serde_json::from_str::<Wrapper>(r#"{"banScope":"GLOBAL"}"#).is_err());
     }
 
     #[test]

@@ -24,8 +24,8 @@ use crate::egress::Egress;
 pub use crate::egress::Outbound;
 use crate::geodata::{DomainKind, Geodata};
 use crate::sniff::{Detected, Sniffing};
-use crate::tblocker::RuleAction;
-use crate::webhook::{Webhook, WebhookConfig};
+use crate::tblocker::{BanScope, RuleAction};
+use crate::webhook::{GlobalBan, GlobalBanConfig, Webhook, WebhookConfig};
 use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -179,6 +179,10 @@ pub(crate) struct RuleConfig {
     ip_ban_duration: String,
     #[serde(default)]
     user_ban_duration: String,
+    #[serde(default, rename = "banScope")]
+    pub(crate) ban_scope: BanScope,
+    #[serde(default, rename = "globalBan")]
+    pub(crate) global_ban: Option<GlobalBanConfig>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -629,6 +633,8 @@ struct Rule {
     domains: Domains,
     webhook: Option<Webhook>,
     action: Option<RuleAction>,
+    ban_scope: BanScope,
+    global_ban: Option<GlobalBan>,
     tag: Destination,
 }
 
@@ -694,6 +700,14 @@ impl Rule {
             .collect();
         let users = UsersMatcher::compile(config.user.into())?;
         let webhook = config.webhook.map(Webhook::compile).transpose()?;
+        let global_ban = config.global_ban.map(GlobalBan::compile).transpose()?;
+        let ban_scope = config.ban_scope;
+        if ban_scope == BanScope::Global && webhook.is_none() && global_ban.is_none() {
+            crate::log::warn(
+                "app/tblocker",
+                "routing rule has banScope \"global\" without webhook or globalBan; panel will not be notified",
+            );
+        }
         let action = RuleAction::compile(
             &config.action,
             &config.ip_ban_duration,
@@ -754,7 +768,8 @@ impl Rule {
             && present_mask == 0
             && has_domain_input
             && config.rule_tag.is_empty()
-            && webhook.is_none();
+            && webhook.is_none()
+            && global_ban.is_none();
         let domains = if absorb {
             Domains::compile_with_index(raw_domains, geodata, domain_index.map(|i| (i, rule_idx)))?
         } else {
@@ -785,6 +800,8 @@ impl Rule {
                 domains,
                 webhook,
                 action,
+                ban_scope,
+                global_ban,
                 tag,
             },
             fully_trie_owned,
@@ -1960,6 +1977,10 @@ impl Router {
                 };
                 let tag = self.destination(policy, rule);
                 let action = rule.and_then(|rule| rule.action.clone());
+                let ban_scope = rule.map(|r| r.ban_scope).unwrap_or_default();
+                let ban_duration_sec = action
+                    .as_ref()
+                    .map_or(0, RuleAction::effective_ban_duration_secs);
                 if let Some(webhook) = rule.and_then(|rule| rule.webhook.as_ref()) {
                     webhook.fire(
                         flow,
@@ -1970,7 +1991,14 @@ impl Router {
                         target,
                         route_target,
                         tag.as_ref(),
+                        ban_scope,
+                        ban_duration_sec,
                     );
+                }
+                if ban_scope == BanScope::Global
+                    && let Some(global_ban) = rule.and_then(|rule| rule.global_ban.as_ref())
+                {
+                    global_ban.fire(flow, ban_duration_sec);
                 }
                 let egress = if matches!(rule.map(|r| &r.tag), Some(Destination::Block)) {
                     Arc::new(Egress::Block)
