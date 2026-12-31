@@ -53,6 +53,7 @@ pub struct Outbound {
     pub send_through: Option<IpAddr>,
     #[serde(default)]
     pub mux: Option<MuxSettings>,
+    pub(crate) smux: Option<crate::smux::Settings>,
     #[serde(rename = "targetStrategy", default)]
     pub _target_strategy: Option<String>,
     #[serde(rename = "proxySettings", default)]
@@ -162,6 +163,9 @@ impl Egress {
                 if let Some(mux) = &vless.mux {
                     mux.reset_connections();
                 }
+                if let Some(smux) = &vless.smux {
+                    smux.reset_connections();
+                }
             }
             Self::Hysteria(h) => h.reset_connections(),
             Self::WireGuard(wg) => wg.reset_connections(),
@@ -182,6 +186,9 @@ impl Egress {
                 }
                 if let Some(mux) = &vless.mux {
                     mux.reset_connections();
+                }
+                if let Some(smux) = &vless.smux {
+                    smux.reset_connections();
                 }
             }
             Self::Hysteria(h) => h.on_network_changed(),
@@ -232,6 +239,21 @@ impl Egress {
         let settings = outbound.settings;
         let stream = outbound.stream;
         let mux = outbound.mux;
+        let smux = outbound
+            .smux
+            .map(crate::smux::Settings::compile)
+            .transpose()?
+            .flatten();
+        if smux.is_some() {
+            ensure!(
+                outbound.protocol == "vless",
+                "smux requires a VLESS outbound"
+            );
+            ensure!(
+                !mux.as_ref().is_some_and(|m| m.enabled),
+                "smux conflicts with enabled mux"
+            );
+        }
         if outbound.protocol != "vless" && mux.as_ref().is_some_and(|m| m.enabled) {
             crate::log::warn(
                 "infra/conf",
@@ -307,7 +329,27 @@ impl Egress {
                 Self::Socks(SocksProxy::from_config(server)?.with_stream(stream))
             }
             "vless" => {
-                Self::Vless(VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag))
+                let stream = if smux.is_some() && stream.is_null() {
+                    serde_json::json!({"network":"raw"})
+                } else {
+                    stream
+                };
+                let mut proxy = VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag);
+                if smux.is_some() {
+                    ensure!(
+                        matches!(proxy.transport, Transport::Raw) && proxy.encryption.is_none(),
+                        "smux requires raw VLESS with encryption none"
+                    );
+                    ensure!(
+                        !proxy
+                            .fragment
+                            .as_deref()
+                            .is_some_and(crate::finalmask::Fragment::has_proxy_protocol),
+                        "smux conflicts with finalmask proxy-protocol: a shared carrier cannot preserve each client's source address"
+                    );
+                }
+                proxy.smux = smux;
+                Self::Vless(proxy)
             }
             "shadowsocks" => Self::Shadowsocks(crate::shadowsocks::Remote::parse(settings)?),
             "hysteria" | "hysteria2" => Self::Hysteria(hysteria(settings, stream)?),
@@ -1719,6 +1761,7 @@ pub struct VlessProxy {
     quic: Option<quinn::ClientConfig>,
     udp_mask: crate::udpmask::UdpMask,
     mux: Option<crate::mux::MuxClient>,
+    pub(crate) smux: Option<Arc<crate::smux::Client>>,
     encryption: Option<Arc<crate::vless_enc::ClientInstance>>,
 }
 
@@ -2168,6 +2211,7 @@ impl VlessProxy {
                 .flatten()
                 .map(Arc::new),
             mux,
+            smux: None,
             encryption,
         })
     }
@@ -2228,8 +2272,30 @@ impl VlessProxy {
             host: Host::Name("sp.mux.cool".into()),
             port: 666,
         };
+        self.open_tunnel(router, &mux_target, 3, source).await
+    }
+
+    // Keep the full VLESS/TLS dial future off the pool and relay stacks.
+    pub(crate) fn open_smux_transport<'a>(
+        &'a self,
+        router: &'a Router,
+        source: Option<SocketAddr>,
+    ) -> futures_util::future::BoxFuture<'a, Result<Box<dyn Tunnel>>> {
+        Box::pin(async move {
+            self.open_tunnel(router, &crate::smux::carrier_target(), 1, source)
+                .await
+        })
+    }
+
+    pub(crate) async fn open_tunnel(
+        &self,
+        router: &Router,
+        target: &Target,
+        command: u8,
+        source: Option<SocketAddr>,
+    ) -> Result<Box<dyn Tunnel>> {
         let (stream, header) = self
-            .open_with_source(router, &mux_target, 3, source)
+            .open_with_source(router, target, command, source)
             .await?;
         let hint_sink = router.hint_sink(&self.tag);
         Ok(match stream {
