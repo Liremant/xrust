@@ -634,6 +634,24 @@ XRUST поддерживает нативный **SMUX v1** (sing-mux carrier v0
 }
 ```
 
+##### Быстрое развёртывание Redis одной командой
+
+Для быстрого запуска защищённого Redis (`redis:7-alpine`, отключённый `default`, выделенный ACL-пользователь с доступом только к префиксу `xrust:speed:*` и минимальному набору команд, без записи на диск) используйте скрипт [`deploy/setup-speed-redis.sh`](deploy/setup-speed-redis.sh):
+
+```sh
+sudo ./deploy/setup-speed-redis.sh --bind 10.8.0.1
+```
+
+Или напрямую с GitHub:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/setup-speed-redis.sh -o /tmp/setup-speed-redis.sh && sudo bash /tmp/setup-speed-redis.sh --bind 10.8.0.1; rm -f /tmp/setup-speed-redis.sh
+```
+
+Скрипт сгенерирует случайный пароль, поднимет контейнер через Docker Compose в `/opt/xrust-speed-redis` и выведет готовые логин, пароль, URL подключения и JSON-фрагмент `policy`. Поддерживаются флаги `--bind`, `--port`, `--user`, `--prefix`, `--dir` и `--uninstall` (полное удаление контейнера и каталога).
+
+> **Рекомендация по сети:** для связи нод с Redis рекомендуется использовать **WireGuard** (или частную VPN-сеть / внутреннюю сеть дата-центра) и привязывать Redis к внутреннему IP (например, `--bind 10.8.0.1`). Это обеспечивает более стабильное соединение, меньший джиттер синхронизации и шифрованный транспорт без публикации порта Redis в интернет. Если ноды подключаются к Redis через публичный интернет, используйте TLS (`rediss://...`).
+
 ### Системная статистика и телеметрия
 
 Встроенный gRPC API статистики (`StatsService`, совместимый с Xray-core и Remnanode) усилен и дополнен:
