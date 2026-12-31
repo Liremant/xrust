@@ -21,7 +21,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
-from test_interop import BODY, Origin, XRAY, wait_port
+from test_interop import BODY, Origin, XRAY, datagrams, read_exact, wait_port
 
 LAB = Path("/lab")
 TAG = "rust-test"
@@ -286,42 +286,6 @@ def request_through(port, url, *, ok=True, upload=False, host=None):
     assert (result.returncode == 0 and result.stdout == BODY) if ok else (result.returncode != 0 and not result.stdout), (
         url, result.returncode, len(result.stdout), result.stderr.decode()
     )
-
-
-def read_exact(stream, size):
-    data = b""
-    while len(data) < size:
-        part = stream.recv(size - len(data))
-        if not part:
-            raise RuntimeError("short SOCKS reply")
-        data += part
-    return data
-
-
-def datagrams(port, origin, *, blocked=False, payloads=None):
-    if payloads is None:
-        payload = b"xrust-udp-" + secrets.token_bytes(41)
-        payloads = [payload] * (1 if blocked else 3)
-    with socket.create_connection(("127.0.0.1", port), timeout=3) as control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-        control.sendall(b"\x05\x01\x00")
-        assert read_exact(control, 2) == b"\x05\x00"
-        control.sendall(b"\x05\x03\x00\x01" + b"\x00" * 6)
-        response = read_exact(control, 10)
-        assert response[:4] == b"\x05\x00\x00\x01", response.hex()
-        relay = socket.inet_ntoa(response[4:8]), struct.unpack("!H", response[8:])[0]
-        prefix = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", origin)
-        for index, payload in enumerate(payloads):
-            should_drop = blocked and index == len(payloads) - 1
-            client.settimeout(1.5 if should_drop else 4)
-            client.sendto(prefix + payload, relay)
-            try:
-                result, _ = client.recvfrom(65535)
-            except TimeoutError:
-                if should_drop:
-                    return
-                raise
-            assert not should_drop and result == prefix + payload, result.hex()
-    return sum(map(len, payloads))
 
 
 def check_shadowsocks(kind="shadowsocks"):

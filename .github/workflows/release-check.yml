@@ -1,0 +1,49 @@
+name: Проверка опубликованного XRUST
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  signed-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Скачать опубликованные файлы, не пересобирая XRUST
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $TAG =~ ^v[0-9]+$ ]]
+          name="xrust-$TAG-linux-x86_64"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP" \
+            -p "$name" -p "$name.sha256" -p "$name.sha256.sig"
+      - name: Проверить подпись, имя файла и SHA-256 до запуска
+        working-directory: ${{ runner.temp }}
+        run: |
+          name="xrust-$TAG-linux-x86_64"
+          openssl dgst -sha256 -verify "$GITHUB_WORKSPACE/deploy/xrust-release-pub.pem" \
+            -signature "$name.sha256.sig" "$name.sha256"
+          sha256sum "$name" | cmp - "$name.sha256"
+          chmod +x "$name"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: prototype/abi_tests/go.mod
+          cache-dependency-path: prototype/abi_tests/go.sum
+      - name: Собрать закреплённый эталонный клиент
+        working-directory: prototype/abi_tests
+        run: go build -mod=readonly -o "$RUNNER_TEMP/xray-go" github.com/xtls/xray-core/main
+      - name: Проверить трафик через подписанное ядро
+        timeout-minutes: 5
+        run: |
+          export XRUST="$RUNNER_TEMP/xrust-$TAG-linux-x86_64" XRAY="$RUNNER_TEMP/xray-go"
+          "$XRUST" version
+          python3 -u prototype/test_interop.py --release
+          XRUST_TEST_CANDIDATE="$XRUST" python3 -m unittest discover -s tests -k ReleaseTests -v
