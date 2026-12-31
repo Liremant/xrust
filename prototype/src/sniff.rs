@@ -252,6 +252,26 @@ fn normalize(domain: &str) -> Option<String> {
     .then(|| name.to_ascii_lowercase())
 }
 
+/// BEP 3 uses 20 raw octets for both identifiers, not 20 URL characters.
+/// Reject malformed escapes instead of counting a literal '%' as data.
+fn tracker_id(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    for _ in 0..20 {
+        match bytes.next() {
+            Some(b'%') => {
+                if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                    || !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                {
+                    return false;
+                }
+            }
+            Some(b) if b.is_ascii_graphic() => (),
+            _ => return false,
+        }
+    }
+    bytes.next().is_none()
+}
+
 /// Only whole parameter names in the request target count, not values or headers.
 fn is_http_bittorrent_tracker(request_line: &str) -> bool {
     let mut parts = request_line.split_ascii_whitespace();
@@ -283,11 +303,9 @@ fn is_http_bittorrent_tracker(request_line: &str) -> bool {
         let Some((name, value)) = param.split_once('=') else {
             continue;
         };
-        if !value.is_empty() {
-            let decoded = percent_encoding::percent_decode(name.as_bytes());
-            hash |= decoded.clone().eq(b"info_hash".iter().copied());
-            peer |= decoded.eq(b"peer_id".iter().copied());
-        }
+        let decoded = percent_encoding::percent_decode(name.as_bytes());
+        hash |= decoded.clone().eq(b"info_hash".iter().copied()) && tracker_id(value);
+        peer |= decoded.eq(b"peer_id".iter().copied()) && tracker_id(value);
     }
     hash && (peer
         || path
@@ -792,9 +810,10 @@ mod tests {
             serde_json::json!({"enabled": true, "destOverride": ["http"], "domainsExcluded": ["tracker.test"]}),
         );
         for path in [
-            "/ann?peer_id=x&info_hash=%FF",
-            "/?info%5fhash=x&peer%5Fid=y",
-            "/a/scrape.php?info_hash=x",
+            "/ann?peer_id=-UT2210-012345678901&info_hash=%FF0123456789012345678",
+            "/?info%5fhash=01234567890123456789&peer%5Fid=%00%25%2B01234567890123456",
+            "/a/scrape.php?info_hash=01234567890123456789",
+            "/scrape?info_hash=01234567890123456789&info_hash=abcdefghij0123456789",
         ] {
             let req = format!("GET {path} HTTP/1.1\r\nHost: TRACKER.test:80\r\n\r\n");
             let req = req.as_bytes();
@@ -807,18 +826,28 @@ mod tests {
             assert_eq!(excluded.routing_domain(&hit, None), None);
             assert_eq!(Sniffing::default().routing_domain(&hit, None), None);
         }
+        let id = "01234567890123456789";
         for line in [
-            "POST /announce?info_hash=x&peer_id=y",
-            "GET /announce?info_hash=x",
-            "GET /?previous_info_hash=x&peer_id=y",
-            "GET /?info_hash=x&no_peer_id=y",
-            "GET /?q=info_hash=x&peer_id=y",
-            "GET /?info%zzhash=x&peer_id=y",
-            "GET /?info_hash=x&peer_id=",
-            "GET /scrape/page?info_hash=x",
-            "GET /?info_hash=x&q=/scrape?",
+            format!("POST /announce?info_hash={id}&peer_id={id}"),
+            format!("GET /announce?info_hash={id}"),
+            format!("GET /?previous_info_hash={id}&peer_id={id}"),
+            format!("GET /?info_hash={id}&no_peer_id={id}"),
+            format!("GET /?q=info_hash={id}&peer_id={id}"),
+            format!("GET /?info%zzhash={id}&peer_id={id}"),
+            format!("GET /?info_hash={id}&peer_id="),
+            format!("GET /scrape/page?info_hash={id}"),
+            format!("GET /?info_hash={id}&q=/scrape?"),
+            format!("GET /?info_hash={id}&peer_id=tablet"),
+            format!("GET /?info_hash=short&peer_id={id}"),
+            format!("GET /scrape?info_hash={id}x"),
+            "GET /scrape?info_hash=0123456789012345678".into(),
+            "GET /scrape?info_hash=01234567890123456%zz".into(),
+            "GET /scrape?info_hash=0123456789012345678%".into(),
+            "GET /status?info_hash=help&peer_id=tablet".into(),
+            "GET http://tracker.example.com/announce?info_hash=x&peer_id=y".into(),
+            "GET http://tracker.example.com/Scrape?info_hash=x".into(),
         ] {
-            let req = format!("{line} HTTP/1.1\r\nX-Note: info_hash=x&peer_id=y\r\n\r\n");
+            let req = format!("{line} HTTP/1.1\r\nX-Note: info_hash={id}&peer_id={id}\r\n\r\n");
             assert_eq!(
                 tcp_protocol(req.as_bytes()).unwrap().protocol,
                 "http",
@@ -1224,6 +1253,23 @@ Host: localhost\nfirst_name=John";
     }
 
     #[test]
+    fn web_rtc_and_game_datagrams_are_not_bittorrent() {
+        let sniff = sniffing(serde_json::json!({"enabled": true}));
+        for packet in [
+            // STUN binding request, TURN ChannelData, and RTP with a dynamic payload type.
+            b"\x00\x01\x00\x00\x21\x12\xa4\x42abcdefghijkl".as_slice(),
+            b"\x41\x00\x00\x10\x80\x60\0\x01\0\0\0\0\0\0\0\x01data",
+            b"\x80\x60\0\x01\0\0\0\0\0\0\0\x01audio frame",
+            b"\xff\xff\xff\xffTSource Engine Query\0",
+            b"\xff\xff\xff\xffgetstatus\n",
+            // RakNet unconnected ping starts with the same byte as uTP DATA.
+            b"\x01\0\0\0\0\0\0\0\0\0\xff\xff\0\xfe\xfe\xfe\xfe\xfd\xfd\xfd\xfd\x12\x34\x56\x78abcdefgh",
+        ] {
+            assert!(!sniff.udp_bittorrent(packet), "{packet:?}");
+        }
+    }
+
+    #[test]
     fn udp_discovery_tracker_and_non_torrent_collisions() {
         let sniff = sniffing(serde_json::json!({"enabled": true}));
         let meta = sniffing(serde_json::json!({"enabled": true, "metadataOnly": true}));
@@ -1311,11 +1357,12 @@ Host: localhost\nfirst_name=John";
 
     #[test]
     fn http_tracker_supports_absolute_uri_and_case_insensitive_scrape() {
+        let id = "01234567890123456789";
         for line in [
-            "GET http://tracker.example.com/announce?info_hash=x&peer_id=y",
-            "GET HTTP://tracker.example.com:8080/ann?info_hash=x&peer_id=y",
-            "GET http://tracker.example.com/Scrape?info_hash=x",
-            "GET /SCRAPE.php?info_hash=x",
+            format!("GET http://tracker.example.com/announce?info_hash={id}&peer_id={id}"),
+            format!("GET HTTP://tracker.example.com:8080/ann?info_hash={id}&peer_id={id}"),
+            format!("GET http://tracker.example.com/Scrape?info_hash={id}"),
+            format!("GET /SCRAPE.php?info_hash={id}"),
         ] {
             let req = format!("{line} HTTP/1.1\r\nHost: tracker.example.com\r\n\r\n");
             assert_eq!(

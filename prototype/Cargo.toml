@@ -71,6 +71,13 @@ xcommon = { path = "../crates/xcommon" }
 [target.'cfg(target_env = "musl")'.dependencies]
 tikv-jemallocator = "0.6"
 
+# Keep release assertions/overflow semantics, but avoid whole-program LTO on PRs.
+[profile.ci]
+inherits = "release"
+opt-level = 1
+codegen-units = 16
+lto = "off"
+
 [profile.release]
 codegen-units = 1
 lto = "fat"

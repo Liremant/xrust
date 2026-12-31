@@ -1,9 +1,14 @@
+import functools
 import hashlib
+import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -272,6 +277,141 @@ class AutoUpdateTests(unittest.TestCase):
                 proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(proc.returncode == 0, result == 'detached', proc.stderr)
                 self.assertEqual(self.x.exists(), result != 'detached')
+
+
+@unittest.skipUnless(os.environ.get('XRUST_TEST_CANDIDATE'), 'requires an explicit local candidate')
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.binary = Path(os.environ['XRUST_TEST_CANDIDATE']).resolve(strict=True)
+        self.digest = install.sha256(self.binary)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_candidate_install_and_rollback(self):
+        # Exercise the actual staging and rollback, never a live Docker daemon.
+        project = self.root / 'node'
+        project.mkdir()
+        (project / 'compose.yaml').write_text('services:\n  remnanode:\n    image: remnawave/node:3.4.3\n')
+        target = self.root / 'installed' / self.digest / 'xray'
+        real_run = install.run
+
+        def local_command(args, **kwargs):
+            if args[0] != 'docker':
+                return real_run(args, **kwargs)
+            if args[1:3] == ['compose', 'ps']:
+                return 'fixture'
+            if args[1:3] == ['exec', 'fixture']:
+                if args[-1] == 'version':
+                    return real_run([str(target), 'version'])
+                if 'readlink' in args:
+                    return '/usr/local/bin/xray'
+            raise AssertionError(args)
+
+        with patch.object(install, 'INSTALL_ROOT', self.root / 'installed'), \
+             patch.object(install.os, 'geteuid', return_value=0), \
+             patch.object(install, 'preflight', return_value={'image': 'fixture', 'files': ['compose.yaml']}), \
+             patch.object(install, 'run', side_effect=local_command), \
+             patch.object(install, 'compose_check'), patch.object(install, 'restart'), \
+             patch('builtins.input', side_effect=['УСТАНОВИТЬ', 'ОТКАТ']):
+            install.install(project, self.binary)
+            self.assertEqual(install.sha256(target), self.digest)
+            self.assertIn(str(target), (project / install.OVERRIDE).read_text())
+            install.rollback(project)
+            self.assertFalse((project / install.OVERRIDE).exists())
+            self.assertFalse((project / '.env').exists())
+
+    def test_signed_update_and_selftest_on_loopback(self):
+        deploy = Path(install.__file__).parent / 'deploy'
+        updater = deploy / 'xrust-auto/xrust-updater.sh'
+        data = self.root / 'data'
+        public = self.root / 'public'
+        tag = 'v999'
+        asset = public / tag / f'xrust-{tag}-linux-x86_64'
+        asset.parent.mkdir(parents=True)
+        shutil.copyfile(self.binary, asset)
+        (public / 'releases').mkdir()
+        (public / 'releases/latest').write_text(json.dumps({
+            'tag_name': tag, 'assets': [{'name': asset.name, 'size': asset.stat().st_size}]}))
+        key, pub = self.root / 'fixture.key', self.root / 'fixture.pem'
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-out', key],
+                       check=True, capture_output=True, timeout=20)
+        subprocess.run(['openssl', 'pkey', '-in', key, '-pubout', '-out', pub], check=True, timeout=5)
+        subprocess.run(['sh', deploy / 'sign-xrust-release.sh', '--tag', tag, '--key', key, asset],
+                       env={'PATH': os.environ['PATH'], 'XRUST_RELEASE_PUBLIC_KEY': str(pub)},
+                       check=True, timeout=10)
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=public)
+        server = self.enterContext(http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}'
+        env = {'PATH': os.environ['PATH'], 'HOME': str(self.root), 'XRUST_DIR': str(data),
+               'XRUST_API_BASE': url, 'XRUST_DL_BASE': url, 'XRUST_ONCE': '1',
+               'XRUST_RELEASE_PUBKEY_FILE': str(pub)}
+        subprocess.run(['sh', updater], env=env, check=True, timeout=30)
+        pending = (data / 'state/pending').read_text().strip()
+        self.assertEqual(pending, f'{tag}-{self.digest[:12]}')
+        self.assertEqual(install.sha256(data / 'bin' / pending), self.digest)
+        shutil.copy(os.environ['XRAY'], data / 'stock/xray')
+        subprocess.run(['sh', updater, 'selftest'], env=env, check=True, timeout=45)
+        self.check_wrapper(data, env, pending, url, (public / 'releases/latest').read_bytes())
+
+    def check_wrapper(self, data, env, pending, url, expected):
+        # Exercise the production wrapper, not just its markers. No Docker or live node.
+        wrapper = Path(install.__file__).parent / 'deploy/xrust-auto/xray-wrapper.sh'
+        state = data / 'state'
+        api = f'xtls-test-{self.root.name}'
+        control = 'REMNAWAVE_API_INBOUND'
+        with socket.socket() as reserve:
+            reserve.bind(('127.0.0.1', 0))
+            port = reserve.getsockname()[1]
+        config = self.root / 'trial.json'
+        config.write_text(json.dumps({
+            'stats': {}, 'api': {'tag': 'api', 'services': ['StatsService']},
+            'inbounds': [{'tag': control, 'protocol': 'tunnel', 'listen': '@' + api},
+                         {'protocol': 'socks', 'listen': '127.0.0.1', 'port': port}],
+            'outbounds': [{'protocol': 'freedom'}],
+            'routing': {'rules': [{'inboundTag': [control], 'outboundTag': 'api'}]},
+        }))
+        env = dict(env, XTLS_API_SOCKET_PATH=api, XRUST_PROBE_API='5', XRUST_PROBE_OK='2')
+        for trial in ('promote', 'rollback'):
+            if trial == 'rollback':
+                # Digest-valid but fails preflight on a config accepted by stock Xray.
+                bad = data / 'bin/v1000'
+                bad.write_text('#!/bin/sh\nexit 23\n')
+                bad.chmod(0o755)
+                (data / 'trusted/v1000').write_text(install.sha256(bad) + '\n')
+                (state / 'pending').write_text('v1000\n')
+            with socket.socket() as held, subprocess.Popen(['sh', wrapper, '-config', config], env=env) as proc:
+                try:
+                    deadline = time.monotonic() + 15
+                    while (state / 'pending').exists() or not (state / 'running').exists():
+                        self.assertIsNone(proc.poll(), trial)
+                        self.assertLess(time.monotonic(), deadline, trial)
+                        time.sleep(.05)
+                    self.assertTrue((state / 'good').exists(), (state / 'last-failure').read_text()
+                                    if (state / 'last-failure').exists() else trial)
+                    self.assertEqual((state / 'good').read_text().strip(), pending)
+                    self.assertEqual((state / 'running').read_text().strip(), str(data / 'bin' / pending))
+                    if trial == 'rollback':
+                        self.assertTrue((data / 'bad/v1000').exists())
+                    result = subprocess.run(['curl', '-q', '-fsS', '--retry', '3', '--retry-connrefused',
+                                             '--noproxy', '', '--socks5-hostname', f'127.0.0.1:{port}',
+                                             url + '/releases/latest'], capture_output=True, timeout=12, check=True)
+                    self.assertEqual(result.stdout, expected)
+                    # RemnaNode's s6 kills the wrapper after 3s, even with an active session.
+                    held.settimeout(3)
+                    held.connect(('127.0.0.1', port))
+                    held.sendall(b'\x05\x01\x00')
+                    with held.makefile('rb') as reply:
+                        self.assertEqual(reply.read(2), b'\x05\x00')
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        raise
+            self.assertEqual(proc.returncode, 0)
+            self.assertFalse((state / 'running').exists())
 
 
 if __name__ == '__main__':

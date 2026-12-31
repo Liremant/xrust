@@ -332,7 +332,30 @@ async fn ready_carrier_yields_to_reader_across_multiple_windows() -> Result<()> 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn brief_reader_pause_does_not_truncate_a_full_window() -> Result<()> {
+    let (a, mut b) = tokio::io::duplex(512 * 1024);
+    let (session, queue) = Session::new();
+    let mut stream = session.open(3, &[0, 0])?;
+    b.write_all(&encode(DATA, 3, &[0])).await?;
+    // One frame beyond the 256 KiB window is ready before the reader runs.
+    for i in 0..17 {
+        b.write_all(&encode(DATA, 3, &[i; 16384])).await?;
+    }
+    let (r, w) = tokio::io::split(a);
+    let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut buf = vec![0; 16384];
+    for i in 0..17 {
+        timeout(Duration::from_secs(1), stream.read_exact(&mut buf)).await??;
+        assert!(buf.iter().all(|&b| b == i));
+    }
+    drop(b);
+    assert!(task.await?.is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn overloaded_stream_does_not_block_its_neighbor() -> Result<()> {
     let (a, mut b) = tokio::io::duplex(8192);
     let (session, queue) = Session::new();
@@ -345,7 +368,7 @@ async fn overloaded_stream_does_not_block_its_neighbor() -> Result<()> {
     }
     b.write_all(&encode(DATA, 5, b"\0alive")).await?;
     let mut data = [0; 5];
-    timeout(Duration::from_secs(2), other.read_exact(&mut data)).await??;
+    timeout(Duration::from_millis(200), other.read_exact(&mut data)).await??;
     assert_eq!(&data, b"alive");
     assert!(slow.write_all(b"overflow").await.is_err());
     drop(b);

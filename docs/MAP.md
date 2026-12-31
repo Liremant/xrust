@@ -10,7 +10,7 @@
 | `prototype/proto/`, `build.rs` | gRPC-схемы API (handler/stats/router/log/reload/reflection), генерация через tonic. |
 | `prototype/abi_tests/` | Go-тесты паритета с Xray-core через C ABI (`src/abi.rs`); `go.mod` закрепляет эталонную версию Xray-core. |
 | `prototype/compat/` | Инвентарь совместимости (`inventory.json`) и дифференциальные фикстуры конфигов (`fixtures/`), см. [СОВМЕСТИМОСТЬ.md](СОВМЕСТИМОСТЬ.md). |
-| `prototype/test_*.py` | Интеграционные тесты вне `cargo test`. В CI идёт `test_interop.py --smoke` (Xray-core → XRUST, loopback); тест ноды требует Docker. |
+| `prototype/test_*.py` | Интеграционные тесты вне `cargo test`. В CI идут `test_interop.py` (Xray-core → XRUST, loopback) и в профиле `release` — `test_online.py`. Тест ноды требует Docker. |
 | `prototype/reality-xray.patch` | Справочный патч; CI, установщик и релизная сборка его не применяют. |
 | `crates/xcommon/` | Код, общий с ядром crust: IP-наборы, finalmask, VLESS Encryption, Gecko, QUIC-отпечатки. Свой `[workspace]`; копия в crust сверяется `sync.py --check`. |
 | `fingerprints/` | `profiles.json` и генератор `sync_fingerprints.py` (пишет `crates/xcommon/src/quic_fingerprint.rs`). |

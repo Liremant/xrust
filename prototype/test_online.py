@@ -177,6 +177,11 @@ class Api:
     def online(self):
         return sorted(self.call("statsgetallonlineusers").get("users", []))
 
+    def bulk(self, *args):
+        reply = self.call("statsonlineiplist", "-all", *args)
+        assert "error" not in reply, reply
+        return reply.get("users", [])
+
 
 def until(check, expected, seconds=8):
     deadline = time.monotonic() + seconds
@@ -222,7 +227,7 @@ def run(core):
             assert sorted(api.ips("alice")) == ["198.51.100.7", "[2001:db8::7]"], api.ips("alice")
             assert all(abs(int(seen) - time.time()) < 60 for seen in api.ips("alice").values())
             assert api.online() == ["user>>>alice>>>online"], api.online()
-            users = api.call("statsonlineiplist", "-all", "-include-traffic")["users"]
+            users = api.bulk("-include-traffic")
             assert [u["email"] for u in users] == ["alice"], users
             assert int(users[0]["traffic"]["uplink"]) > 0, users
             print(f"PASS {core}: two addresses, 105 sessions, list formats")
@@ -238,8 +243,16 @@ def run(core):
                 conn.close()
             until(lambda: api.count("alice"), gone)
             assert api.online() == []
-            # Offline users are absent from the bulk answer, their counters untouched.
-            assert api.call("statsonlineiplist", "-all", "-include-traffic").get("users", []) == []
+            assert api.bulk() == []
+            # Unlike Xray 26.11.9, XRUST retains unread traffic for the next panel poll.
+            if core == "xrust":
+                (offline,) = api.bulk("-include-traffic")
+                assert offline["email"] == "alice" and not offline.get("ips"), offline
+                for direction in ("uplink", "downlink"):
+                    before = int(users[0]["traffic"][direction])
+                    assert int(offline["traffic"][direction]) >= before > 0, offline
+                assert api.bulk("-include-traffic", "-reset") == [offline]
+            assert api.bulk("-include-traffic") == []
             print(f"PASS {core}: refcounted release on close")
 
             # A client that dies takes its sessions with it.

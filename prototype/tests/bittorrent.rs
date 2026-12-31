@@ -95,7 +95,7 @@ async fn run() {
     relay.read_exact(&mut buffer[..n]).await.unwrap();
     assert_eq!(&buffer[..n], dns);
 
-    let normal = b"GET /announce?info_hash=help HTTP/1.1\r\nHost: local.test\r\n\r\n";
+    let normal = b"GET /status?info_hash=help&peer_id=tablet HTTP/1.1\r\nHost: local.test\r\n\r\n";
     let mut live = vless(port, user, 1, tcp).await;
     live.write_all(normal).await.unwrap();
     let (mut accepted, _) = origin.accept().await.unwrap();
@@ -106,7 +106,7 @@ async fn run() {
     assert_eq!(&buffer[..normal.len()], normal);
     let mut blocked = vless(port, user, 1, tcp).await;
     blocked
-        .write_all(b"GET /ann?info%5Fhash=x&peer_id=y HTTP/1.1\r\nHost: local.test\r\n\r\n")
+        .write_all(b"GET /ann?info%5Fhash=%000123456789012345678&peer_id=-UT2210-012345678901 HTTP/1.1\r\nHost: local.test\r\n\r\n")
         .await
         .unwrap();
     assert_eq!(
