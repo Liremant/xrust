@@ -1456,7 +1456,7 @@ mod sender_tests {
         let socket = Arc::new(socket);
         let traffic = Arc::new(Traffic::default());
         let meter = Meter::new(
-            traffic,
+            Arc::clone(&traffic),
             "in",
             Some("direct"),
             "udp@test",
@@ -1479,11 +1479,37 @@ mod sender_tests {
         // itself is still healthy and handled by the relay.
         direct.forget(Some(&target));
         assert!(direct.route.lock().unwrap().is_none());
+        let outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            None,
+            None,
+        )
+        .unwrap();
+        let backend = Backend::Native(router);
+        let sniffing = Sniffing::default();
+        let ctx = ContextInfo {
+            backend: &backend,
+            traffic,
+            flow: Flow {
+                inbound: "in",
+                email: "udp@test",
+                id: uuid::Uuid::nil(),
+                route: 0,
+                peer: "127.0.0.1:0".parse().unwrap(),
+                listener: "127.0.0.1:0".parse().unwrap(),
+            },
+            sniffing: &sniffing,
+        };
         let sent = send_routed(
             Packet {
                 target: target.clone(),
                 data: b"bt".to_vec(),
             },
+            &ctx,
             &mut sockets,
             &mut torrent_sockets,
             Some(&direct),

@@ -3558,16 +3558,15 @@ mod relay_tests {
 
     #[test]
     fn legacy_udp_seal_rejects_oversized_payload_without_panic() {
-        let client = Client::new(
+        let client = Client::with_cipher(
             Uuid::nil(),
             "oversized".into(),
-            0,
+            "secret-pass".into(),
             Cipher::Aes256Gcm,
-            "secret-pass",
         )
         .unwrap();
         let salt = [0x42u8; SALT_SIZE];
-        let target = Target::new(Host::Ip(Ipv4Addr::new(1, 1, 1, 1).into()), 53);
+        let target = Target::socket(SocketAddr::new(Ipv4Addr::new(1, 1, 1, 1).into(), 53));
         let oversized = Packet {
             target: target.clone(),
             data: vec![0u8; MAX_UDP_PACKET],

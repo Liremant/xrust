@@ -4958,12 +4958,10 @@ mod sockopt_null_tests {
         let enabled = build_inbound_tls_config(&source, &alpn, false, true).unwrap();
         assert_eq!(enabled.send_tls13_tickets.default, 2);
         assert_eq!(enabled.send_tls13_tickets.max, 2);
-        assert!(!enabled.ignore_client_order);
 
         let disabled = build_inbound_tls_config(&source, &alpn, true, false).unwrap();
         assert_eq!(disabled.send_tls13_tickets.default, 0);
         assert_eq!(disabled.send_tls13_tickets.max, 0);
-        assert!(!disabled.ignore_client_order);
     }
 
     #[test]

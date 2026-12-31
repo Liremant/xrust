@@ -3591,7 +3591,7 @@ mod tests {
     #[test]
     fn routing_user_level_matching_and_validation() {
         let mut geodata = Geodata::default();
-        let make_rule = |val: serde_json::Value| -> Result<Rule> {
+        let mut make_rule = |val: serde_json::Value| -> Result<Rule> {
             let cfg: RuleConfig = serde_json::from_value(json!({
                 "type": "field",
                 "userLevel": val,
