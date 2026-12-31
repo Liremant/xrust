@@ -4,6 +4,24 @@
 
 Карта репозитория, сборка и тесты: [docs/MAP.md](docs/MAP.md).
 
+## Оглавление
+
+- [Что добавлено сверх Xray-core](#что-добавлено-сверх-xray-core)
+  - [Производительность и оптимизации](#производительность-и-оптимизации)
+  - [Отпечатки TLS / REALITY (`fingerprint`)](#отпечатки-tls--reality-fingerprint)
+  - [Мультисертификатный TLS и выбор по SNI](#мультисертификатный-tls-и-выбор-по-sni)
+  - [Усиление TLS и REALITY](#усиление-tls-и-reality)
+  - [Требование постквантового ML-KEM-768 (`realitySettings.requireMlkem`)](#требование-постквантового-ml-kem-768-realitysettingsrequiremlkem)
+  - [Совместимость с Xray-core v26.12.22 и v26.12.31](#совместимость-с-xray-core-v261222-и-v261231)
+  - [Встроенный Torrent Blocker (`tblocker`, `local` и `global`)](#встроенный-torrent-blocker-tblocker-local-и-global)
+  - [Ограничение скорости (`speedLimit`, `local` и `global` через Redis)](#ограничение-скорости-speedlimit-local-и-global-через-redis)
+  - [Системная статистика и телеметрия](#системная-статистика-и-телеметрия)
+  - [Логирование по инбаундам (`log.inbounds[]`)](#логирование-по-инбаундам-loginbounds)
+- [Патч панели Remnawave](#патч-панели-remnawave)
+- [Сборка](#сборка)
+- [Запуск](#запуск)
+- [Лицензия](#лицензия)
+
 ## Что добавлено сверх Xray-core
 
 ### Производительность и оптимизации
@@ -37,6 +55,109 @@
 | `ios14`, `helloios_14`, `ios_14`, `ios13`, `helloios_13`, `xray_ios` | iOS 14 | Нет |
 | `edge85`, `helloedge_85`, `edge_85`, `edge106`, `helloedge_106`, `edge_106`, `xray_edge`, `360`, `360_11`, `hello360_11_0`, `xray_360`, `qq`, `qq11`, `helloqq_11_1`, `xray_qq` | Edge 85 / 106 / 360 / QQ | Нет |
 
+### Мультисертификатный TLS и выбор по SNI
+
+В `streamSettings.tlsSettings.certificates` поддерживается массив из нескольких сертификатов (для TCP/TLS, XHTTP, gRPC, WebSocket, QUIC / Hysteria 2):
+
+- **Выбор сертификата по SNI:** ядро парсит DNS-имена (SAN, включая wildcard вида `*.example.com`) из всех переданных сертификатов и отдаёт клиенту сертификат, совпадающий с присланным SNI.
+- **`rejectUnknownSni`:**
+  - `true` — TLS-рукопожатие отклоняется, если клиент не прислал SNI или SNI не совпал ни с одним сертификатом;
+  - `false` (по умолчанию) — если SNI не совпал, отдаётся первый сертификат из массива `certificates`.
+- **Горячая перезагрузка (hot-reload):** все пары `certificateFile` + `keyFile`, у которых не выставлен `"oneTimeLoading": true`, отслеживаются на диске и автоматически перечитываются при обновлении сертификатов (например, Certbot / acme.sh) без перезапуска процесса и без обрыва активных соединений.
+
+```json
+{
+  "inbounds": [
+    {
+      "tag": "vless-tls-multi",
+      "listen": "0.0.0.0",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          { "id": "11111111-1111-1111-1111-111111111111", "email": "alice@example.com" }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": ["h2", "http/1.1"],
+          "rejectUnknownSni": true,
+          "enableSessionResumption": true,
+          "certificates": [
+            {
+              "certificateFile": "/etc/ssl/example.com/fullchain.pem",
+              "keyFile": "/etc/ssl/example.com/privkey.pem",
+              "oneTimeLoading": false
+            },
+            {
+              "certificateFile": "/etc/ssl/alt.example.net/fullchain.pem",
+              "keyFile": "/etc/ssl/alt.example.net/privkey.pem",
+              "oneTimeLoading": false
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
+```
+
+### Усиление TLS и REALITY
+
+Ядро содержит набор защитных и мимикрирующих механизмов для TLS и REALITY:
+
+- **TLS 1.3 `enableSessionResumption`:** при `true` сервер выдаёт **2 session ticket'а** (поведение как у nginx); при `false` (по умолчанию) тикеты и серверное хранилище сессий полностью отключены.
+- **Порядок выбора шифров:** сервер уважает порядок шифронаборов клиента (`ignore_client_order = false`), как реальные веб-серверы (nginx), вместо навязывания одного жёстко заданного шифра.
+- **Размер записей TLS и HTTP/2-мимикрия:** используются стандартные 16 КиБ TLS-записи; при не-h2 или простоях/пробах на HTTP/2-транспорте отправляется корректный `GOAWAY` с тайм-аутами простоя.
+- **Точное сопоставление `fallback.name`:** при маршрутизации fallback-трафика выполняется точная проверка имени хоста (`fallback.name`) по SNI.
+- **REALITY `ReplayCache` и `maxTimeDiff`:** встроенный кэш повторов (`ReplayCache`) отсекает повторно воспроизведённые `ClientHello`, а `maxTimeDiff` ограничивает допустимое расхождение времени клиента и сервера (в миллисекундах); невалидные клиенты прозрачно уходят на `dest`/`target`.
+- **Пиннинг сертификатов:** для исходящих TLS/QUIC-соединений поддерживаются `pinnedPeerCertSha256` и `verifyPeerCertByName`.
+
+```json
+{
+  "inbounds": [
+    {
+      "tag": "vless-reality-hardened",
+      "listen": "0.0.0.0",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "11111111-1111-1111-1111-111111111111",
+            "flow": "xtls-rprx-vision",
+            "email": "alice@example.com"
+          }
+        ],
+        "decryption": "none",
+        "fallbacks": [
+          {
+            "name": "www.example.com",
+            "alpn": "h2",
+            "dest": "127.0.0.1:8443"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "dest": "www.example.com:443",
+          "serverNames": ["www.example.com"],
+          "privateKey": "<REALITY_PRIVATE_KEY>",
+          "shortIds": ["0123456789abcdef"],
+          "maxTimeDiff": 60000,
+          "requireMlkem": true
+        }
+      }
+    }
+  ]
+}
+```
+
 ### Требование постквантового ML-KEM-768 (`realitySettings.requireMlkem`)
 
 Булева настройка `requireMlkem` (по умолчанию `false`) внутри `streamSettings.realitySettings` (поддерживается и на сервере, и на клиенте):
@@ -58,12 +179,324 @@
 }
 ```
 
-### Встроенный `tblocker` (`routing.rules[]`)
+### Совместимость с Xray-core v26.12.22 и v26.12.31
 
-В любое правило маршрутизации можно добавить блокировку и временный бан:
+В XRUST перенесены актуальные изменения формата конфигурации и протоколов Xray-core v26.12.22 и v26.12.31:
 
-- `action` — `blockTraffic`, `banIP`, `banUser` (массивом или строкой через запятую).
-- `ipBanDuration` / `userBanDuration` — длительность бана (`s`, `m`, `h`, `d`, например `"1h30m"`; по умолчанию `"30m"`).
+#### 1. `freedom` outbound `firewall` с `reply` (замена `finalRules` и `blackhole`/`block`)
+
+В outbound `freedom` добавлено поле `firewall` (заменяет устаревшее `finalRules`, которое пока сохраняется для совместимости с предупреждением в лог). В каждом правиле можно указать `reply`:
+
+- `{"type": "none"}` — тихий сброс соединения (по умолчанию);
+- `{"type": "http"}` — вернуть HTTP `403 Forbidden`;
+- `{"type": "custom", "customResponseData": "<base64>"}` — отправить произвольный байтовый ответ (в Base64) перед закрытием.
+
+Устаревшие outbound-протоколы `blackhole` и `block` по-прежнему компилируются и работают, но выводят предупреждение в стиле Xray с рекомендацией перейти на `freedom` + `firewall`.
+
+```json
+{
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {
+        "targetStrategy": "AsIs",
+        "firewall": [
+          {
+            "action": "block",
+            "domain": ["geosite:category-ads-all"],
+            "reply": { "type": "http" }
+          },
+          {
+            "action": "block",
+            "ip": ["geoip:private"],
+            "port": "25,465,587",
+            "network": "tcp",
+            "reply": {
+              "type": "custom",
+              "customResponseData": "NTUwIEJsb2NrZWQNCg=="
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+#### 2. Плоские `settings` у исходящих `vless`, `shadowsocks`, `socks`, `http`
+
+Поддерживается новый плоский формат `settings` без массивов `vnext` / `servers`. Старый формат (`vnext` у VLESS и `servers` у Shadowsocks/SOCKS/HTTP) по-прежнему работает и выводит предупреждение о депрекации в лог.
+
+```json
+{
+  "outbounds": [
+    {
+      "tag": "vless-flat",
+      "protocol": "vless",
+      "settings": {
+        "address": "proxy.example.com",
+        "port": 443,
+        "id": "11111111-1111-1111-1111-111111111111",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "www.example.com",
+          "fingerprint": "chrome",
+          "publicKey": "<REALITY_PUBLIC_KEY>",
+          "shortId": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "tag": "ss-flat",
+      "protocol": "shadowsocks",
+      "settings": {
+        "address": "ss.example.com",
+        "port": 8388,
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "<BASE64_KEY>"
+      }
+    },
+    {
+      "tag": "socks-flat",
+      "protocol": "socks",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 1080,
+        "user": "alice",
+        "pass": "secret"
+      }
+    },
+    {
+      "tag": "http-flat",
+      "protocol": "http",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 8080,
+        "user": "alice",
+        "pass": "secret"
+      }
+    }
+  ]
+}
+```
+
+#### 3. VLESS `settings.multiplex` и расширенный `mux`
+
+В плоском (и `vnext`) `vless`-outbound можно задать `settings.multiplex` (а также использовать те же поля в `outbound.mux`):
+
+| Поле | Описание |
+| --- | --- |
+| `enabled` | Включить мультиплексирование (в `settings.multiplex` по умолчанию `true`) |
+| `maxInnerConns` (алиас `concurrency`) | Максимум внутренних TCP-потоков на один carrier |
+| `xudpMaxInnerConns` (алиас `xudpConcurrency`) | Максимум XUDP-потоков |
+| `xudpProxyUDP443` | Политика для UDP/443 (`"reject"`, `"allow"`, `"skip"`) |
+| `maxReuseTimes` | Максимум переиспользований TCP carrier |
+| `xudpMaxReuseTimes` | Максимум переиспользований XUDP carrier |
+
+```json
+{
+  "outbounds": [
+    {
+      "tag": "vless-mux",
+      "protocol": "vless",
+      "settings": {
+        "address": "proxy.example.com",
+        "port": 443,
+        "id": "11111111-1111-1111-1111-111111111111",
+        "encryption": "none",
+        "multiplex": {
+          "enabled": true,
+          "maxInnerConns": 8,
+          "xudpMaxInnerConns": 16,
+          "xudpProxyUDP443": "reject",
+          "maxReuseTimes": 64,
+          "xudpMaxReuseTimes": 128
+        }
+      }
+    }
+  ]
+}
+```
+
+#### 4. Маршрутизация `userLevel` и суффикс VLESS UUID `:xxxx` (`vlessRoute`)
+
+- В `routing.rules[]` поддерживается поле `userLevel` — число или строка с диапазонами (например, `"1,3-5"`). Значение `0` работает как wildcard.
+- В VLESS-клиенте можно добавить суффикс `:xxxx` (4 hex-цифры, например `11111111-1111-1111-1111-111111111111:01ab`) к UUID — ядро автоматически извлекает `vlessRoute` (16-битное число) и передаёт его в маршрутизатор для правил с `vlessRoute`.
+
+```json
+{
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "userLevel": "1,3-5",
+        "outboundTag": "premium-egress"
+      },
+      {
+        "type": "field",
+        "vlessRoute": "427",
+        "outboundTag": "special-egress"
+      }
+    ]
+  }
+}
+```
+
+#### 5. DNS-схемы `udp://` и `udp+local://`
+
+В секции `dns.servers[]` поддерживаются явные схемы `udp://` и `udp+local://` (порт по умолчанию `53`, можно указать порт в адресе или отдельным полем `port`):
+
+```json
+{
+  "dns": {
+    "servers": [
+      "udp://1.1.1.1",
+      "udp+local://8.8.8.8",
+      "udp://9.9.9.9:5353",
+      {
+        "address": "udp+local://1.0.0.1",
+        "port": 5300
+      }
+    ]
+  }
+}
+```
+
+#### 6. Нативный SMUX v1 поверх VLESS (TCP и UDP)
+
+XRUST поддерживает нативный **SMUX v1** (sing-mux carrier v0/v1) поверх VLESS для TCP и UDP — без Mux.Cool. Настраивается блоком `smux` у VLESS outbound:
+
+| Поле | Описание |
+| --- | --- |
+| `enabled` | Включить SMUX v1 (`true`/`false`) |
+| `protocol` | Протокол мультиплексора (`"smux"` или `""`) |
+| `padding` | Включить паддинг фреймов (`true`/`false`) |
+| `onlyTcp` | Мультиплексировать только TCP, не отправляя UDP в SMUX (`true`/`false`) |
+| `maxConnections` | Максимум carrier-соединений в пуле (до `8`) |
+| `minStreams` | Минимум потоков перед открытием нового carrier |
+| `maxStreams` | Максимум потоков на один carrier |
+| `logicalHalfClose` | Режим логического half-close (`"off"` или `""`) |
+
+```json
+{
+  "outbounds": [
+    {
+      "tag": "vless-smux",
+      "protocol": "vless",
+      "settings": {
+        "address": "proxy.example.com",
+        "port": 443,
+        "id": "11111111-1111-1111-1111-111111111111",
+        "encryption": "none"
+      },
+      "smux": {
+        "enabled": true,
+        "protocol": "smux",
+        "padding": true,
+        "onlyTcp": false,
+        "maxConnections": 4,
+        "minStreams": 4,
+        "maxStreams": 32,
+        "logicalHalfClose": "off"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "www.example.com",
+          "fingerprint": "chrome",
+          "publicKey": "<REALITY_PUBLIC_KEY>",
+          "shortId": "0123456789abcdef"
+        }
+      }
+    }
+  ]
+}
+```
+
+### Встроенный Torrent Blocker (`tblocker`, `local` и `global`)
+
+В любое правило маршрутизации `routing.rules[]` можно добавить блокировку торрент-трафика, временный бан и отправку уведомлений:
+
+- `action` — список действий (массив или строка через запятую):
+  - `blockTraffic` — немедленно оборвать текущее соединение/датаграмму;
+  - `banUser` — временно заблокировать пользователя (по `email` или UUID);
+  - `banIP` — временно заблокировать исходный IP клиента.
+- `userBanDuration` / `ipBanDuration` — длительность бана (`s`, `m`, `h`, `d`, например `"1h30m"`; по умолчанию `"30m"`).
+- `banScope` — область действия бана:
+  - `"local"` (по умолчанию) — бан действует только в памяти текущей ноды;
+  - `"global"` — помимо локальной обработки (если включена) ядро отправляет глобальный бан через `globalBan` HTTP/HTTPS-хук и передаёт `"banScope": "global"` + `"banDurationSec"` в `webhook`.
+- `webhook` — отправка отчётов в локальный/панельный коллектор (например, Remnanode → Torrent Blocker в панели Remnawave): `url`, `deduplication` (в секундах).
+- `globalBan` — настраиваемый HTTP/HTTPS-хук для интеграции с внешней панелью или API блокировки пользователей на всех нодах:
+  - `url` — URL (HTTP или HTTPS); поддерживает плейсхолдеры `{email}`, `{uuid}`, `{ip}`, `{duration}` (URL-экранируются);
+  - `token` — Bearer-токен (передаётся в заголовке `Authorization: Bearer <token>`);
+  - `method` — HTTP-метод: `"POST"` (по умолчанию), `"PUT"` или `"PATCH"`;
+  - `headers` — произвольные HTTP-заголовки (`{"X-Custom": "value"}`);
+  - `body` — шаблон тела запроса с плейсхолдерами `{email}`, `{uuid}`, `{ip}`, `{duration}` (безопасно JSON-экранируются); если не задан, отправляется стандартный JSON с полями `email`, `uuid`, `ip`, `banScope`, `banDurationSec`, `reason`, `ts`;
+  - `deduplication` — окно дедупликации повторных срабатываний в секундах.
+
+#### Как работает нативное распознавание `bittorrent`
+
+Для автоматического распознавания `bittorrent` в нативном маршрутизаторе включите на входе `"sniffing": {"enabled": true}`. С `metadataOnly: true` содержимое не проверяется. `bittorrent` — условие правила, не значение `destOverride`.
+
+- **TCP:** начало рукопожатия BitTorrent (`\x13BitTorrent protocol`) или открытый HTTP GET к трекеру (`info_hash` вместе с `peer_id`, для `scrape` достаточно `info_hash`). Имена параметров проверяются после URL-декодирования. `destOverride: ["http"]` использует `Host` и для такого запроса; `routeOnly` и исключения сохраняются.
+- **UDP:** µTP v1 SYN или DATA с началом рукопожатия, DHT/KRPC, connect UDP-трекера и локальное обнаружение `BT-SEARCH`. Датаграммы не склеиваются. Уже открытый маршрут к той же цели повторно не классифицируется.
+
+Проверяется видимое начало трафика, а не содержимое HTTPS или зашифрованного обмена пиров. Обнаружение соседей и запрос DHT не доказывают скачивание. Все совпадения запускают действия выбранного правила: начните с `blockTraffic` без банов, особенно если клиенты делят один IP за NAT.
+
+#### Пример 1: локальный режим (`banScope: "local"`) + отчёт в Remnanode (`webhook`)
+
+```json
+{
+  "inbounds": [
+    {
+      "tag": "vless-in",
+      "listen": "0.0.0.0",
+      "port": 443,
+      "protocol": "vless",
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"]
+      },
+      "settings": {
+        "clients": [
+          { "id": "11111111-1111-1111-1111-111111111111", "email": "alice@example.com" }
+        ],
+        "decryption": "none"
+      }
+    }
+  ],
+  "outbounds": [
+    { "tag": "direct", "protocol": "freedom" },
+    { "tag": "TORRENT", "protocol": "freedom", "settings": { "firewall": [{ "action": "block" }] } }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "protocol": ["bittorrent"],
+        "outboundTag": "TORRENT",
+        "action": ["blockTraffic", "banUser", "banIP"],
+        "userBanDuration": "2h",
+        "ipBanDuration": "30m",
+        "banScope": "local",
+        "webhook": {
+          "url": "http://127.0.0.1:61750/tblocker",
+          "deduplication": 60
+        }
+      }
+    ]
+  }
+}
+```
+
+#### Пример 2: глобальный режим (`banScope: "global"`) с `globalBan` HTTPS-хуком
 
 ```json
 {
@@ -73,23 +506,26 @@
         "type": "field",
         "protocol": ["bittorrent"],
         "outboundTag": "TORRENT",
-        "action": "blockTraffic,banIP,banUser",
-        "ipBanDuration": "30m",
-        "userBanDuration": "2h"
+        "action": ["blockTraffic", "banUser"],
+        "userBanDuration": "1h",
+        "banScope": "global",
+        "globalBan": {
+          "url": "https://panel.example.com/api/internal/torrent-ban/{uuid}",
+          "method": "POST",
+          "token": "YOUR_SECRET_BEARER_TOKEN",
+          "headers": {
+            "X-Node-Name": "de-fra-01"
+          },
+          "body": "{\"email\":\"{email}\",\"uuid\":\"{uuid}\",\"ip\":\"{ip}\",\"durationSec\":{duration}}",
+          "deduplication": 120
+        }
       }
     ]
   }
 }
 ```
 
-Для автоматического распознавания `bittorrent` в нативном маршрутизаторе включите на входе `"sniffing": {"enabled": true}`. С `metadataOnly: true` содержимое не проверяется. `bittorrent` — условие правила, не значение `destOverride`. В примере `TORRENT` должен быть тегом существующего выхода.
-
-- TCP: начало рукопожатия BitTorrent или открытый HTTP GET к трекеру (`info_hash` вместе с `peer_id`, для `scrape` достаточно `info_hash`). Имена параметров проверяются после URL-декодирования. `destOverride: ["http"]` использует Host и для такого запроса; `routeOnly` и исключения сохраняются.
-- UDP: µTP v1 SYN или DATA с началом рукопожатия, DHT/KRPC, connect UDP-трекера и локальное обнаружение `BT-SEARCH`. Датаграммы не склеиваются. Уже открытый маршрут к той же цели повторно не классифицируется.
-
-Проверяется видимое начало трафика, а не содержимое HTTPS или зашифрованного обмена пиров. Обнаружение соседей и запрос DHT не доказывают скачивание. Все совпадения запускают действия выбранного правила: начните с `blockTraffic` без банов, особенно если клиенты делят один IP за NAT.
-
-### Ограничение скорости на пользователя (`speedLimit`)
+### Ограничение скорости (`speedLimit`, `local` и `global` через Redis)
 
 Лимит общий на все TCP- и UDP-соединения одного пользователя (по `email`, без него по UUID). Скачивание и отдача считаются раздельно: `"50Mbit"` даёт до 50 Мбит/с в каждую сторону.
 
@@ -99,10 +535,16 @@
 | `uplinkSpeedLimit` | отдачу (от клиента), перекрывает `speedLimit` |
 | `downlinkSpeedLimit` | скачивание (к клиенту), перекрывает `speedLimit` |
 | `speedBurst` | объём, который можно передать рывком сверх темпа (`"2MB"`, `"4MiB"`); по умолчанию 1/10 секунды трафика, от 16 КиБ до 4 МиБ |
+| `speedScope` | `"local"` (по умолчанию — лимит действует отдельно на каждой ноде) или `"global"` (единый лимит пользователя на весь кластер нод через Redis) |
+| `speedRedis` | Настройки подключения к Redis при `speedScope: "global"` |
 
 Единицы скорости: `Kbit`, `Mbit`, `Gbit` (или `Kbps`, `Mbps`, `Gbps`) — это биты; `KB/s`, `MB/s`, `MiB/s` — байты (регистр важен). `"0"` — без лимита. Число без единицы — ошибка конфига.
 
-#### Remnawave: один лимит на всех
+Приоритет правил: **поля клиента → его уровень (`policy.levels.<level>`) → уровень `0` (`policy.levels."0"`) → общий `policy.speedLimit`** (действует, только если у уровня `0` лимита нет). Уровень без лимита наследует лимит по умолчанию, поэтому снять ограничение с отдельного пользователя можно только через `"speedLimit": "0"` у самого клиента.
+
+На Linux для Vision и прямого TCP лимит работает поверх `splice(2)` (без копирования данных через процесс); на XHTTP, gRPC, WebSocket и Hysteria 2 `splice` не применяется независимо от лимита.
+
+#### Remnawave: один лимит на всех (`local`)
 
 Задайте лимит в профиле конфигурации, **только в `policy.levels."0"`**:
 
@@ -122,7 +564,7 @@
 
 Чтобы редактор панели не ругался на эти поля, поставьте [патч панели](#патч-панели-remnawave).
 
-#### Standalone: разные лимиты
+#### Standalone: разные лимиты (`local`)
 
 Уровни задаются в `policy.levels`, личный лимит — прямо у VLESS-клиента (фрагмент конфига):
 
@@ -131,7 +573,11 @@
   "policy": {
     "levels": {
       "0": { "speedLimit": "50Mbit" },
-      "1": { "downlinkSpeedLimit": "300Mbit", "uplinkSpeedLimit": "100Mbit" }
+      "1": {
+        "downlinkSpeedLimit": "300Mbit",
+        "uplinkSpeedLimit": "100Mbit",
+        "speedBurst": "4MiB"
+      }
     }
   },
   "inbounds": [
@@ -149,9 +595,73 @@
 }
 ```
 
-Приоритет: поля клиента → его уровень → уровень `0` → общий `policy.speedLimit` (действует, только если у уровня `0` лимита нет). Уровень без лимита наследует лимит по умолчанию, поэтому снять ограничение с отдельного пользователя можно только через `"speedLimit": "0"` у самого клиента.
+#### Распределённый лимит на кластер нод (`speedScope: "global"` + Redis)
 
-На Linux для Vision и прямого TCP лимит работает поверх `splice(2)` (без копирования данных через процесс); на XHTTP, gRPC, WebSocket и Hysteria 2 `splice` не применяется независимо от лимита.
+При `"speedScope": "global"` несколько нод XRUST делят общий лимит пользователя через Redis (поддерживаются `redis://` и TLS `rediss://` с ACL `username:password` и выбором номера БД):
+
+- **Пропорциональное распределение по спросу:** каждая нода раз в `syncIntervalMs` публикует текущий спрос (фактический трафик пользователя на этой ноде) и получает долю от общего лимита пропорционально реальной нагрузке — если пользователь качает только с одной ноды, он получает 100% своего лимита; если с двух одновременно, квота делится пропорционально спросу (с минимальным порогом 16 КиБ/с, чтобы не «задушить» новое соединение).
+- **Fail-safe поведение:** при потере связи с Redis или таймауте I/O (2 секунды) соединения не рвутся — нода автоматически откатывается на локальный лимит и продолжает попытки переподключения в фоне с ограничением частоты предупреждений в лог (раз в 30 секунд).
+
+Параметры `policy.speedRedis`:
+
+| Поле | Описание | По умолчанию |
+| --- | --- | --- |
+| `url` | Адрес Redis (`redis://[user:pass@]host[:port][/db]` или `rediss://...`) | обязательное |
+| `nodeId` | Уникальный идентификатор ноды в кластере | hostname / случайный ID |
+| `keyPrefix` | Префикс ключей в Redis | `"xrust:speed:"` |
+| `syncIntervalMs` | Интервал синхронизации в мс (ограничен диапазоном `250..10000`) | `1000` |
+| `ttlSec` | TTL ключей ноды в Redis в секундах (минимум `1`) | `max(4, ceil(3 * syncIntervalMs / 1000))` |
+
+```json
+{
+  "policy": {
+    "speedScope": "global",
+    "speedRedis": {
+      "url": "rediss://xrust:secret@redis.internal.example.com:6379/0",
+      "nodeId": "eu-nl-01",
+      "keyPrefix": "xrust:speed:",
+      "syncIntervalMs": 1000,
+      "ttlSec": 4
+    },
+    "levels": {
+      "0": {
+        "downlinkSpeedLimit": "200Mbit",
+        "uplinkSpeedLimit": "100Mbit",
+        "speedBurst": "2MiB"
+      }
+    }
+  }
+}
+```
+
+### Системная статистика и телеметрия
+
+Встроенный gRPC API статистики (`StatsService`, совместимый с Xray-core и Remnanode) усилен и дополнен:
+
+- **`GetSysStats`:** возвращает актуальные системные метрики процесса — `Alloc` / RSS, использование Swap и количество потоков ОС (`NumGoroutine` / Threads) на Linux.
+- **`statsUserOnline`:** строго соблюдается настройка `policy.levels.<level>.statsUserOnline` — подсчёт онлайн-соединений пользователя ведётся только для уровней с включённым флагом.
+- **Поуровневый учёт трафика (per-level metering):** счётчики `statsUserUplink` и `statsUserDownlink` корректно применяются с учётом уровня пользователя во всех поддерживаемых протоколах — **VLESS**, **Hysteria 2** и **Shadowsocks**.
+
+```json
+{
+  "stats": {},
+  "policy": {
+    "levels": {
+      "0": {
+        "statsUserUplink": true,
+        "statsUserDownlink": true,
+        "statsUserOnline": true
+      }
+    },
+    "system": {
+      "statsInboundUplink": true,
+      "statsInboundDownlink": true,
+      "statsOutboundUplink": true,
+      "statsOutboundDownlink": true
+    }
+  }
+}
+```
 
 ### Логирование по инбаундам (`log.inbounds[]`)
 
