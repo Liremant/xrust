@@ -768,6 +768,22 @@ mod unix {
         }
     }
 
+    /// IPv4/IPv6 multicast or IPv4 limited broadcast (`255.255.255.255`).
+    pub(super) fn is_multicast_or_broadcast(pkt: &[u8]) -> bool {
+        match pkt.first().map(|b| b >> 4) {
+            Some(4) if pkt.len() >= 20 => {
+                let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                dst.is_multicast() || dst == Ipv4Addr::BROADCAST
+            }
+            Some(6) if pkt.len() >= 40 => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&pkt[24..40]);
+                Ipv6Addr::from(octets).is_multicast()
+            }
+            _ => false,
+        }
+    }
+
     fn enqueue_udp_reply(
         reply: TunUdpReply,
         packet_info: bool,
@@ -809,7 +825,7 @@ mod unix {
     ) {
         // IP fragments carry no L4 header (except the first) and are not reassembled:
         // never let them be parsed as UDP/SYN.
-        if is_ip_fragment(&pkt) {
+        if is_ip_fragment(&pkt) || is_multicast_or_broadcast(&pkt) {
             pool.recycle(pkt);
             return;
         }
@@ -1780,5 +1796,32 @@ mod tests {
         assert!(!unix::is_ip_fragment(&v6));
         v6[6] = 44;
         assert!(unix::is_ip_fragment(&v6));
+    }
+
+    #[test]
+    fn multicast_and_broadcast_packets_are_dropped() {
+        // IPv4 unicast
+        let mut v4 = vec![0u8; 20];
+        v4[0] = 0x45;
+        v4[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        assert!(!unix::is_multicast_or_broadcast(&v4));
+
+        // IPv4 multicast (224.0.0.1)
+        v4[16..20].copy_from_slice(&[224, 0, 0, 1]);
+        assert!(unix::is_multicast_or_broadcast(&v4));
+
+        // IPv4 limited broadcast (255.255.255.255)
+        v4[16..20].copy_from_slice(&[255, 255, 255, 255]);
+        assert!(unix::is_multicast_or_broadcast(&v4));
+
+        // IPv6 unicast (2001:db8::1)
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        v6[24..40].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(!unix::is_multicast_or_broadcast(&v6));
+
+        // IPv6 multicast (ff02::1)
+        v6[24..40].copy_from_slice(&"ff02::1".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(unix::is_multicast_or_broadcast(&v6));
     }
 }

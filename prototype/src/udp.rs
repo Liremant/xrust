@@ -381,8 +381,8 @@ pub async fn relay(
 ) -> Result<()> {
     let xudp = target.is_none();
     let udp_idle = ctx.traffic.policy.conn_idle_timeout().min(UDP_IDLE);
-    let (sender, mut replies) = mpsc::channel::<Packet>(32);
-    let (input, packets) = mpsc::channel::<Packet>(16);
+    let (sender, mut replies) = mpsc::channel::<Packet>(64);
+    let (input, packets) = mpsc::channel::<Packet>(64);
     // Downlink traffic keeps the session alive too (Go ActivityTimer).
     let downlink = Arc::new(AtomicBool::new(false));
     let uplink_downlink = downlink.clone();
@@ -1000,7 +1000,7 @@ async fn open(
                     }
                     Egress::Dns(dns_out) => {
                         let dns_out = dns_out.clone();
-                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
                         let resolver = router.dns_resolver();
                         let meter = meter.clone();
                         let active = active.clone();

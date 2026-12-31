@@ -7,6 +7,37 @@ use crate::routing::{Host, Target, validate_domain};
 
 pub const VERSION: u8 = 0;
 
+/// Parse a VLESS UUID string, supporting Xray's `:xxxx` 4-hex-digit route suffix.
+///
+/// If `input` contains `:`, inspects the suffix after the last `:`:
+/// - If 4 valid hex digits: parses the base UUID from the prefix and overwrites
+///   `uuid[6..8]` with the 2 decoded bytes.
+/// - If 4 chars but invalid hex: returns an error.
+/// - If length != 4: logs a warning and falls back to parsing the full string as-is.
+pub fn parse_uuid(input: &str) -> Result<uuid::Uuid> {
+    if let Some((prefix, suffix)) = input.rsplit_once(':') {
+        if suffix.len() == 4 {
+            let b0 = u8::from_str_radix(&suffix[0..2], 16)
+                .map_err(|_| anyhow::anyhow!("invalid UUID route suffix: expected four hex digits"))?;
+            let b1 = u8::from_str_radix(&suffix[2..4], 16)
+                .map_err(|_| anyhow::anyhow!("invalid UUID route suffix: expected four hex digits"))?;
+            let base = uuid::Uuid::parse_str(prefix)?;
+            let mut bytes = *base.as_bytes();
+            bytes[6] = b0;
+            bytes[7] = b1;
+            return Ok(uuid::Uuid::from_bytes(bytes));
+        }
+        crate::log::warn(
+            "proxy/vless",
+            &format!(
+                "ignoring UUID suffix of length {} (expected 4 hex digits)",
+                suffix.len()
+            ),
+        );
+    }
+    Ok(uuid::Uuid::parse_str(input)?)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VlessCommand {
@@ -349,5 +380,30 @@ mod tests {
             },
         );
         assert_eq!(target_wire, &[0, 53, 1, 127, 0, 0, 1]);
+    }
+
+    #[test]
+    fn parse_uuid_with_route_suffix() {
+        let base_str = "01020304-0506-0708-090a-0b0c0d0e0f10";
+        let base = parse_uuid(base_str).unwrap();
+        assert_eq!(base.as_bytes()[6..8], [0x07, 0x08]);
+
+        // Valid 4-hex-digit suffix overwrites bytes[6..8]
+        let routed = parse_uuid(&format!("{base_str}:1a2b")).unwrap();
+        assert_eq!(routed.as_bytes()[..6], base.as_bytes()[..6]);
+        assert_eq!(routed.as_bytes()[6..8], [0x1a, 0x2b]);
+        assert_eq!(routed.as_bytes()[8..], base.as_bytes()[8..]);
+
+        // Invalid 4-char hex suffix returns specific error
+        let err = parse_uuid(&format!("{base_str}:zzzz")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid UUID route suffix: expected four hex digits"),
+            "unexpected error: {err}"
+        );
+
+        // Non-4-char suffix falls back to parsing full string as-is (which fails here)
+        assert!(parse_uuid(&format!("{base_str}:123")).is_err());
+        assert!(parse_uuid(&format!("{base_str}:12345")).is_err());
     }
 }

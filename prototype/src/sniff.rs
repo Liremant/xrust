@@ -161,6 +161,20 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
         });
     }
     if bytes.starts_with(&[22, 3]) {
+        if bytes.len() >= 3 && !(1..=4).contains(&bytes[2]) {
+            return Some(Detected::default());
+        }
+        if bytes.len() < 11 {
+            return None;
+        }
+        let header_len = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
+        if header_len > 16384 || bytes[5] != 0x01 || bytes[9] != 3 || !(1..=4).contains(&bytes[10])
+        {
+            return Some(Detected::default());
+        }
+        if 5 + header_len > bytes.len() {
+            return None;
+        }
         return match RealityClientHelloProbe::from_tls_records(bytes) {
             Ok(Some(hello)) => Some(Detected {
                 protocol: "tls",
@@ -1397,5 +1411,41 @@ Host: localhost\nfirst_name=John";
         h1_padded.extend_from_slice(&h1_p2);
         let d_padded = QuicProbe::default().push(&h1_padded).unwrap();
         assert_eq!(d_padded.domain.as_deref(), Some("dns.google"));
+    }
+
+    #[test]
+    fn http_sniffer_terminates_on_empty_crlf() {
+        // Empty \r\n ends headers even without a Host header; body after it must not be scanned.
+        let req = b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\nHost: body.example.com\r\n";
+        let detected = tcp_protocol(req).expect("should finish on empty CRLF");
+        assert_eq!(detected.protocol, "http");
+        assert_eq!(detected.domain, None);
+    }
+
+    #[test]
+    fn tls_sniffer_validates_client_hello_header() {
+        // len < 11 -> need more data (None)
+        assert!(tcp_protocol(&[22, 3, 1, 0, 20, 1, 0, 0, 16, 3]).is_none());
+
+        // Invalid record version minor (0 or 5) -> non-TLS (Some(default))
+        let bad_rec = tcp_protocol(&[22, 3, 0, 0, 20, 1, 0, 0, 16, 3, 3]).unwrap();
+        assert_eq!(bad_rec.protocol, "");
+        let bad_rec5 = tcp_protocol(&[22, 3, 5, 0, 20, 1, 0, 0, 16, 3, 3]).unwrap();
+        assert_eq!(bad_rec5.protocol, "");
+
+        // Invalid handshake type (!= 0x01) -> non-TLS
+        let bad_hs = tcp_protocol(&[22, 3, 1, 0, 20, 2, 0, 0, 16, 3, 3]).unwrap();
+        assert_eq!(bad_hs.protocol, "");
+
+        // Invalid handshake version -> non-TLS
+        let bad_ver = tcp_protocol(&[22, 3, 1, 0, 20, 1, 0, 0, 16, 3, 0]).unwrap();
+        assert_eq!(bad_ver.protocol, "");
+
+        // header_len > 16384 -> non-TLS
+        let huge = tcp_protocol(&[22, 3, 1, 0x40, 0x01, 1, 0, 0, 16, 3, 3]).unwrap();
+        assert_eq!(huge.protocol, "");
+
+        // Incomplete ClientHello (5 + header_len > len) -> need more data (None)
+        assert!(tcp_protocol(&[22, 3, 1, 0, 50, 1, 0, 0, 46, 3, 3, 0, 0]).is_none());
     }
 }

@@ -163,6 +163,8 @@ pub(crate) struct RuleConfig {
     pub(crate) local_ip: StringList,
     #[serde(default)]
     pub(crate) vless_route: serde_json::Value,
+    #[serde(default)]
+    pub(crate) user_level: serde_json::Value,
     #[serde(default, rename = "domainMatcher")]
     _domain_matcher: String,
     #[serde(default)]
@@ -196,6 +198,7 @@ pub struct RoutingEvent {
     pub local_ips: Vec<IpAddr>,
     pub local_port: u16,
     pub vless_route: u16,
+    pub user_level: u16,
 }
 
 const KEYWORD_REGEX_THRESHOLD: usize = 8;
@@ -588,6 +591,7 @@ const FIELD_NETWORK: u16 = 1 << 8;
 const FIELD_INBOUND: u16 = 1 << 9;
 const FIELD_USER: u16 = 1 << 10;
 const FIELD_PROTOCOL: u16 = 1 << 11;
+const FIELD_USER_LEVEL: u16 = 1 << 12;
 
 const NET_TCP: u8 = 1 << 0;
 const NET_UDP: u8 = 1 << 1;
@@ -615,6 +619,7 @@ struct Rule {
     source_ports: PortMatcher,
     local_ports: PortMatcher,
     routes: PortMatcher,
+    user_levels: PortMatcher,
     inbounds: Box<[Box<str>]>,
     protocols: Box<[Box<str>]>,
     users: UsersMatcher,
@@ -662,6 +667,7 @@ impl Rule {
         let source_ports = PortMatcher::compile(config.source_port)?;
         let local_ports = PortMatcher::compile(config.local_port)?;
         let routes = PortMatcher::compile(config.vless_route)?;
+        let user_levels = PortMatcher::compile(config.user_level)?;
         let mut network_mask = 0u8;
         for v in config
             .network
@@ -735,6 +741,9 @@ impl Rule {
         if !protocols.is_empty() {
             present_mask |= FIELD_PROTOCOL;
         }
+        if !user_levels.is_any() && !user_levels.matches(0) {
+            present_mask |= FIELD_USER_LEVEL;
+        }
 
         let raw_domains: Vec<String> = config.domain.into();
         let has_domain_input = !raw_domains.is_empty();
@@ -766,6 +775,7 @@ impl Rule {
                 source_ports,
                 local_ports,
                 routes,
+                user_levels,
                 inbounds,
                 protocols,
                 users,
@@ -817,6 +827,9 @@ impl Rule {
         if (mask & FIELD_USER != 0) && !self.users.matches(query.user) {
             return false;
         }
+        if (mask & FIELD_USER_LEVEL != 0) && !self.user_levels.matches(query.user_level) {
+            return false;
+        }
         if (mask & FIELD_SOURCE != 0) && !query.source.is_some_and(|ip| self.sources.matches(ip)) {
             return false;
         }
@@ -843,6 +856,7 @@ struct Query<'a> {
     local: Option<IpAddr>,
     local_port: u16,
     route: u16,
+    user_level: u16,
     network_bit: u8,
     inbound: &'a str,
     user: &'a str,
@@ -1382,6 +1396,7 @@ impl Router {
             local: None,
             local_port: 0,
             route: 0,
+            user_level: 0,
             network_bit: network_bit(network),
             inbound,
             user: "",
@@ -1676,6 +1691,7 @@ impl Router {
                 local_port: event.local_port,
                 user: event.user.as_str(),
                 route: event.vless_route,
+                user_level: event.user_level,
             };
             let (tag, group_tags, loopback_next) = {
                 let policy = self.policy.read().unwrap();
@@ -1913,6 +1929,9 @@ impl Router {
                 local: Some(flow.listener.ip()),
                 local_port: flow.listener.port(),
                 route: flow.route,
+                user_level: crate::udp::USER_LEVEL
+                    .try_with(|l| u16::try_from(*l).unwrap_or(u16::MAX))
+                    .unwrap_or(0),
                 network_bit: net_bit,
                 inbound: &current_inbound,
                 user: flow.email,
@@ -2082,6 +2101,9 @@ impl Router {
                 local_ips: vec![flow.listener.ip()],
                 local_port: flow.listener.port(),
                 vless_route: flow.route,
+                user_level: crate::udp::USER_LEVEL
+                    .try_with(|l| u16::try_from(*l).unwrap_or(u16::MAX))
+                    .unwrap_or(0),
             });
         }
         if crate::log::access_enabled() {
@@ -3366,6 +3388,7 @@ mod tests {
                 local: Some("127.0.0.1".parse().unwrap()),
                 local_port: 1080,
                 route: 0,
+                user_level: 0,
                 network_bit: NET_TCP,
                 inbound: "in",
                 user: "alice@example.com",
@@ -3478,6 +3501,7 @@ mod tests {
             local: None,
             local_port: 0,
             route: 0,
+            user_level: 0,
             network_bit: NET_TCP,
             inbound: "in",
             user: "",
@@ -3523,5 +3547,61 @@ mod tests {
         };
         assert_eq!(matched, Some(0));
         assert!(matches!(policy.rules[0].tag, Destination::Outbound(ref t) if t == "direct"));
+    }
+
+    #[test]
+    fn routing_user_level_matching_and_validation() {
+        let mut geodata = Geodata::default();
+        let make_rule = |val: serde_json::Value| -> Result<Rule> {
+            let cfg: RuleConfig = serde_json::from_value(json!({
+                "type": "field",
+                "userLevel": val,
+                "outboundTag": "proxy"
+            }))?;
+            Ok(Rule::compile(cfg, 0, &mut geodata, None)?.0)
+        };
+        let make_query = |level: u16| Query {
+            domain_lower: None,
+            dst_port: 443,
+            source: None,
+            source_port: 0,
+            local: None,
+            local_port: 0,
+            route: 0,
+            user_level: level,
+            network_bit: NET_TCP,
+            inbound: "in",
+            user: "",
+            protocol: "",
+        };
+
+        // String range "1,3-5"
+        let r = make_rule(json!("1,3-5")).unwrap();
+        assert!(!r.matches_metadata(&make_query(0)));
+        assert!(r.matches_metadata(&make_query(1)));
+        assert!(!r.matches_metadata(&make_query(2)));
+        assert!(r.matches_metadata(&make_query(3)));
+        assert!(r.matches_metadata(&make_query(4)));
+        assert!(r.matches_metadata(&make_query(5)));
+        assert!(!r.matches_metadata(&make_query(6)));
+
+        // Single number
+        let r_num = make_rule(json!(7)).unwrap();
+        assert!(r_num.matches_metadata(&make_query(7)));
+        assert!(!r_num.matches_metadata(&make_query(8)));
+
+        // Contains 0 -> matches any session user_level
+        let r_zero = make_rule(json!("0,2")).unwrap();
+        assert!(r_zero.matches_metadata(&make_query(0)));
+        assert!(r_zero.matches_metadata(&make_query(99)));
+
+        // Empty -> matches any session user_level
+        let r_empty = make_rule(json!("")).unwrap();
+        assert!(r_empty.matches_metadata(&make_query(0)));
+        assert!(r_empty.matches_metadata(&make_query(42)));
+
+        // Reject > 65535
+        assert!(make_rule(json!(65536)).is_err());
+        assert!(make_rule(json!("1-65536")).is_err());
     }
 }
