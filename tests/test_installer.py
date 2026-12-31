@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -169,6 +171,107 @@ class InstallerTests(unittest.TestCase):
             volumes = json.loads(proc.stdout)['services']['remnanode']['volumes']
             self.assertTrue(any(v['target'] == '/usr/local/bin/xray' and v['read_only']
                                 for v in volumes))
+
+
+class AutoUpdateTests(unittest.TestCase):
+    scripts = Path(__file__).resolve().parents[1] / 'deploy' / 'xrust-auto'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.x = self.root / 'xrust-auto'
+        self.data = self.x / 'data'
+        self.state = self.data / 'state'
+        self.state.mkdir(parents=True)
+        self.env = dict(PATH=f'{self.root}:/usr/bin:/bin', XRUST_DIR=str(self.data), XRUST_ONCE='1')
+
+    def stub(self, name, body):
+        path = self.root / name
+        path.write_text('#!/bin/sh\n' + body + '\n')
+        path.chmod(0o755)
+
+    def test_only_interrupted_publication_is_recovered_offline(self):
+        self.stub('wget', 'exit 1')
+        for folder in ('bin', 'trusted'):
+            (self.data / folder).mkdir()
+        for version in ('v41', 'v42', 'v43', 'v44'):
+            binary = self.data / 'bin' / version
+            binary.write_text(version)
+            binary.chmod(0o755)
+            (self.data / 'trusted' / version).write_text(hashlib.sha256(binary.read_bytes()).hexdigest() + '\n')
+        (self.state / 'good').write_text('v43\n')
+        (self.state / 'prev').write_text('v42\n')
+        pending = self.state / 'pending'
+        marker = self.data / 'installing'
+
+        def update():
+            subprocess.run(['sh', self.scripts / 'xrust-updater.sh'], env=self.env,
+                           check=True, capture_output=True, timeout=10)
+
+        update()
+        self.assertFalse(pending.exists())
+        marker.write_text('v44\n')
+        update()
+        self.assertEqual(pending.read_text(), 'v44\n')
+        self.assertFalse(marker.exists())
+        marker.write_text('v41\n')
+        update()
+        self.assertEqual(pending.read_text(), 'v44\n')
+        pending.unlink()
+        (self.data / 'bad' / 'v44').touch()
+        marker.write_text('v44\n')
+        update()
+        self.assertFalse(pending.exists())
+
+    def test_apply_reports_failed_or_unconfirmed_update(self):
+        apply = self.x / 'xrust-apply.sh'
+        shutil.copyfile(self.scripts / apply.name, apply)
+        (self.x / 'policy.conf').write_text(
+            f'PROJECT_DIR={self.root}\nSERVICE=node\nUPDATER_SERVICE=updater\nCOMPOSE_ARGS=\n')
+        self.stub('docker', '''case "$*" in
+            'compose ps -a -q '*) echo container ;;
+            'inspect '*Running*) echo true ;;
+            'inspect '*) if [ -f restarted ]; then echo after; else echo before; fi ;;
+            'exec '*) [ "$RESULT" != rejected ] || exit 1 ;;
+            'restart '*) touch restarted
+                if [ "$RESULT" != timeout ]; then rm "$XRUST_DIR/state/pending"; fi
+                if [ "$RESULT" = good ]; then echo v44 > "$XRUST_DIR/state/good"; fi ;;
+            *) exit 99 ;;
+        esac''')
+        for result in ('rejected', 'timeout', 'rollback', 'good'):
+            with self.subTest(result=result):
+                (self.state / 'pending').write_text('v44\n')
+                restarted = self.root / 'restarted'
+                restarted.unlink(missing_ok=True)
+                proc = subprocess.run(['sh', apply, '--force'], cwd=self.root, timeout=10,
+                                      env=dict(self.env, RESULT=result, XRUST_APPLY_WAIT='0'))
+                self.assertEqual(proc.returncode, 0 if result == 'good' else 1)
+                self.assertEqual(restarted.exists(), result != 'rejected')
+
+    def test_purge_requires_confirmed_unmount(self):
+        (self.x / 'policy.conf').write_text('SERVICE=node\n')
+        (self.root / 'compose.yml').touch()
+        self.stub('docker', '''case "$*" in
+            'ps -aq --no-trunc') echo extra ;;
+            'ps -aq '*) echo node ;;
+            'inspect '*extra) if [ "$RESULT" = external ]; then echo "${XRUST_DIR}/bin"; fi ;;
+            'inspect '*)
+                [ "$RESULT" != unknown ] || exit 1
+                [ -f "$DIR_RECREATED" ] || echo '/opt/xrust-auto/bin' ;;
+            'compose up -d node')
+                [ "$RESULT" != failed ] || exit 1
+                if [ "$RESULT" = detached ] || [ "$RESULT" = external ]; then touch "$DIR_RECREATED"; fi ;;
+        esac''')
+        for result in ('declined', 'failed', 'still-mounted', 'unknown', 'external', 'detached'):
+            with self.subTest(result=result):
+                args = ['sh', self.scripts / 'install.sh', '--uninstall', '--dir', self.root, '--yes', '--purge']
+                if result != 'declined':
+                    args.append('--recreate')
+                env = dict(self.env, RESULT=result, DIR_RECREATED=str(self.root / 'recreated'))
+                proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode == 0, result == 'detached', proc.stderr)
+                self.assertEqual(self.x.exists(), result != 'detached')
 
 
 if __name__ == '__main__':

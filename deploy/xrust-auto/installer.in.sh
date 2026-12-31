@@ -378,7 +378,7 @@ fi
 # имя юнита зависит от каталога ноды: несколько нод на одном сервере не мешают друг другу
 UNIT=xrust-apply-$(printf '%s' "$DIR" | cksum | cut -d' ' -f1)
 unit_is_ours() { # $1 имя юнита: его ExecStart (или строка cron) указывает на НАШ xrust-apply.sh
-    grep -qs "$X/xrust-apply.sh" "/etc/systemd/system/$1.service" "/etc/cron.d/$1" 2>/dev/null
+    grep -Fqs "$X/xrust-apply.sh" "/etc/systemd/system/$1.service" "/etc/cron.d/$1" 2>/dev/null
 }
 dc() { ( cd "$DIR" && docker compose $COMPOSE_ARGS "$@" ); }
 
@@ -402,16 +402,27 @@ if [ "$ACTION" = status ]; then
 fi
 
 unschedule() {
-    # без root ничего не трогаем: чужие таймеры не наши, а права всё равно не позволят
-    [ "$(id -u)" = 0 ] || return 0
     for u in "$UNIT" xrust-apply; do   # xrust-apply: имя из первых версий установщика
         unit_is_ours "$u" || continue
-        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-            systemctl disable --now "$u.timer" >/dev/null 2>&1
-            rm -f "/etc/systemd/system/$u.timer" "/etc/systemd/system/$u.service"
-            systemctl daemon-reload >/dev/null 2>&1
+        [ "$(id -u)" = 0 ] || die "для отключения расписания $u нужен root"
+        if grep -Fqs "$X/xrust-apply.sh" "/etc/systemd/system/$u.service"; then
+            systemctl disable --now "$u.timer" || die "не отключить $u.timer"
+            rm -f "/etc/systemd/system/$u.timer" "/etc/systemd/system/$u.service" || die "не удалить $u"
+            systemctl daemon-reload || die "не перечитать юниты systemd"
         fi
-        rm -f "/etc/cron.d/$u"
+        if grep -Fqs "$X/xrust-apply.sh" "/etc/cron.d/$u"; then
+            rm -f "/etc/cron.d/$u" || die "не удалить расписание $u"
+        fi
+    done
+}
+
+# Include stopped containers: a later restart still needs their bind mounts.
+check_mounts() {
+    mounted=0
+    ids=$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$DIR") || die "не получить список контейнеров, оставляю $X"
+    for id in $ids; do
+        mounts=$(docker inspect -f '{{range .Mounts}}{{.Source}} {{.Destination}} {{end}}' "$id") || die "не проверить тома $id, оставляю $X"
+        case " $mounts " in *" $X/"*|*" $X "*|*" /opt/xrust-auto/"*|*" /opt/xrust-auto "*) mounted=1 ;; esac
     done
 }
 
@@ -425,15 +436,23 @@ if [ "$ACTION" = uninstall ]; then
     elif [ -f "$OURS_FILE" ] && ours "$OURS_FILE"; then rm -f "$OURS_FILE"; say "удалён $OURS_FILE"
     elif [ -f "$X/orig/override.yml" ]; then cp "$X/orig/override.yml" "$OURS_FILE"; fi
     [ "$STD" = 0 ] && COMPOSE_ARGS=$(printf '%s' "$COMPOSE_ARGS" | sed "s# -f $OURS_FILE\$##")
-    mounted=0; [ -n "$(node_container "$SERVICE")" ] && docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$(node_container "$SERVICE")" | grep -q '/opt/xrust-auto' && mounted=1
+    check_mounts
     if [ "$mounted" = 1 ]; then
         if [ "$RECREATE" = 1 ]; then ans=y; else ask "Нода ещё запущена с обёрткой. Пересоздать её сейчас (перезапуск)? [y/N]" n; ans=$REPLY; fi
-        case "$ans" in y|Y|д|Д) dc up -d "$SERVICE" && say "нода пересоздана" ;;
+        case "$ans" in y|Y|д|Д) dc up -d "$SERVICE" || die "не удалось пересоздать ноду, оставляю $X"
+                check_mounts; say "нода пересоздана" ;;
             *) say "Пересоздайте ноду сами, когда удобно: cd $DIR && docker compose ${COMPOSE_ARGS} up -d $SERVICE" ;; esac
     fi
     if [ "$PURGE" = 1 ]; then
+        [ "$mounted" = 0 ] || die "контейнер всё ещё использует $X; повторите --uninstall --purge после пересоздания"
+        # A bind source can also be used outside this Compose project.
+        ids=$(docker ps -aq --no-trunc) || die "не проверить все контейнеры, оставляю $X"
+        for id in $ids; do
+            sources=$(docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$id") || die "не проверить тома $id, оставляю $X"
+            case " $sources " in *" $X/"*|*" $X "*) die "контейнер $id использует $X" ;; esac
+        done
         rm -rf "$X" 2>/dev/null
-        if [ -e "$X" ]; then warn "не всё удалено в $X (файлы создал контейнер от root): запустите от root или 'sudo rm -rf $X'"
+        if [ -e "$X" ]; then die "не всё удалено в $X (файлы создал контейнер от root): запустите от root или 'sudo rm -rf $X'"
         else say "удалён $X"; fi
     else say "Данные и скрипты оставлены в $X (удалить: --purge)"; fi
     exit 0
@@ -490,7 +509,10 @@ else
         *) MODE=manual ;;
     esac
 fi
-[ "$NOSCHED" = 1 ] && [ "$MODE" != manual ] && { warn "--no-schedule: таймер не ставлю, режим $MODE превращается в ручной запуск xrust-apply.sh"; }
+if [ "$NOSCHED" = 1 ] && [ "$MODE" != manual ]; then
+    warn "--no-schedule: таймер не ставлю, режим $MODE превращается в ручной запуск xrust-apply.sh"
+    MODE=manual; AT=
+fi
 
 # ---------------------------------------------------------------- генерация override
 export XD_REPO="$REPO" XD_EVERY="$EVERY" XD_PIN="$PIN" XD_PIN_SHA="$PIN_SHA"
@@ -620,7 +642,6 @@ fi
 
 # ---------------------------------------------------------------- расписание
 schedule() {
-    [ "$NOSCHED" = 1 ] && return 0
     unschedule
     [ "$MODE" = manual ] && return 0
     [ "$(id -u)" = 0 ] || { warn "для таймера нужен root: расписание не поставлено, запускайте $X/xrust-apply.sh вручную"; return 0; }
@@ -677,11 +698,10 @@ schedule
 say ""
 case "$MODE" in
     now)
-        if [ "$NOSCHED" = 1 ]; then say "Запустите: sh $X/xrust-apply.sh"
-        else
-            say "Применяю сейчас: тест ядра, пересоздание ноды, ожидание испытания (до 4 минут)..."
-            sh "$X/xrust-apply.sh"; tail -n 4 "$X/host/apply.log" 2>/dev/null | sed 's/^/  apply: /'
-        fi ;;
+        say "Применяю сейчас: тест ядра, пересоздание ноды, ожидание испытания (до 4 минут)..."
+        sh "$X/xrust-apply.sh"; rc=$?
+        tail -n 4 "$X/host/apply.log" 2>/dev/null | sed 's/^/  apply: /'
+        [ "$rc" = 0 ] || exit "$rc" ;;
     time) say "Ядро будет применено ежедневно в $AT (время сервера), если в очереди будет проверенное ядро. Нода сейчас НЕ перезапускалась." ;;
     manual)
         say "Нода НЕ перезапущена. Чтобы применить ядро, когда вам удобно:"

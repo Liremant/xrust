@@ -903,6 +903,13 @@ struct Policy {
 }
 
 impl Policy {
+    fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
+        if let Some(dns) = self.dns.as_mut().and_then(Arc::get_mut) {
+            dns.set_fakedns(fakedns.clone());
+        }
+        self.fakedns = Some(fakedns);
+    }
+
     #[inline]
     fn trie_hit(&self, query: &Query<'_>) -> Option<usize> {
         query
@@ -1053,7 +1060,6 @@ impl Router {
         outbounds: Vec<Outbound>,
         dns: Option<dns::Config>,
         fakedns_cfg: Option<crate::fakedns::FakeDnsConfig>,
-        previous_fakedns: Option<&crate::fakedns::FakeDns>,
         observatory: Option<ObservatoryConfig>,
         burst_observatory: Option<BurstObservatoryConfig>,
         portals: Vec<Arc<crate::reverse::Portal>>,
@@ -1095,33 +1101,15 @@ impl Router {
             .map(|config| Resolver::compile(config, &mut geodata))
             .transpose()?;
         let fakedns = if let Some(cfg) = fakedns_cfg {
-            let compiled = Arc::new(crate::fakedns::FakeDns::compile_preserving(
-                cfg.into_pools(),
-                previous_fakedns,
-            )?);
+            let compiled = Arc::new(crate::fakedns::FakeDns::compile(cfg.into_pools())?);
             if let Some(resolver) = dns.as_mut() {
                 resolver.set_fakedns(compiled.clone());
             }
             Some(compiled)
-        } else if let Some(resolver_fdns) = dns.as_ref().and_then(|r| r.fakedns().cloned()) {
-            // If DNS auto-created a default FakeDNS pool (via `"fakedns"` server) and we had
-            // a previous FakeDNS, preserve existing mappings into a fresh default pool.
-            if let Some(prev) = previous_fakedns {
-                let preserved = Arc::new(crate::fakedns::FakeDns::compile_preserving(
-                    Vec::new(),
-                    Some(prev),
-                )?);
-                if let Some(resolver) = dns.as_mut() {
-                    resolver.set_fakedns(preserved.clone());
-                }
-                Some(preserved)
-            } else {
-                Some(resolver_fdns)
-            }
         } else {
-            None
+            dns.as_ref().and_then(|r| r.fakedns().cloned())
         };
-        let dns = dns.take().map(Arc::new);
+        let dns = dns.map(Arc::new);
         let mut domain_index = DomainTrie::new();
         let mut rules = Vec::new();
         let mut non_trie_rules = Vec::new();
@@ -1231,7 +1219,6 @@ impl Router {
             None,
             None,
             None,
-            None,
             portals,
             HashSet::new(),
         )?;
@@ -1249,8 +1236,7 @@ impl Router {
     }
 
     /// Compiles and validates a replacement routing/outbound/DNS/FakeDNS/observatory
-    /// snapshot without mutating the live router. Preserves valid existing FakeDNS
-    /// IP -> domain mappings where possible.
+    /// snapshot without mutating the live router. FakeDNS migration waits for commit.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_reload(
         &self,
@@ -1263,13 +1249,11 @@ impl Router {
         portals: Vec<Arc<crate::reverse::Portal>>,
         local: HashSet<String>,
     ) -> Result<PreparedRouterPolicy> {
-        let prev_fakedns = self.policy.read().unwrap().fakedns.clone();
         let next = Self::compile_policy(
             config,
             outbounds,
             dns,
             fakedns,
-            prev_fakedns.as_deref(),
             observatory,
             burst_observatory,
             portals,
@@ -1280,8 +1264,17 @@ impl Router {
 
     /// Atomically swaps in a prepared policy snapshot and wakes the observatory supervisor.
     pub fn apply_reload(&self, prepared: PreparedRouterPolicy) {
+        let mut next = prepared.0;
         let mut policy = self.policy.write().unwrap();
-        *policy = prepared.0;
+        if let Some(live) = &policy.fakedns {
+            let replacement = next.fakedns.take().map(|fresh| {
+                // Rebind the unpublished resolver before taking its pool table.
+                next.set_fakedns(live.clone());
+                Arc::into_inner(fresh).expect("unpublished FakeDNS must be uniquely owned")
+            });
+            live.reload(replacement);
+        }
+        *policy = next;
         self.rules_gen.fetch_add(1, Release);
         drop(policy);
         self.observer_changed.notify_waiters();
@@ -1292,11 +1285,7 @@ impl Router {
     }
 
     pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
-        let mut policy = self.policy.write().unwrap();
-        if let Some(dns) = policy.dns.as_mut().and_then(Arc::get_mut) {
-            dns.set_fakedns(fakedns.clone());
-        }
-        policy.fakedns = Some(fakedns);
+        self.policy.write().unwrap().set_fakedns(fakedns);
     }
 
     #[cfg(test)]
@@ -2195,6 +2184,63 @@ mod tests {
         ];
         let routing: RoutingConfig = serde_json::from_value(routing).unwrap();
         Router::new(routing, outbounds, None, None).unwrap()
+    }
+
+    fn prepare_fakedns(router: &Router, size: Option<usize>) -> PreparedRouterPolicy {
+        let dns = serde_json::from_value(json!({"servers": ["fakedns"]})).unwrap();
+        let fakedns = size.map(|size| {
+            serde_json::from_value(json!({"ipPool": "198.18.0.0/24", "poolSize": size})).unwrap()
+        });
+        router
+            .prepare_reload(
+                RoutingConfig::default(),
+                Vec::new(),
+                Some(dns),
+                fakedns,
+                None,
+                None,
+                Vec::new(),
+                HashSet::new(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn fakedns_reload_reuses_explicit_and_automatic_pools() {
+        for size in [Some(2), None] {
+            let router = test_router(json!({}));
+            router.apply_reload(prepare_fakedns(&router, size));
+            let live = router.fakedns().unwrap();
+            let prepared = prepare_fakedns(&router, size);
+            let ip = live.resolve("late.example", true, false)[0];
+            router.apply_reload(prepared);
+
+            let resolver = router.dns_resolver().unwrap();
+            assert!(Arc::ptr_eq(&live, &router.fakedns().unwrap()));
+            assert!(Arc::ptr_eq(&live, resolver.fakedns().unwrap()));
+            assert_eq!(router.fakedns_lookup(ip).as_deref(), Some("late.example"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fakedns_reload_includes_late_evictions_and_switches_old_resolvers() {
+        let router = test_router(json!({}));
+        router.apply_reload(prepare_fakedns(&router, Some(1)));
+        let old = router.dns_resolver().unwrap();
+        let lookup = |name| old.lookup_with(name, true, true, |_, _| false, |_, _| false);
+        let first = lookup("first.example").await.unwrap()[0];
+        let prepared = prepare_fakedns(&router, Some(2));
+        let late = lookup("late.example").await.unwrap()[0];
+        assert_eq!(late, first);
+        router.apply_reload(prepared);
+
+        let after = lookup("after.example").await.unwrap()[0];
+        assert_ne!(after, late);
+        assert_eq!(router.fakedns_lookup(late).as_deref(), Some("late.example"));
+        assert_eq!(
+            router.fakedns_lookup(after).as_deref(),
+            Some("after.example")
+        );
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 //! `transport/internet/hysteria`: one HTTP/3 request authenticates a QUIC
 //! connection, whose streams then carry TCP and whose datagrams carry UDP.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
@@ -215,61 +215,35 @@ pub struct Inbound {
     defrag: Arc<DefragBudget>,
 }
 
-pub struct StartedInbound {
+#[cfg(test)]
+struct StartedInbound {
     pub endpoints: Vec<quinn::Endpoint>,
     pub tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
 }
 
-/// Hysteria QUIC endpoints whose sockets are already bound. Used by reload to
-/// validate a replacement listener before stopping the current one; sockets
-/// for addresses still owned by the old listener are bound in `start`.
-pub struct PreparedInbound {
-    inbound: Arc<Inbound>,
-    endpoints: HashMap<SocketAddr, quinn::Endpoint>,
-}
-
-impl PreparedInbound {
-    pub fn inbound(&self) -> &Arc<Inbound> {
-        &self.inbound
-    }
-
-    fn bind_address(&mut self, address: SocketAddr) -> Result<()> {
-        if self.endpoints.contains_key(&address) {
-            return Ok(());
-        }
-        let inbound = self.inbound.clone();
-        let endpoint = quic::listen_with(
+impl Inbound {
+    pub(crate) fn bind_endpoint(&self, address: SocketAddr) -> Result<quinn::Endpoint> {
+        quic::listen_with(
             address,
-            inbound.server_config(Arc::default())?,
-            &inbound.udp_mask,
-            inbound.socket_options.mark as u32,
-            &inbound.socket_options.interface,
-            inbound.socket_options.v6only,
-        )?;
-        self.endpoints.insert(address, endpoint);
-        Ok(())
+            self.server_config(Arc::default())?,
+            &self.udp_mask,
+            self.socket_options.mark as u32,
+            &self.socket_options.interface,
+            self.socket_options.v6only,
+        )
     }
 
-    pub fn start(
-        mut self,
+    pub(crate) fn start_bound(
+        self: &Arc<Self>,
+        endpoints: &[quinn::Endpoint],
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<StartedInbound> {
-        let inbound = self.inbound.clone();
-        // Bind addresses that were retained by the old listener after it has
-        // stopped. Do this for every address before spawning even one loop.
-        for address in &inbound.addresses {
-            self.bind_address(*address)?;
-        }
-        let mut endpoints = Vec::with_capacity(inbound.addresses.len());
-        for address in &inbound.addresses {
-            if let Some(endpoint) = self.endpoints.remove(address) {
-                endpoints.push(endpoint);
-            }
-        }
+    ) -> Vec<tokio::task::JoinHandle<Result<()>>> {
+        let inbound = self;
         let mut handles = Vec::new();
-        for endpoint in endpoints.clone() {
+        for endpoint in endpoints {
+            let endpoint = endpoint.clone();
             let inbound = inbound.clone();
             let backend = backend.clone();
             let traffic = traffic.clone();
@@ -330,10 +304,7 @@ impl PreparedInbound {
                 bail!("Hysteria endpoint closed")
             }));
         }
-        Ok(StartedInbound {
-            endpoints,
-            tasks: handles,
-        })
+        handles
     }
 }
 
@@ -484,8 +455,8 @@ impl Inbound {
         quic::server_config(self.certificates.clone(), b"h3", transport)
     }
 
-    #[allow(dead_code)]
-    pub fn start(
+    #[cfg(test)]
+    pub(crate) fn start(
         self,
         services: &mut JoinSet<Result<()>>,
         backend: Arc<Backend>,
@@ -502,32 +473,20 @@ impl Inbound {
         Ok(())
     }
 
-    /// Binds the QUIC endpoints that are free now. Addresses in `deferred`
-    /// belong to the old listener and are bound by [`PreparedInbound::start`]
-    /// after it has stopped.
-    pub(crate) fn prepare(self, deferred: &HashSet<SocketAddr>) -> Result<PreparedInbound> {
-        let inbound = Arc::new(self);
-        let mut prepared = PreparedInbound {
-            inbound,
-            endpoints: HashMap::new(),
-        };
-        let addresses = prepared.inbound.addresses.clone();
-        for address in addresses {
-            if !deferred.contains(&address) {
-                prepared.bind_address(address)?;
-            }
-        }
-        Ok(prepared)
-    }
-
-    pub fn start_handles(
+    #[cfg(test)]
+    fn start_handles(
         self,
         backend: Arc<Backend>,
         traffic: Arc<Traffic>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<StartedInbound> {
-        self.prepare(&HashSet::new())?
-            .start(backend, traffic, shutdown)
+        let endpoints = self
+            .addresses
+            .iter()
+            .map(|&a| self.bind_endpoint(a))
+            .collect::<Result<Vec<_>>>()?;
+        let tasks = Arc::new(self).start_bound(&endpoints, backend, traffic, shutdown);
+        Ok(StartedInbound { endpoints, tasks })
     }
 }
 

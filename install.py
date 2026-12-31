@@ -21,7 +21,6 @@ DEFAULT_PROJECT = Path('/opt/remnanode')
 INSTALL_ROOT = Path('/opt/xrust-xray')
 OVERRIDE = 'compose.xrust.yaml'
 MARKER = '# XRUST-MANAGED-COMPOSE-FILE; удаляется командой rollback'
-REALITY_COMMIT = 'e71b6c20b0860d9fa9589862e81fa8869ed4fa7a'
 BIN_NAME = 'xrust'
 PRIMARY = ('compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml')
 AUTO_OVERRIDE = ('compose.override.yaml', 'compose.override.yml',
@@ -269,17 +268,9 @@ def status(project: Path) -> None:
 
 
 def build() -> Path:
-    if shutil.which('git') is None or shutil.which('docker') is None:
-        raise InstallError('Для сборки нужны git и Docker.')
-    dep = ROOT / 'reality-rs'
-    if dep.exists():
-        raise InstallError('Каталог reality-rs уже существует. Проверьте его вручную; не перезаписываю.')
-    print('Получаю закреплённую зависимость и собираю ядро. Это может занять несколько минут.')
-    run(['git', 'clone', 'https://github.com/ssrlive/reality-rs.git', str(dep)], timeout=180)
-    run(['git', '-C', str(dep), 'checkout', '--detach', REALITY_COMMIT], timeout=60)
-    patch_flags = ['--recount', '--ignore-space-change', '--ignore-whitespace']
-    run(['git', '-C', str(dep), 'apply', *patch_flags, '--check', '../prototype/reality-xray.patch'], timeout=30)
-    run(['git', '-C', str(dep), 'apply', *patch_flags, '../prototype/reality-xray.patch'], timeout=30)
+    if shutil.which('docker') is None:
+        raise InstallError('Для сборки нужен Docker.')
+    print('Собираю ядро в Docker. Cargo загрузит зависимости из Cargo.lock.')
     run(['docker', 'run', '--rm', '--cpus', '2', '--memory', '3g', '-e', 'CARGO_BUILD_JOBS=2',
          '-v', f'{ROOT}:/src', '-w', '/src/prototype', 'rust:bookworm',
          'cargo', 'build', '--locked', '--release'], timeout=3600, capture=False)

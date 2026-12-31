@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -18,10 +18,18 @@ const SPLICED_IDLE: Duration = Duration::from_secs(24 * 3600);
 #[derive(Clone, Default)]
 pub struct Progress(Arc<Shared>);
 
-#[derive(Default)]
 struct Shared {
-    bytes: AtomicU64,
+    activity: crate::udp::Activity,
     spliced: AtomicBool,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            activity: crate::udp::Activity::new(),
+            spliced: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Progress {
@@ -33,7 +41,7 @@ impl Progress {
     }
     pub fn add(&self, bytes: usize) {
         if bytes != 0 {
-            self.0.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.0.activity.touch();
         }
     }
     /// Marks the connection as spliced, which relaxes [`until_idle`].
@@ -45,8 +53,8 @@ impl Progress {
     pub fn unspliced(&self) {
         self.0.spliced.store(false, Ordering::Relaxed);
     }
-    fn load(&self) -> u64 {
-        self.0.bytes.load(Ordering::Relaxed)
+    fn last_progress(&self) -> Instant {
+        self.0.activity.deadline(Duration::ZERO)
     }
 }
 
@@ -304,7 +312,6 @@ where
         downlink_only_timeout,
         uplink_only_timeout,
         state: JoinState::Both,
-        observed: 0,
     }
 }
 
@@ -329,7 +336,6 @@ pin_project_lite::pin_project! {
         downlink_only_timeout: Duration,
         uplink_only_timeout: Duration,
         state: JoinState,
-        observed: u64,
     }
 }
 
@@ -355,10 +361,8 @@ where
             } else {
                 return Poll::Pending;
             };
-            *this.observed = this.progress.load();
-            this.timer
-                .as_mut()
-                .set(Some(tokio::time::sleep_until(Instant::now() + limit)));
+            // Pre-FIN traffic must not shorten the remaining half's first window.
+            this.timer.as_mut().set(Some(tokio::time::sleep(limit)));
         }
         let (remaining, limit) = match *this.state {
             JoinState::Downlink => (this.downlink.poll(cx), *this.downlink_only_timeout),
@@ -369,8 +373,8 @@ where
         }
         let mut timer = this.timer.as_pin_mut().expect("armed once a half finished");
         while timer.as_mut().poll(cx).is_ready() {
-            let current = this.progress.load();
-            if current == *this.observed {
+            let deadline = this.progress.last_progress() + limit;
+            if deadline <= Instant::now() {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -380,8 +384,7 @@ where
                 )
                 .into()));
             }
-            *this.observed = current;
-            timer.as_mut().reset(Instant::now() + limit);
+            timer.as_mut().reset(deadline);
         }
         Poll::Pending
     }
@@ -399,10 +402,9 @@ where
     UntilIdle {
         relay,
         timer: None,
-        observed: progress.load(),
         progress,
         idle_limit,
-        quiet: Duration::ZERO,
+        started: None,
     }
 }
 
@@ -414,8 +416,7 @@ pin_project_lite::pin_project! {
         timer: Option<tokio::time::Sleep>,
         progress: Progress,
         idle_limit: Duration,
-        observed: u64,
-        quiet: Duration,
+        started: Option<Instant>,
     }
 }
 
@@ -431,29 +432,39 @@ where
         if let Poll::Ready(result) = this.relay.poll(cx) {
             return Poll::Ready(result);
         }
+        let limit = *this.idle_limit;
         if this.timer.is_none() {
+            // Progress may already have tracked reads during sniffing.
+            let start = Instant::now();
+            *this.started = Some(start);
             this.timer
                 .as_mut()
-                .set(Some(tokio::time::sleep(*this.idle_limit)));
+                .set(Some(tokio::time::sleep_until(start + limit)));
         }
         let mut timer = this.timer.as_pin_mut().expect("armed above");
         while timer.as_mut().poll(cx).is_ready() {
-            let current = this.progress.load();
-            if current != *this.observed {
-                *this.observed = current;
-                *this.quiet = Duration::ZERO;
-            } else {
-                *this.quiet += *this.idle_limit;
-                if !(this.progress.0.spliced.load(Ordering::Relaxed) && *this.quiet < SPLICED_IDLE)
-                {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("TCP relay was idle for {} seconds", this.quiet.as_secs()),
-                    )
-                    .into()));
+            let start = this.started.expect("armed above");
+            let last = start.max(this.progress.last_progress());
+            let now = Instant::now();
+            let quiet = now.duration_since(last);
+            let deadline = if quiet < limit {
+                last + limit
+            } else if quiet < SPLICED_IDLE && this.progress.0.spliced.load(Ordering::Relaxed) {
+                // Keep checking for splice fallback without overshooting the long limit.
+                let end = last + SPLICED_IDLE;
+                if limit.is_zero() {
+                    end
+                } else {
+                    end.min(now + limit)
                 }
-            }
-            timer.as_mut().reset(Instant::now() + *this.idle_limit);
+            } else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("TCP relay was idle for {} seconds", quiet.as_secs()),
+                )
+                .into()));
+            };
+            timer.as_mut().reset(deadline);
         }
         Poll::Pending
     }
@@ -463,6 +474,52 @@ where
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    async fn one_byte_then_idle(progress: &Progress, delay: Duration) -> io::Result<()> {
+        tokio::time::sleep(delay).await;
+        progress.add(1);
+        std::future::pending().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_idle_runs_from_the_last_byte_not_the_timer_tick() {
+        let limit = Duration::from_secs(301);
+        let delay = Duration::from_secs(1);
+        for (spliced, idle) in [(false, limit), (true, SPLICED_IDLE)] {
+            let progress = Progress::default();
+            if spliced {
+                progress.spliced();
+            }
+            let started = Instant::now();
+            let relay = one_byte_then_idle(&progress, delay);
+            let error = until_idle(relay, progress.clone(), limit)
+                .await
+                .expect_err("idle relay must time out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(started.elapsed(), delay + idle);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_fin_idle_runs_from_the_later_of_fin_and_the_last_byte() {
+        let fin = Duration::from_secs(20);
+        let limit = Duration::from_secs(10);
+        for delay in [Duration::from_secs(1), Duration::from_secs(21)] {
+            let progress = Progress::default();
+            let up = async {
+                tokio::time::sleep(fin).await;
+                Ok(())
+            };
+            let down = one_byte_then_idle(&progress, delay);
+            let started = Instant::now();
+            let error = join_with_timeouts(up, down, progress.clone(), limit, IDLE_AFTER_FIN)
+                .await
+                .expect_err("idle downlink must time out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(started.elapsed(), fin.max(delay) + limit);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_finished_half_waits_for_the_configured_idle_window() {
         let progress = Progress::default();
@@ -510,6 +567,8 @@ mod tests {
             .expect("busy relay retained");
 
         let progress = Progress::default();
+        progress.add(1);
+        tokio::time::advance(limit).await; // Sniffing predates the relay's idle window.
         progress.spliced();
         let started = Instant::now();
         until_idle::<io::Error, _>(std::future::pending(), progress, limit)

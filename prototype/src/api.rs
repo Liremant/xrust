@@ -3,18 +3,14 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use prost::Message;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::net::UnixListener;
-use tokio_stream::Stream;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::ReceiverStream;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio_stream::wrappers::UnixListenerStream;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::backend::Backend;
@@ -79,6 +75,7 @@ struct Api {
     state: Arc<State>,
     backend: Arc<Backend>,
     reloader: Option<Arc<crate::reload::ConfigReloader>>,
+    host_tun: Option<Arc<crate::embed::HostTun>>,
 }
 
 impl Api {
@@ -366,6 +363,67 @@ fn require_remove_email(email: &str) -> Result<(), Status> {
     Ok(())
 }
 
+impl Api {
+    async fn remove_listener(
+        &self,
+        tag: String,
+    ) -> Result<Response<RemoveInboundResponse>, Status> {
+        let _guard = self.state.mutations.lock().await;
+        let dynamic = self.state.dynamic_inbounds.write().unwrap().remove(&tag);
+        let is_dynamic = dynamic.is_some();
+        let mut users_to_cancel: Vec<Arc<Users>> = Vec::new();
+        let mut ss_to_cancel: Vec<Arc<crate::shadowsocks::Users>> = Vec::new();
+        if let Some(dynamic) = dynamic {
+            if let Some(users) = dynamic.users {
+                users_to_cancel.push(users);
+            }
+            if let Some(users) = dynamic.ss_users {
+                ss_to_cancel.push(users);
+            }
+        }
+        if let Some(users) = self.state.inbounds.read().unwrap().get(&tag).cloned() {
+            users_to_cancel.push(users);
+        }
+        if let Some(users) = self.state.shadowsocks.read().unwrap().get(&tag).cloned() {
+            ss_to_cancel.push(users);
+        }
+        let hysteria = self.state.hysteria.read().unwrap().get(&tag).cloned();
+        let stopped = match &self.reloader {
+            Some(reloader) => reloader.stop_inbound(&tag).await,
+            None => false,
+        };
+        let existed = is_dynamic
+            || stopped
+            || !users_to_cancel.is_empty()
+            || !ss_to_cancel.is_empty()
+            || hysteria.is_some();
+        if !existed {
+            return Err(Status::not_found("unknown inbound"));
+        }
+        for users in users_to_cancel {
+            for user in users.read().unwrap().values() {
+                user.cancel();
+            }
+        }
+        for users in ss_to_cancel {
+            for client in users.read().unwrap().values() {
+                client.user.cancel();
+            }
+        }
+        if let Some(users) = hysteria {
+            for client in users.read().unwrap().values() {
+                client.user.cancel();
+            }
+        }
+        if !is_dynamic {
+            // A configured inbound is still in the file, so a later reload
+            // starts it again; until then ListInbounds must hide it.
+            self.state.removed_inbounds.write().unwrap().insert(tag);
+        }
+        Ok(Response::new(RemoveInboundResponse {}))
+    }
+}
+
 fn build_server(api: Api) -> tonic::transport::server::Router {
     tonic::transport::Server::builder()
         .add_service(HandlerServiceServer::new(api.clone()))
@@ -379,20 +437,109 @@ fn build_server(api: Api) -> tonic::transport::server::Router {
         .add_service(reflection_v1alpha::server_reflection_server::ServerReflectionServer::new(api))
 }
 
+pub(crate) enum Listener {
+    Tcp(tokio::net::TcpListener),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Unix(UnixListener),
+}
+
+impl Listener {
+    pub(crate) async fn bind_tcp(address: std::net::SocketAddr) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .with_context(|| format!("bind gRPC API on {address}"))?;
+        Ok(Self::Tcp(listener))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn bind_unix(name: &str) -> Result<Self> {
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        #[cfg(target_os = "linux")]
+        use std::os::linux::net::SocketAddrExt;
+
+        let name = name
+            .strip_prefix('@')
+            .context("API listen must be an abstract Unix socket")?;
+        let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+        let listener = std::os::unix::net::UnixListener::bind_addr(&address)
+            .context("bind abstract gRPC API socket")?;
+        listener.set_nonblocking(true)?;
+        Ok(Self::Unix(UnixListener::from_std(listener)?))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn bind_unix(_name: &str) -> Result<Self> {
+        anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
+    }
+
+    pub(crate) async fn serve(
+        self,
+        state: Arc<State>,
+        backend: Arc<Backend>,
+        reloader: Option<Arc<crate::reload::ConfigReloader>>,
+        host_tun: Option<Arc<crate::embed::HostTun>>,
+    ) -> Result<()> {
+        let server = build_server(Api {
+            state,
+            backend,
+            reloader,
+            host_tun,
+        });
+        match self {
+            Self::Tcp(listener) => {
+                let address = listener.local_addr()?;
+                crate::log::info("app/commander", &format!("gRPC API listening on {address}"));
+                let incoming =
+                    TcpListenerStream::new(listener)
+                        .then(accept_backoff)
+                        .map(|accepted| {
+                            // Match tonic Server::serve's TCP_NODELAY default.
+                            if let Ok(stream) = &accepted {
+                                let _ = stream.set_nodelay(true);
+                            }
+                            accepted
+                        });
+                server.serve_with_incoming(incoming).await?;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Unix(listener) => {
+                // Abstract sockets have no filesystem permissions: require the core's UID.
+                let uid = unsafe { libc::geteuid() };
+                let incoming = UnixListenerStream::new(listener)
+                    .then(accept_backoff)
+                    .filter_map(move |accepted| match accepted {
+                        Ok(stream) if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) => {
+                            Some(Ok(stream))
+                        }
+                        Ok(_) => None,
+                        Err(error) => Some(Err(error)),
+                    });
+                server.serve_with_incoming(incoming).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn accept_backoff<T>(accepted: std::io::Result<T>) -> std::io::Result<T> {
+    // tonic retries a failed accept at once; EMFILE would spin a core.
+    if accepted.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    accepted
+}
+
 pub async fn serve_tcp_with_reloader(
     address: std::net::SocketAddr,
     state: Arc<State>,
     backend: Arc<Backend>,
     reloader: Option<Arc<crate::reload::ConfigReloader>>,
 ) -> Result<()> {
-    let api = Api {
-        state,
-        backend,
-        reloader,
-    };
-    crate::log::info("app/commander", &format!("gRPC API listening on {address}"));
-    build_server(api).serve(address).await?;
-    Ok(())
+    Listener::bind_tcp(address)
+        .await?
+        .serve(state, backend, reloader, None)
+        .await
 }
 
 #[cfg(test)]
@@ -407,81 +554,25 @@ pub(crate) async fn serve_tcp_listener(
         backend.clone(),
         Arc::new(crate::cert_reload::CertReloader::new()),
     ));
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    let api = Api {
-        state,
-        backend,
-        reloader: Some(reloader),
-    };
-    build_server(api).serve_with_incoming(incoming).await?;
-    Ok(())
+    Listener::Tcp(listener)
+        .serve(state, backend, Some(reloader), None)
+        .await
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(dead_code)]
 pub async fn serve(name: String, state: Arc<State>, backend: Arc<Backend>) -> Result<()> {
     serve_with_reloader(name, state, backend, None).await
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 pub async fn serve_with_reloader(
     name: String,
     state: Arc<State>,
     backend: Arc<Backend>,
     reloader: Option<Arc<crate::reload::ConfigReloader>>,
 ) -> Result<()> {
-    #[cfg(target_os = "android")]
-    use std::os::android::net::SocketAddrExt;
-    #[cfg(target_os = "linux")]
-    use std::os::linux::net::SocketAddrExt;
-
-    let name = name
-        .strip_prefix('@')
-        .context("API listen must be an abstract Unix socket")?;
-    let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
-    let listener = std::os::unix::net::UnixListener::bind_addr(&address)?;
-    listener.set_nonblocking(true)?;
-    let api = Api {
-        state,
-        backend,
-        reloader,
-    };
-    // Remnanode and the core run under the same UID. Abstract sockets have no
-    // filesystem permissions, so reject other UIDs before starting gRPC.
-    let uid = unsafe { libc::geteuid() };
-    let incoming = UnixListenerStream::new(UnixListener::from_std(listener)?)
-        .then(|accepted| async move {
-            // tonic retries a failed accept at once; EMFILE would spin a core.
-            if accepted.is_err() {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            accepted
-        })
-        .filter_map(move |accepted| match accepted {
-            Ok(stream) if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) => {
-                Some(Ok(stream))
-            }
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        });
-    build_server(api).serve_with_incoming(incoming).await?;
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-#[allow(dead_code)]
-pub async fn serve(_name: String, _state: Arc<State>, _backend: Arc<Backend>) -> Result<()> {
-    anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub async fn serve_with_reloader(
-    _name: String,
-    _state: Arc<State>,
-    _backend: Arc<Backend>,
-    _reloader: Option<Arc<crate::reload::ConfigReloader>>,
-) -> Result<()> {
-    anyhow::bail!("gRPC API abstract Unix socket is supported only on Linux and Android")
+    Listener::bind_unix(&name)?
+        .serve(state, backend, reloader, None)
+        .await
 }
 
 #[tonic::async_trait]
@@ -507,8 +598,16 @@ impl ConfigService for Api {
             .ok_or_else(|| Status::unavailable("config reloader not attached"))?;
         let req = request.into_inner();
         let result = if !req.config_json.is_empty() {
-            reloader.reload_from_json(&req.config_json).await
+            match &self.host_tun {
+                Some(tun) => tun.reload_json(reloader, &req.config_json).await,
+                None => reloader.reload_from_json(&req.config_json).await,
+            }
         } else if !req.config_paths.is_empty() {
+            if self.host_tun.is_some() {
+                return Err(Status::failed_precondition(
+                    "reload an embedded host TUN with config_json, not config_paths",
+                ));
+            }
             reloader.reload_from_paths(&req.config_paths).await
         } else {
             reloader.reload_from_disk().await
@@ -2235,59 +2334,17 @@ impl HandlerService for Api {
             return Err(Status::not_found("unknown inbound"));
         }
         api_visible_tag(&tag)?;
-        let _guard = self.state.mutations.lock().await;
-        let dynamic = self.state.dynamic_inbounds.write().unwrap().remove(&tag);
-        let is_dynamic = dynamic.is_some();
-        let mut users_to_cancel: Vec<Arc<Users>> = Vec::new();
-        let mut ss_to_cancel: Vec<Arc<crate::shadowsocks::Users>> = Vec::new();
-        if let Some(dynamic) = dynamic {
-            if let Some(users) = dynamic.users {
-                users_to_cancel.push(users);
-            }
-            if let Some(users) = dynamic.ss_users {
-                ss_to_cancel.push(users);
-            }
+        if self.host_tun.as_ref().is_some_and(|tun| tun.tag == tag) {
+            return Err(Status::failed_precondition(
+                "the host TUN is owned by the embedded instance",
+            ));
         }
-        if let Some(users) = self.state.inbounds.read().unwrap().get(&tag).cloned() {
-            users_to_cancel.push(users);
-        }
-        if let Some(users) = self.state.shadowsocks.read().unwrap().get(&tag).cloned() {
-            ss_to_cancel.push(users);
-        }
-        let hysteria = self.state.hysteria.read().unwrap().get(&tag).cloned();
-        let stopped = match &self.reloader {
-            Some(reloader) => reloader.stop_inbound(&tag).await,
-            None => false,
-        };
-        let existed = is_dynamic
-            || stopped
-            || !users_to_cancel.is_empty()
-            || !ss_to_cancel.is_empty()
-            || hysteria.is_some();
-        if !existed {
-            return Err(Status::not_found("unknown inbound"));
-        }
-        for users in users_to_cancel {
-            for user in users.read().unwrap().values() {
-                user.cancel();
-            }
-        }
-        for users in ss_to_cancel {
-            for client in users.read().unwrap().values() {
-                client.user.cancel();
-            }
-        }
-        if let Some(users) = hysteria {
-            for client in users.read().unwrap().values() {
-                client.user.cancel();
-            }
-        }
-        if !is_dynamic {
-            // A configured inbound is still in the file, so a later reload
-            // starts it again; until then ListInbounds must hide it.
-            self.state.removed_inbounds.write().unwrap().insert(tag);
-        }
-        Ok(Response::new(RemoveInboundResponse {}))
+        // Once removal begins, finish stopping the listener, revoking users and
+        // publishing the API view even if the RPC client disconnects.
+        let api = self.clone();
+        tokio::spawn(async move { api.remove_listener(tag).await })
+            .await
+            .map_err(|_| Status::internal("inbound removal task stopped"))?
     }
 
     async fn list_inbounds(
@@ -3380,6 +3437,7 @@ mod tests {
             state,
             backend: Arc::new(Backend::Native(router)),
             reloader: None,
+            host_tun: None,
         }
     }
 
@@ -3412,6 +3470,7 @@ mod tests {
                 state,
                 backend,
                 reloader: Some(reloader.clone()),
+                host_tun: None,
             },
             reloader,
         )
@@ -5375,6 +5434,7 @@ mod tests {
             state: state.clone(),
             backend: backend.clone(),
             reloader: Some(reloader),
+            host_tun: None,
         };
         let server_task = tokio::spawn(async move {
             let _ = build_server(api).serve_with_incoming(incoming).await;

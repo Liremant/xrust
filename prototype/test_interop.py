@@ -1,4 +1,5 @@
-"""Run from the isolated test container with the stage mounted at /src."""
+"""Loopback Xray → XRUST. Set XRAY and XRUST or mount the test stage at /src."""
+import argparse
 import hashlib
 import http.server
 import json
@@ -18,8 +19,8 @@ from contextlib import ExitStack
 from copy import deepcopy
 
 ROOT = pathlib.Path(os.environ.get("XRUST_TEST_ROOT", "/src"))
-XRAY = ROOT / "xray-go"
-PROTOTYPE = ROOT / "prototype/target/release/xrust"
+XRAY = os.environ.get("XRAY", ROOT / "xray-go")
+PROTOTYPE = os.environ.get("XRUST", ROOT / "prototype/target/release/xrust")
 ORIGINS = (18480, 18481, 18483)
 BODY = bytes(range(256)) * 4096
 
@@ -87,14 +88,16 @@ def wait_port(port, process):
     raise RuntimeError(f"process failed to listen on {port}")
 
 
-def run():
+def run(smoke=False):
+    if not __debug__:
+        raise RuntimeError("interop tests require Python assertions")
     with ExitStack() as stack:
         stage = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
         key, cert = stage / "origin.key", stage / "origin.crt"
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
              "-subj", "/CN=localhost", "-keyout", key, "-out", cert],
-            check=True, capture_output=True,
+            check=True, capture_output=True, timeout=10,
         )
         for port in ORIGINS:
             origin = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", port), Origin))
@@ -130,7 +133,7 @@ def run():
             wait_port(port, process)
             return process
 
-        keys = subprocess.check_output([XRAY, "x25519"], text=True)
+        keys = subprocess.check_output([XRAY, "x25519"], text=True, timeout=5)
         keys = dict(line.split(": ", 1) for line in keys.splitlines() if ": " in line)
         private_key = keys["PrivateKey"]
         public_key = keys.get("Password (PublicKey)") or keys.get("Password") or keys.get("PublicKey")
@@ -138,16 +141,29 @@ def run():
             raise RuntimeError("Xray did not return a public key")
         short_id = secrets.token_hex(8)
         client_id = str(uuid.uuid4())
-        server = {
-            "listen": "127.0.0.1:18443",
-            "targets": [f"127.0.0.1:{port}" for port in ORIGINS],
-            "uuid": client_id,
-            "server_name": "example.test",
-            "client_version": [26, 7, 28],
-            "short_id": short_id,
-            "private_key": private_key,
+        plain_id = str(uuid.uuid4())
+        reality = {
+            "target": f"127.0.0.1:{ORIGINS[2]}", "serverNames": ["example.test"],
+            "privateKey": private_key, "shortIds": [short_id],
         }
-        start("rust", [PROTOTYPE, write_config("rust.json", server)], 18443)
+        server = {
+            "log": {"loglevel": "debug"},
+            "inbounds": [{
+                "tag": "reality", "listen": "127.0.0.1", "port": 18443, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": [
+                    {"id": client_id, "flow": "xtls-rprx-vision"}, {"id": plain_id},
+                ]},
+                "streamSettings": {"network": "raw", "security": "reality", "realitySettings": reality},
+            }],
+            "outbounds": [{
+                "tag": "direct", "protocol": "freedom",
+                "settings": {"finalRules": [
+                    {"action": "allow", "ip": ["127.0.0.1/32"], "port": ",".join(map(str, ORIGINS))},
+                    {"action": "block"},
+                ]},
+            }],
+        }
+        start("rust", [PROTOTYPE, "run", "-c", write_config("rust.json", server)], 18443)
         client = {
             "log": {"loglevel": "warning"},
             "inbounds": [{"port": 11080, "listen": "127.0.0.1", "protocol": "socks"}],
@@ -179,7 +195,8 @@ def run():
         def fetch(port, url, succeeds=True, upload=False):
             method = ["--data-binary", "@-"] if upload else []
             result = subprocess.run(
-                ["curl", "-fkSs", "--max-time", "8", "--socks5-hostname",
+                # Neither .curlrc nor NO_PROXY may bypass the client for 127.0.0.1.
+                ["curl", "-q", "-fkSs", "--max-time", "8", "--noproxy", "", "--socks5-hostname",
                  f"127.0.0.1:{port}", *method, url],
                 input=BODY if upload else None,
                 capture_output=True,
@@ -205,6 +222,7 @@ def run():
             outbound = config["outbounds"][0]
             user = outbound["settings"]["vnext"][0]["users"][0]
             if name == "plain":
+                user["id"] = plain_id
                 del user["flow"]
             if name == "wrong-uuid":
                 user["id"] = str(uuid.uuid4())
@@ -212,6 +230,9 @@ def run():
                 outbound["streamSettings"]["realitySettings"]["shortId"] = secrets.token_hex(8)
             start_client(name, config, port)
             fetch(port, f"http://127.0.0.1:{ORIGINS[0]}/", succeeds=name == "plain")
+
+        if smoke:
+            return
 
         proxy_port = 18449
         proxy_server = {
@@ -224,10 +245,7 @@ def run():
                 "streamSettings": {
                     "network": "raw", "security": "reality",
                     "sockopt": {"acceptProxyProtocol": True},
-                    "realitySettings": {
-                        "target": f"127.0.0.1:{ORIGINS[2]}", "serverNames": ["example.test"],
-                        "privateKey": private_key, "shortIds": [short_id],
-                    },
+                    "realitySettings": reality,
                 },
             }],
             "outbounds": [{
@@ -423,4 +441,6 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--smoke", action="store_true", help="run only the RAW/REALITY cases")
+    run(smoke=parser.parse_args().smoke)
