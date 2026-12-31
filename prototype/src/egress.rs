@@ -65,12 +65,37 @@ pub struct Outbound {
 pub struct MuxSettings {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, alias = "maxInnerConns")]
     pub concurrency: i32,
-    #[serde(default)]
+    #[serde(default, alias = "xudpMaxInnerConns")]
     pub xudp_concurrency: i32,
     #[serde(default, rename = "xudpProxyUDP443")]
     pub xudp_proxy_udp443: String,
+    #[serde(default)]
+    pub max_reuse_times: i32,
+    #[serde(default)]
+    pub xudp_max_reuse_times: i32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VlessMultiplexSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, alias = "concurrency")]
+    pub max_inner_conns: i32,
+    #[serde(default, alias = "xudpConcurrency")]
+    pub xudp_max_inner_conns: i32,
+    #[serde(default, rename = "xudpProxyUDP443")]
+    pub xudp_proxy_udp443: String,
+    #[serde(default)]
+    pub max_reuse_times: i32,
+    #[serde(default)]
+    pub xudp_max_reuse_times: i32,
 }
 
 #[derive(Clone, Default)]
@@ -288,6 +313,10 @@ impl Egress {
                 Self::Direct(direct)
             }
             "blackhole" | "block" => {
+                crate::log::warn(
+                    "infra/conf",
+                    "[Warning] The feature \"blackhole\" outbound is deprecated. Please use \"freedom\" outbound with a blocking \"firewall\" rule instead.",
+                );
                 if empty(&settings) {
                     Self::Block
                 } else {
@@ -311,6 +340,12 @@ impl Egress {
             }
             "dns" => Self::Dns(DnsOutbound::compile(settings)?),
             "http" => {
+                if settings.get("servers").is_some() {
+                    crate::log::warn(
+                        "infra/conf",
+                        "[Warning] The feature HTTP outbound \"settings.servers\" is deprecated. Please use flat \"settings\" (\"address\", \"port\", ... directly in \"settings\") instead.",
+                    );
+                }
                 let proxy: HttpSettings = serde_json::from_value(settings)?;
                 let server = proxy.into_server()?;
                 let stream = proxy_stream(&outbound.tag, stream, &server.address, true)?;
@@ -318,6 +353,10 @@ impl Egress {
             }
             "socks" => {
                 let server = if settings.get("servers").is_some() {
+                    crate::log::warn(
+                        "infra/conf",
+                        "[Warning] The feature SOCKS outbound \"settings.servers\" is deprecated. Please use flat \"settings\" (\"address\", \"port\", ... directly in \"settings\") instead.",
+                    );
                     only(
                         serde_json::from_value::<SocksSettings>(settings)?.servers,
                         "SOCKS server",
@@ -336,6 +375,7 @@ impl Egress {
                 };
                 let mut proxy = VlessProxy::compile(settings, stream, mux)?.with_tag(outbound.tag);
                 if smux.is_some() {
+                    ensure!(proxy.mux.is_none(), "smux conflicts with enabled mux");
                     ensure!(
                         matches!(proxy.transport, Transport::Raw) && proxy.encryption.is_none(),
                         "smux requires raw VLESS with encryption none"
@@ -351,7 +391,15 @@ impl Egress {
                 proxy.smux = smux;
                 Self::Vless(proxy)
             }
-            "shadowsocks" => Self::Shadowsocks(crate::shadowsocks::Remote::parse(settings)?),
+            "shadowsocks" => {
+                if settings.get("servers").is_some() {
+                    crate::log::warn(
+                        "infra/conf",
+                        "[Warning] The feature Shadowsocks outbound \"settings.servers\" is deprecated. Please use flat \"settings\" (\"address\", \"port\", ... directly in \"settings\") instead.",
+                    );
+                }
+                Self::Shadowsocks(crate::shadowsocks::Remote::parse(settings)?)
+            }
             "hysteria" | "hysteria2" => Self::Hysteria(hysteria(settings, stream)?),
             "wireguard" => Self::WireGuard(crate::wireguard::Outbound::parse(settings)?),
             _ => bail!("unsupported native outbound {}", outbound.protocol),
@@ -511,16 +559,32 @@ async fn connect_sockopt(host: &str, port: u16, sockopt: &OutboundSockopt) -> Re
 
 /// Xray also takes one server written directly into `settings`.
 fn nested_vless(mut settings: serde_json::Value) -> serde_json::Value {
+    if settings.get("vnext").is_some() {
+        crate::log::warn(
+            "infra/conf",
+            "[Warning] The feature VLESS outbound \"settings.vnext\" is deprecated. Please use flat \"settings\" (\"address\", \"port\", ... directly in \"settings\") instead.",
+        );
+        return settings;
+    }
     let Some(flat) = settings
         .as_object_mut()
-        .filter(|object| object.contains_key("address") && !object.contains_key("vnext"))
+        .filter(|object| object.contains_key("address"))
     else {
         return settings;
     };
     let address = flat.remove("address");
     let port = flat.remove("port");
+    let multiplex = flat.remove("multiplex");
     let user = std::mem::take(flat);
-    serde_json::json!({"vnext": [{"address": address, "port": port, "users": [user]}]})
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "vnext".into(),
+        serde_json::json!([{"address": address, "port": port, "users": [user]}]),
+    );
+    if let Some(multiplex) = multiplex {
+        out.insert("multiplex".into(), multiplex);
+    }
+    serde_json::Value::Object(out)
 }
 
 fn decode_hex(text: &str) -> Result<Vec<u8>> {
@@ -714,12 +778,14 @@ impl Noise {
 pub struct Direct {
     #[serde(default, alias = "domainStrategy")]
     pub target_strategy: Strategy,
-    #[serde(default)]
+    #[serde(default, alias = "firewall")]
     pub final_rules: Vec<FinalRule>,
     #[serde(default)]
     redirect: String,
     #[serde(default)]
     user_level: u32,
+    #[serde(default)]
+    proxy_protocol: Option<u32>,
     #[serde(default)]
     fragment: Option<FreedomFragmentConfig>,
     #[serde(default)]
@@ -749,6 +815,44 @@ struct DirectStream {
     sockopt: OutboundSockopt,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirewallReply {
+    None,
+    Http,
+    Custom(Vec<u8>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FirewallReplyConfig {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    custom_response_data: String,
+}
+
+impl TryFrom<FirewallReplyConfig> for FirewallReply {
+    type Error = anyhow::Error;
+
+    fn try_from(cfg: FirewallReplyConfig) -> Result<Self> {
+        match cfg.kind.to_ascii_lowercase().as_str() {
+            "" | "none" => Ok(Self::None),
+            "http" => Ok(Self::Http),
+            "custom" => {
+                let bytes = STANDARD
+                    .decode(cfg.custom_response_data.trim())
+                    .or_else(|_| {
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(cfg.custom_response_data.trim())
+                    })
+                    .context("invalid firewall reply customResponseData base64")?;
+                Ok(Self::Custom(bytes))
+            }
+            other => bail!("unsupported firewall reply type: {other}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "FinalRuleConfig")]
 pub struct FinalRule {
@@ -760,9 +864,11 @@ pub struct FinalRule {
     pub port: String,
     /// Empty matches every network; this core's freedom dials only TCP here.
     pub network: Vec<String>,
+    /// Optional reply for `block` rules (`none`, `http`, or `custom`).
+    pub reply: Option<FirewallReply>,
 }
 
-/// `finalRules[]` as written; `delay`, `logLevel` and `blockDelay` are accepted
+/// `firewall[]` / `finalRules[]` as written; `delay`, `logLevel` and `blockDelay` are accepted
 /// for Xray compatibility and have no effect here.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -780,6 +886,8 @@ struct FinalRuleConfig {
     log_level: Option<String>,
     #[serde(default)]
     block_delay: Option<serde_json::Value>,
+    #[serde(default)]
+    reply: Option<FirewallReplyConfig>,
 }
 
 impl TryFrom<FinalRuleConfig> for FinalRule {
@@ -796,9 +904,11 @@ impl TryFrom<FinalRuleConfig> for FinalRule {
             action == "block"
                 || (cfg.delay.is_none()
                     && cfg.block_delay.is_none()
+                    && cfg.reply.is_none()
                     && cfg.log_level.as_deref().is_none_or(str::is_empty)),
-            "delay and logLevel are only supported for block finalRules"
+            "delay, reply and logLevel are only supported for block firewall rules"
         );
+        let reply = cfg.reply.map(FirewallReply::try_from).transpose()?;
         let network = match cfg.network {
             None | Some(serde_json::Value::Null) => Vec::new(),
             Some(serde_json::Value::String(text)) => split_list(&text),
@@ -837,6 +947,7 @@ impl TryFrom<FinalRuleConfig> for FinalRule {
             ip,
             port,
             network,
+            reply,
         })
     }
 }
@@ -873,11 +984,23 @@ impl Direct {
         stream: serde_json::Value,
         send_through: Option<IpAddr>,
     ) -> Result<Self> {
+        if settings.get("finalRules").is_some() {
+            crate::log::warn(
+                "infra/conf",
+                "[Warning] The feature freedom \"settings.finalRules\" is deprecated. Please use \"firewall\" instead.",
+            );
+        }
         let mut direct: Self = if settings.is_null() {
             Self::default()
         } else {
             serde_json::from_value(settings)?
         };
+        if direct.proxy_protocol.is_some() {
+            crate::log::warn(
+                "infra/conf",
+                "[Warning] The feature freedom \"settings.proxyProtocol\" is deprecated. Please use \"finalmask.tcp\" with \"proxy-protocol\" instead.",
+            );
+        }
         let stream: DirectStream = if stream.is_null() {
             DirectStream::default()
         } else {
@@ -1793,6 +1916,8 @@ pub enum VlessStream {
 #[serde(deny_unknown_fields)]
 struct VlessSettings {
     vnext: Vec<VlessServer>,
+    #[serde(default)]
+    multiplex: Option<VlessMultiplexSettings>,
 }
 
 #[derive(Deserialize)]
@@ -2180,16 +2305,54 @@ impl VlessProxy {
             },
             _ => None,
         };
-        let mux = match mux {
-            Some(m) => crate::mux::MuxConfig::compile(
+        let mux = if let Some(m) = settings.multiplex {
+            crate::mux::MuxConfig::compile_multiplex(
                 m.enabled,
-                m.concurrency,
-                m.xudp_concurrency,
+                m.max_inner_conns,
+                m.xudp_max_inner_conns,
                 &m.xudp_proxy_udp443,
+                m.max_reuse_times,
+                m.xudp_max_reuse_times,
             )?
-            .map(crate::mux::MuxClient::new),
-            None => None,
+            .map(crate::mux::MuxClient::new)
+        } else {
+            match mux {
+                Some(m) => {
+                    ensure!(
+                        m.max_reuse_times >= 0,
+                        "mux maxReuseTimes must not be negative: {}",
+                        m.max_reuse_times
+                    );
+                    ensure!(
+                        m.xudp_max_reuse_times >= 0,
+                        "mux xudpMaxReuseTimes must not be negative: {}",
+                        m.xudp_max_reuse_times
+                    );
+                    crate::mux::MuxConfig::compile(
+                        m.enabled,
+                        m.concurrency,
+                        m.xudp_concurrency,
+                        &m.xudp_proxy_udp443,
+                    )?
+                    .map(|mut cfg| {
+                        if m.max_reuse_times > 0 {
+                            cfg.tcp_max_reuse = m.max_reuse_times as usize;
+                        }
+                        if m.xudp_max_reuse_times > 0 {
+                            cfg.xudp_max_reuse = m.xudp_max_reuse_times as usize;
+                        }
+                        crate::mux::MuxClient::new(cfg)
+                    })
+                }
+                None => None,
+            }
         };
+        if mux.is_some() && matches!(transport, Transport::Xhttp { .. }) {
+            crate::log::warn(
+                "infra/conf",
+                "ATTENTION: Using VLESS Multiplex over XHTTP XMUX",
+            );
+        }
         Ok(Self {
             tag: String::new(),
             plain_http1,
@@ -2229,11 +2392,12 @@ impl VlessProxy {
             matches!(network, Some("xhttp" | "splithttp")),
             "network must be xhttp"
         );
-        let settings = serde_json::json!({"vnext": [{
+        let settings = serde_json::json!({
             "address": address,
             "port": port,
-            "users": [{"id": id, "encryption": "none"}],
-        }]});
+            "id": id,
+            "encryption": "none",
+        });
         let download = Self::compile(settings, stream, None)?;
         ensure!(download.download.is_none(), "nested downloadSettings");
         Ok(download)
@@ -4645,5 +4809,248 @@ mod send_through_tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n";
         assert_eq!(parse_doh_response(chunked).unwrap(), b"abc");
         assert!(parse_doh_response(b"HTTP/1.1 502 Bad Gateway\r\n\r\nabc").is_err());
+    }
+
+    #[test]
+    fn blackhole_and_block_outbounds_still_compile() {
+        let bh: Outbound = serde_json::from_value(json!({
+            "tag": "bh",
+            "protocol": "blackhole",
+            "settings": {"response": {"type": "http"}}
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(bh).unwrap(), Egress::BlockHttp));
+
+        let blk: Outbound = serde_json::from_value(json!({
+            "tag": "blk",
+            "protocol": "block"
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(blk).unwrap(), Egress::Block));
+    }
+
+    #[test]
+    fn freedom_firewall_reply_and_proxy_protocol() {
+        let outbound: Outbound = serde_json::from_value(json!({
+            "tag": "direct",
+            "protocol": "freedom",
+            "settings": {
+                "proxyProtocol": 1,
+                "firewall": [
+                    {"action": "block", "port": 80, "reply": {"type": "http"}},
+                    {"action": "block", "port": 443, "reply": {"type": "custom", "customResponseData": "SGVsbG8="}},
+                    {"action": "block", "port": 25, "reply": {"type": "none"}},
+                    {"action": "allow"}
+                ]
+            }
+        }))
+        .unwrap();
+        let Egress::Direct(direct) = Egress::compile(outbound).unwrap() else {
+            panic!("expected freedom egress");
+        };
+        assert_eq!(direct.final_rules.len(), 4);
+        assert_eq!(direct.final_rules[0].reply, Some(FirewallReply::Http));
+        assert_eq!(
+            direct.final_rules[1].reply,
+            Some(FirewallReply::Custom(b"Hello".to_vec()))
+        );
+        assert_eq!(direct.final_rules[2].reply, Some(FirewallReply::None));
+        assert_eq!(direct.final_rules[3].reply, None);
+
+        // `reply` on `allow` rule must be rejected.
+        let bad_allow: Outbound = serde_json::from_value(json!({
+            "tag": "bad",
+            "protocol": "freedom",
+            "settings": {
+                "firewall": [{"action": "allow", "reply": {"type": "http"}}]
+            }
+        }))
+        .unwrap();
+        assert!(Egress::compile(bad_allow).is_err());
+
+        // Invalid base64 in `customResponseData` must be rejected.
+        let bad_b64: Outbound = serde_json::from_value(json!({
+            "tag": "bad-b64",
+            "protocol": "freedom",
+            "settings": {
+                "firewall": [{"action": "block", "reply": {"type": "custom", "customResponseData": "!!!not-base64!!!"}}]
+            }
+        }))
+        .unwrap();
+        assert!(Egress::compile(bad_b64).is_err());
+    }
+
+    #[test]
+    fn outbounds_support_both_flat_and_legacy_vnext_servers() {
+        // VLESS flat & legacy vnext
+        let vless_flat: Outbound = serde_json::from_value(json!({
+            "tag": "vless-flat",
+            "protocol": "vless",
+            "settings": {
+                "address": "example.com",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000001",
+                "encryption": "none",
+                "level": 0,
+                "email": "a@b.c"
+            },
+            "streamSettings": {"network": "raw", "security": "none"}
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(vless_flat).unwrap(), Egress::Vless(_)));
+
+        let vless_vnext: Outbound = serde_json::from_value(json!({
+            "tag": "vless-vnext",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "example.com",
+                    "port": 443,
+                    "users": [{"id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}]
+                }]
+            },
+            "streamSettings": {"network": "raw", "security": "none"}
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(vless_vnext).unwrap(), Egress::Vless(_)));
+
+        // Shadowsocks flat & legacy servers
+        let ss_flat: Outbound = serde_json::from_value(json!({
+            "tag": "ss-flat",
+            "protocol": "shadowsocks",
+            "settings": {
+                "address": "example.com",
+                "port": 8388,
+                "method": "chacha20-ietf-poly1305",
+                "password": "secret"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(ss_flat).unwrap(), Egress::Shadowsocks(_)));
+
+        let ss_servers: Outbound = serde_json::from_value(json!({
+            "tag": "ss-servers",
+            "protocol": "shadowsocks",
+            "settings": {
+                "servers": [{
+                    "address": "example.com",
+                    "port": 8388,
+                    "method": "chacha20-ietf-poly1305",
+                    "password": "secret"
+                }]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(ss_servers).unwrap(), Egress::Shadowsocks(_)));
+
+        // SOCKS flat & legacy servers
+        let socks_flat: Outbound = serde_json::from_value(json!({
+            "tag": "socks-flat",
+            "protocol": "socks",
+            "settings": {"address": "127.0.0.1", "port": 1080, "user": "u", "pass": "p"}
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(socks_flat).unwrap(), Egress::Socks(_)));
+
+        let socks_servers: Outbound = serde_json::from_value(json!({
+            "tag": "socks-servers",
+            "protocol": "socks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(socks_servers).unwrap(), Egress::Socks(_)));
+
+        // HTTP flat & legacy servers
+        let http_flat: Outbound = serde_json::from_value(json!({
+            "tag": "http-flat",
+            "protocol": "http",
+            "settings": {"address": "127.0.0.1", "port": 8080, "user": "u", "pass": "p"}
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(http_flat).unwrap(), Egress::Http(_)));
+
+        let http_servers: Outbound = serde_json::from_value(json!({
+            "tag": "http-servers",
+            "protocol": "http",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": 8080}]}
+        }))
+        .unwrap();
+        assert!(matches!(Egress::compile(http_servers).unwrap(), Egress::Http(_)));
+    }
+
+    #[test]
+    fn vless_settings_multiplex_config_and_validation() {
+        let flat_mux: Outbound = serde_json::from_value(json!({
+            "tag": "vless-mux",
+            "protocol": "vless",
+            "settings": {
+                "address": "example.com",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000001",
+                "encryption": "none",
+                "multiplex": {
+                    "maxInnerConns": 4,
+                    "xudpMaxInnerConns": 8,
+                    "xudpProxyUDP443": "allow",
+                    "maxReuseTimes": 512,
+                    "xudpMaxReuseTimes": 256
+                }
+            },
+            "streamSettings": {"network": "raw", "security": "none"}
+        }))
+        .unwrap();
+        let Egress::Vless(proxy) = Egress::compile(flat_mux).unwrap() else {
+            panic!("expected vless egress");
+        };
+        let mux = proxy.mux().expect("multiplex should be enabled");
+        assert!(mux.tcp_enabled());
+        assert!(mux.xudp_enabled());
+        assert_eq!(mux.udp443(), crate::mux::Udp443Policy::Allow);
+
+        // Aliases `concurrency` and `xudpConcurrency` + default xudpProxyUDP443="reject"
+        let alias_mux: Outbound = serde_json::from_value(json!({
+            "tag": "vless-mux-alias",
+            "protocol": "vless",
+            "settings": {
+                "address": "example.com",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000001",
+                "encryption": "none",
+                "multiplex": {
+                    "concurrency": 6,
+                    "xudpConcurrency": 12
+                }
+            },
+            "streamSettings": {"network": "xhttp", "security": "none"}
+        }))
+        .unwrap();
+        let Egress::Vless(proxy) = Egress::compile(alias_mux).unwrap() else {
+            panic!("expected vless egress");
+        };
+        let mux = proxy.mux().expect("multiplex should be enabled");
+        assert_eq!(mux.udp443(), crate::mux::Udp443Policy::Reject);
+
+        // Negative values must be rejected.
+        for bad_field in [
+            json!({"maxInnerConns": -1}),
+            json!({"xudpMaxInnerConns": -2}),
+            json!({"maxReuseTimes": -1}),
+            json!({"xudpMaxReuseTimes": -5}),
+        ] {
+            let bad: Outbound = serde_json::from_value(json!({
+                "tag": "vless-mux-bad",
+                "protocol": "vless",
+                "settings": {
+                    "address": "example.com",
+                    "port": 443,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "encryption": "none",
+                    "multiplex": bad_field
+                },
+                "streamSettings": {"network": "raw", "security": "none"}
+            }))
+            .unwrap();
+            assert!(Egress::compile(bad).is_err(), "expected error for {bad_field}");
+        }
     }
 }
