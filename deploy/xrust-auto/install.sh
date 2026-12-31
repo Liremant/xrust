@@ -757,7 +757,8 @@ attempt() {
     fi
     log "старт $kind $tag"
     start=$(date +%s)
-    setpriv --pdeathsig KILL -- "$bin" "$@" &
+    # RemnaNode 3.4.3: s6 посылает SIGKILL через 3 с. Оставляем время на очистку state/running.
+    XRUST_DRAIN_TIMEOUT_SECS=${XRUST_DRAIN_TIMEOUT_SECS:-2} setpriv --pdeathsig KILL -- "$bin" "$@" &
     child=$!
     [ "$term" = 1 ] && kill -TERM "$child" 2>/dev/null
     mon=

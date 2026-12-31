@@ -380,7 +380,7 @@ class ReleaseTests(unittest.TestCase):
                 bad.chmod(0o755)
                 (data / 'trusted/v1000').write_text(install.sha256(bad) + '\n')
                 (state / 'pending').write_text('v1000\n')
-            with subprocess.Popen(['sh', wrapper, '-config', config], env=env) as proc:
+            with socket.socket() as held, subprocess.Popen(['sh', wrapper, '-config', config], env=env) as proc:
                 try:
                     deadline = time.monotonic() + 15
                     while (state / 'pending').exists() or not (state / 'running').exists():
@@ -397,13 +397,20 @@ class ReleaseTests(unittest.TestCase):
                                              '--noproxy', '', '--socks5-hostname', f'127.0.0.1:{port}',
                                              url + '/releases/latest'], capture_output=True, timeout=12, check=True)
                     self.assertEqual(result.stdout, expected)
+                    # RemnaNode's s6 kills the wrapper after 3s, even with an active session.
+                    held.settimeout(3)
+                    held.connect(('127.0.0.1', port))
+                    held.sendall(b'\x05\x01\x00')
+                    with held.makefile('rb') as reply:
+                        self.assertEqual(reply.read(2), b'\x05\x00')
                 finally:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=5)
+                        proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         raise
+            self.assertEqual(proc.returncode, 0)
             self.assertFalse((state / 'running').exists())
 
 
