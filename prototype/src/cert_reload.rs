@@ -62,7 +62,7 @@ impl ReloadableTlsAcceptor {
 
     /// Returns the currently active `ServerConfig` for a new TLS handshake.
     pub fn current(&self) -> Arc<ServerConfig> {
-        self.current.read().unwrap().clone()
+        self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Immediately reloads the certificate and key from disk.
@@ -76,14 +76,14 @@ impl ReloadableTlsAcceptor {
         let mtimes: Vec<FileStamp> = reloader.paths.iter().map(|p| file_mtime(p)).collect();
         match (reloader.builder)() {
             Ok(next) => {
-                *self.current.write().unwrap() = next;
-                *reloader.last_mtimes.lock().unwrap() = mtimes;
+                *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
+                *reloader.last_mtimes.lock().unwrap_or_else(|e| e.into_inner()) = mtimes;
                 Ok(())
             }
             Err(error) => {
                 // Remember the files that failed, so the periodic check does not
                 // repeat the warning until they change again.
-                *reloader.last_mtimes.lock().unwrap() = mtimes;
+                *reloader.last_mtimes.lock().unwrap_or_else(|e| e.into_inner()) = mtimes;
                 let display_path = reloader
                     .paths
                     .first()
@@ -107,7 +107,11 @@ impl ReloadableTlsAcceptor {
             return false;
         };
         let current_mtimes: Vec<FileStamp> = reloader.paths.iter().map(|p| file_mtime(p)).collect();
-        let prev = reloader.last_mtimes.lock().unwrap().clone();
+        let prev = reloader
+            .last_mtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if current_mtimes == prev {
             return false;
         }
@@ -136,7 +140,10 @@ impl CertReloader {
 
     pub fn register(&self, acceptor: &Arc<ReloadableTlsAcceptor>) {
         if acceptor.reloader.is_some() {
-            self.targets.lock().unwrap().push(Arc::downgrade(acceptor));
+            self.targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Arc::downgrade(acceptor));
         }
     }
 
@@ -167,7 +174,7 @@ impl CertReloader {
     }
 
     fn live_targets(&self) -> Vec<Arc<ReloadableTlsAcceptor>> {
-        let mut guard = self.targets.lock().unwrap();
+        let mut guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
         let mut live = Vec::with_capacity(guard.len());
         guard.retain(|weak| {
             if let Some(strong) = weak.upgrade() {

@@ -528,13 +528,21 @@ async fn connect_proxy(
             config,
             name,
             ech_resolver,
+            require_mlkem,
             ..
         } => {
             let tls_config = match ech_resolver {
                 Some(resolver) => resolver.resolve_config(config).await?,
                 None => config.clone(),
             };
-            Box::new(TlsStream::connect_masked(tcp, tls_config, name.clone(), None).await?)
+            let tls = TlsStream::connect_masked(tcp, tls_config, name.clone(), None).await?;
+            if *require_mlkem
+                && tls.negotiated_key_exchange_group()
+                    != Some(rustls::crypto::kx::NamedGroup::X25519MLKEM768)
+            {
+                bail!("outbound requires X25519MLKEM768 key exchange, but peer negotiated a classical group");
+            }
+            Box::new(tls)
         }
     };
     Ok((stream, peer))
@@ -3015,18 +3023,26 @@ struct EchResolver {
     provider: Arc<rustls::crypto::CryptoProvider>,
     pins: Vec<[u8; 32]>,
     profile: Option<ClientHelloProfile>,
-    cache: tokio::sync::Mutex<Option<EchCacheEntry>>,
+    cache: tokio::sync::RwLock<Option<EchCacheEntry>>,
 }
 
 impl EchResolver {
     async fn resolve_config(&self, fallback: &Arc<ClientConfig>) -> Result<Arc<ClientConfig>> {
         {
-            let guard = self.cache.lock().await;
-            if let Some(entry) = guard.as_ref() {
-                if tokio::time::Instant::now() < entry.expires_at {
-                    return Ok(entry.config.clone());
-                }
+            let guard = self.cache.read().await;
+            if let Some(entry) = guard.as_ref()
+                && tokio::time::Instant::now() < entry.expires_at
+            {
+                return Ok(entry.config.clone());
             }
+        }
+        // Hold the write lock across the DNS refresh to coalesce concurrent
+        // lookups and prevent a cache stampede on cold or expired entries.
+        let mut guard = self.cache.write().await;
+        if let Some(entry) = guard.as_ref()
+            && tokio::time::Instant::now() < entry.expires_at
+        {
+            return Ok(entry.config.clone());
         }
         let query = build_https_rr_query(&self.query_name)?;
         let response = match &self.dns_server {
@@ -3064,7 +3080,6 @@ impl EchResolver {
         tls.resumption = rustls::client::Resumption::disabled();
         let arc = Arc::new(tls);
         let ttl_secs = u64::from(ttl).clamp(60, 3600);
-        let mut guard = self.cache.lock().await;
         *guard = Some(EchCacheEntry {
             config: arc.clone(),
             expires_at: tokio::time::Instant::now() + Duration::from_secs(ttl_secs),
@@ -3198,7 +3213,7 @@ fn parse_ech_setting(
                 provider,
                 pins,
                 profile,
-                cache: tokio::sync::Mutex::new(None),
+                cache: tokio::sync::RwLock::new(None),
             })),
         ));
     }

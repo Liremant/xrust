@@ -1141,7 +1141,12 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 let _ = client_write.shutdown().await;
                 Ok::<_, anyhow::Error>(())
             };
-            half_close::join(up, down, progress.clone()).await?;
+            half_close::until_idle(
+                half_close::join(up, down, progress.clone()),
+                progress.clone(),
+                FALLBACK_CONN_IDLE,
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -1801,7 +1806,7 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 && let Some(tcp) =
                     (&mut socket as &mut dyn std::any::Any).downcast_mut::<TcpStream>()
             {
-                splice::copy_tcp(tcp, &mut site).await?;
+                splice::copy_tcp(tcp, &mut site, FALLBACK_CONN_IDLE).await?;
             } else {
                 let (mut cr, mut cw) = tokio::io::split(socket);
                 let (mut sr, mut sw) = site.split();
@@ -1855,7 +1860,7 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// Completes one handshake with the target to see what it sends afterwards.
-async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> Vec<usize> {
+async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> Option<Vec<usize>> {
     static ROOTS: std::sync::LazyLock<Option<Arc<rustls::RootCertStore>>> =
         std::sync::LazyLock::new(|| dns::system_roots().ok().map(Arc::new));
     let probe = async {
@@ -1916,22 +1921,23 @@ async fn probe_post_handshake(site: &RealitySite<'_>, name: &str, class: u8) -> 
         let lengths = try_probe(build_probe_cfg(profile)?).await?;
         Ok::<_, anyhow::Error>(lengths)
     };
-    // As upstream, a failed probe means no post-handshake records for this key.
+    // Return None on error/timeout so PostHandshake retries after cooldown
+    // instead of permanently caching an empty flight.
     match timeout(mimic::PROBE_TIMEOUT, probe).await {
-        Ok(Ok(lengths)) => lengths,
+        Ok(Ok(lengths)) => Some(lengths),
         Ok(Err(error)) => {
             log::warn(
                 "transport/internet/reality",
                 &format!("target probe failed for {name}: {error:#}"),
             );
-            Vec::new()
+            None
         }
         Err(_) => {
             log::warn(
                 "transport/internet/reality",
                 &format!("target probe timed out for {name}"),
             );
-            Vec::new()
+            None
         }
     }
 }
@@ -1959,14 +1965,13 @@ pub(crate) fn start_probes(inbound: &Arc<Inbound>) {
                 else {
                     return;
                 };
-                let unknown = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
                 let site = RealitySite {
                     target,
                     fragment: None,
                     proxy_version: *fallback_proxy_version,
                     limits: Default::default(),
-                    peer: unknown,
-                    listener: unknown,
+                    peer: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 12345)),
+                    listener: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 443)),
                 };
                 post_handshake
                     .lengths(&name, class, || probe_post_handshake(&site, &name, class))
@@ -2008,7 +2013,9 @@ async fn connect_reality_target(
         )?)),
         RealityTarget::Domain(target) => {
             let mut addresses = target.addresses().await?;
-            addresses.retain(|address| canonical_address(*address) != listener);
+            addresses.retain(|address| {
+                !RealityTarget::Address(canonical_address(*address)).points_to(listener)
+            });
             ensure!(
                 !addresses.is_empty(),
                 "REALITY fallback has no usable address"

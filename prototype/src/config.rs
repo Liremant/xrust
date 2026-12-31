@@ -972,6 +972,30 @@ impl InboundTlsSettings {
             !self.allow_insecure,
             "allowInsecure has been removed; use pinnedPeerCertSha256 and verifyPeerCertByName"
         );
+        if !self._cipher_suites.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "inbound tlsSettings.cipherSuites is not enforced by rustls and will be ignored",
+            );
+        }
+        if !self._curve_preferences.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "inbound tlsSettings.curvePreferences is not enforced by rustls and will be ignored",
+            );
+        }
+        if !self._ech_server_keys.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "inbound tlsSettings.echServerKeys is not supported and will be ignored",
+            );
+        }
+        if !self._master_key_log.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "inbound tlsSettings.masterKeyLog is not supported and will be ignored",
+            );
+        }
         let provider = tls_provider(&self.min_version, &self.max_version)?;
         self.keep_server_certificates();
         ensure!(
@@ -1118,7 +1142,11 @@ impl ServerCredentialResolver for StaticCertificate {
                 .into(),
             ));
         }
-        self.loaded[0].credential.resolve(hello)
+        self.loaded
+            .first()
+            .ok_or_else(|| rustls::Error::General("no inbound TLS certificates".into()))?
+            .credential
+            .resolve(hello)
     }
 }
 
@@ -1583,6 +1611,17 @@ struct RealitySettings {
     _mldsa65_verify: serde::de::IgnoredAny,
 }
 
+impl Drop for RealitySettings {
+    fn drop(&mut self) {
+        // Best-effort zeroize secret key material before freeing.
+        unsafe {
+            self.private_key.as_bytes_mut().fill(0);
+            self.mldsa65_seed.as_bytes_mut().fill(0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Decodes `realitySettings`. Xray reads both `target` and its older name
 /// `dest` and uses `target` when a profile carries both.
 fn reality_settings(mut value: serde_json::Value) -> Result<RealitySettings> {
@@ -1603,7 +1642,7 @@ pub enum RealityTarget {
 impl RealityTarget {
     /// A literal address that is certainly this listener. A domain is only
     /// resolved per connection, which drops the listener's own address.
-    fn points_to(&self, listener: SocketAddr) -> bool {
+    pub(crate) fn points_to(&self, listener: SocketAddr) -> bool {
         match self {
             Self::Address(address) => {
                 *address == listener
@@ -1852,11 +1891,68 @@ pub(crate) fn client_hello_has_mlkem768_share(handshake: &[u8]) -> bool {
     parse().unwrap_or(false)
 }
 
+const MAX_REALITY_REPLAY_ENTRIES: usize = 65_536;
+const MIN_REALITY_REPLAY_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct ReplayCache {
+    ttl: Duration,
+    inner: std::sync::Mutex<ReplayCacheInner>,
+}
+
+#[derive(Debug, Default)]
+struct ReplayCacheInner {
+    map: HashMap<[u8; 32], std::time::Instant>,
+    order: std::collections::VecDeque<([u8; 32], std::time::Instant)>,
+}
+
+impl ReplayCache {
+    fn new(skew: Duration) -> Self {
+        Self {
+            ttl: skew.max(MIN_REALITY_REPLAY_TTL),
+            inner: std::sync::Mutex::new(ReplayCacheInner::default()),
+        }
+    }
+
+    /// Returns `true` if `token` has not been seen within `self.ttl` (and records it),
+    /// or `false` if it is a replay.
+    fn check_and_insert(&self, token: [u8; 32]) -> bool {
+        let now = std::time::Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(old_token, old_exp)) = inner.order.front() {
+            if old_exp > now {
+                break;
+            }
+            inner.order.pop_front();
+            if inner.map.get(&old_token) == Some(&old_exp) {
+                inner.map.remove(&old_token);
+            }
+        }
+        if inner.map.get(&token).is_some_and(|&exp| exp > now) {
+            return false;
+        }
+        while inner.map.len() >= MAX_REALITY_REPLAY_ENTRIES {
+            let Some((old_token, old_exp)) = inner.order.pop_front() else {
+                inner.map.clear();
+                break;
+            };
+            if inner.map.get(&old_token) == Some(&old_exp) {
+                inner.map.remove(&old_token);
+            }
+        }
+        let exp = now + self.ttl;
+        inner.map.insert(token, exp);
+        inner.order.push_back((token, exp));
+        true
+    }
+}
+
 #[derive(Debug)]
 pub struct VerifyServerName {
     names: Vec<String>,
     reality: Arc<dyn ClientHelloVerifier>,
     require_mlkem: bool,
+    replay_cache: ReplayCache,
 }
 
 impl VerifyServerName {
@@ -1880,7 +1976,11 @@ impl VerifyServerName {
         if self.require_mlkem && !client_hello_has_mlkem768_share(probe.handshake()) {
             return Ok(false);
         }
-        Ok(self.matches(probe.server_name()) && self.reality.verify_client_hello_probe(probe)?)
+        if !self.matches(probe.server_name()) || !self.reality.verify_client_hello_probe(probe)? {
+            return Ok(false);
+        }
+        let token = *blake3::hash(probe.handshake()).as_bytes();
+        Ok(self.replay_cache.check_and_insert(token))
     }
 }
 
@@ -3624,10 +3724,23 @@ pub(crate) fn reality_tls(
     reality.install_into(&mut tls)?;
     // Go REALITY issues no tickets of its own; see `mimic` for what follows Finished.
     tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
+    if skew.is_zero() {
+        crate::log::warn(
+            "transport/internet/reality",
+            "realitySettings.maxTimeDiff is 0 (timestamp skew check disabled); set a positive millisecond bound for stronger replay defense",
+        );
+    }
+    if short_ids.iter().any(|id| id.is_empty()) {
+        crate::log::warn(
+            "transport/internet/reality",
+            "realitySettings.shortIds contains an empty shortId (\"\")",
+        );
+    }
     let verifier = Arc::new(VerifyServerName {
         names,
         reality: reality.build_verifier()?,
         require_mlkem,
+        replay_cache: ReplayCache::new(skew),
     });
     tls.dangerous()
         .set_reality_client_hello_verifier(Some(verifier.clone()));
@@ -4797,5 +4910,18 @@ mod sockopt_null_tests {
         assert_eq!(disabled.send_tls13_tickets.default, 0);
         assert_eq!(disabled.send_tls13_tickets.max, 0);
         assert!(!disabled.ignore_client_order);
+    }
+
+    #[test]
+    fn reality_replay_cache_rejects_duplicate_client_hello() {
+        let cache = ReplayCache::new(Duration::from_secs(60));
+        let token_a = [0x11_u8; 32];
+        let token_b = [0x22_u8; 32];
+
+        assert!(cache.check_and_insert(token_a));
+        // Duplicate ClientHello token MUST be rejected as a replay.
+        assert!(!cache.check_and_insert(token_a));
+        // Distinct ClientHello token MUST be accepted.
+        assert!(cache.check_and_insert(token_b));
     }
 }
