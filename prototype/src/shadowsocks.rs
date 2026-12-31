@@ -66,7 +66,7 @@ pub struct Inbound {
     /// Every listener, in ascending port order.
     pub addresses: Vec<SocketAddr>,
     pub users: Arc<Users>,
-    sniffing: Sniffing,
+    pub(crate) sniffing: Sniffing,
     tcp: bool,
     udp: bool,
     socket_options: crate::config::SocketOptions,
@@ -1907,6 +1907,9 @@ async fn serve_udp(
                 Err(_) => continue,
             },
         };
+        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+            continue;
+        }
         if size < SALT_SIZE + TAG_SIZE + 1 {
             continue;
         }
@@ -2098,6 +2101,9 @@ async fn serve_modern_udp(
                 Err(_) => continue,
             },
         };
+        if crate::tblocker::registry().is_ip_banned(peer.ip()) {
+            continue;
+        }
         let packet = &mut data[..size];
         if modern.relay {
             let Ok((header, identity)) = ss2022::relay_identity(modern.method, &modern.key, packet)

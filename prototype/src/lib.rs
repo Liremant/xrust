@@ -2395,7 +2395,7 @@ async fn vless_session_inner(
 }
 
 /// Never returns: it must not end a service set that treats exits as failures.
-async fn sweep_bans_periodically(period: Duration) -> Result<()> {
+pub(crate) async fn sweep_bans_periodically(period: Duration) -> Result<()> {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await;

@@ -3254,6 +3254,28 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 .chain(reverse_bridges.iter().map(|bridge| bridge.tag.clone()))
                 .collect(),
         );
+        if router.has_bittorrent_rule() {
+            let any_sniffing = inbounds
+                .iter()
+                .any(|i| i.sniffing.content_sniffing_enabled())
+                || shadowsocks
+                    .iter()
+                    .any(|i| i.sniffing.content_sniffing_enabled())
+                || hysteria
+                    .iter()
+                    .any(|i| i.sniffing.content_sniffing_enabled())
+                || local.iter().any(|i| i.sniffing.content_sniffing_enabled())
+                || dokodemo
+                    .iter()
+                    .any(|i| i.sniffing.content_sniffing_enabled())
+                || tun.iter().any(|i| i.sniffing.content_sniffing_enabled());
+            if !any_sniffing {
+                crate::log::warn(
+                    "app/router",
+                    "routing rule matches protocol \"bittorrent\" but no inbound has content sniffing enabled (sniffing.enabled=true and metadataOnly=false); BitTorrent detection will not trigger",
+                );
+            }
+        }
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
         config.api_tcp = api_tcp;
         config.metrics_listen = metrics_listen;

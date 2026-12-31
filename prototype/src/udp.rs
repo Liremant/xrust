@@ -569,7 +569,8 @@ async fn relay_packets_inner(
                     while let Some(packet) = next.take() {
                         taken += 1;
                         if let Err(packet) =
-                            send_routed(packet, &mut sockets, &mut torrent_sockets, direct).await
+                            send_routed(packet, ctx, &mut sockets, &mut torrent_sockets, direct)
+                                .await
                         {
                             unrouted = Some(packet);
                             break;
@@ -679,11 +680,17 @@ fn withdraw_route(
 /// [`classify`].
 async fn send_routed(
     packet: Packet,
+    ctx: &ContextInfo<'_>,
     sockets: &mut HashMap<Target, RouteEntry>,
     torrent_sockets: &mut HashMap<Target, RouteEntry>,
     direct: Option<&Direct>,
 ) -> Result<(), Packet> {
     if sockets.contains_key(&packet.target) {
+        // Do not let an established non-BT route permanently exempt subsequent
+        // BitTorrent/DHT/uTP packets sent to the same target.
+        if matches!(ctx.backend, Backend::Native(_)) && ctx.sniffing.udp_bittorrent(&packet.data) {
+            return Err(packet);
+        }
         let sent = send_on(
             sockets.get_mut(&packet.target).expect("checked route"),
             &packet.data,
@@ -758,7 +765,7 @@ async fn classify(
     } else {
         None
     };
-    if routes.is_none() && native && ctx.sniffing.udp_bittorrent(&data) {
+    if !torrent_sockets.contains_key(&target) && native && ctx.sniffing.udp_bittorrent(&data) {
         return Ok((
             target,
             vec![data],

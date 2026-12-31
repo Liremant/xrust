@@ -395,6 +395,7 @@ impl Instance {
                                 shutdown_rx.clone(),
                             ));
                         }
+                        services.spawn(crate::sweep_bans_periodically(Duration::from_secs(60)));
                         // Bind all configured endpoints before serving any of them or reporting ready.
                         let unix = cfg
                             .api_socket

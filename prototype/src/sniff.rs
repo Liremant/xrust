@@ -73,6 +73,10 @@ fn deserialize_ips_excluded<'de, D: Deserializer<'de>>(
 }
 
 impl Sniffing {
+    pub fn content_sniffing_enabled(&self) -> bool {
+        self.enabled && !self.metadata_only
+    }
+
     pub fn wants_fakedns(&self) -> bool {
         self.enabled && self.dest_override.iter().any(|p| p == "fakedns")
     }
@@ -254,8 +258,21 @@ fn is_http_bittorrent_tracker(request_line: &str) -> bool {
     let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
         return false;
     };
-    let Some((path, query)) = target.split_once('?') else {
+    let Some((raw_path, query)) = target.split_once('?') else {
         return false;
+    };
+    // Support both origin-form (`/announce?...`) and proxy absolute-URI (`http://host/announce?...`).
+    let path = if raw_path
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    {
+        let rest = &raw_path[7..];
+        match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => "/",
+        }
+    } else {
+        raw_path
     };
     if !path.starts_with('/') || target.contains('#') {
         return false;
@@ -276,13 +293,36 @@ fn is_http_bittorrent_tracker(request_line: &str) -> bool {
         || path
             .rsplit('/')
             .next()
-            .is_some_and(|s| s.starts_with("scrape")))
+            .is_some_and(|s| s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("scrape"))))
 }
 
-/// Detects BEP-15 UDP BitTorrent tracker connect packets (magic 0x0000041727101980, action 0).
+/// Detects BEP-15 UDP BitTorrent tracker `connect` (action 0) and unambiguous
+/// `announce` (action 1 with Azureus-style peer_id) packets.
 fn udp_tracker(packet: &[u8]) -> bool {
     const MAGIC: [u8; 8] = [0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80];
-    packet.len() >= 16 && packet[..8] == MAGIC && packet[8..12] == [0, 0, 0, 0]
+    if packet.len() >= 16 && packet[..8] == MAGIC && packet[8..12] == [0, 0, 0, 0] {
+        return true;
+    }
+    // BEP-15 announce: 8-byte non-zero connection_id, action=1, 4-byte tx_id,
+    // 20-byte info_hash, 20-byte peer_id (36..56), downloaded/left/uploaded (56..80),
+    // event (80..84, 0..=3), ip (84..88), key (88..92), num_want (92..96), port (96..98).
+    if packet.len() >= 98
+        && packet[..8] != [0; 8]
+        && packet[8..12] == [0, 0, 0, 1]
+        && u32::from_be_bytes([packet[80], packet[81], packet[82], packet[83]]) <= 3
+        && u16::from_be_bytes([packet[96], packet[97]]) != 0
+    {
+        let peer_id = &packet[36..56];
+        // Azureus-style peer_id: `-XXdddd-` (e.g. `-qB4520-`, `-TR3000-`, `-UT355S-`).
+        if peer_id[0] == b'-'
+            && peer_id[7] == b'-'
+            && peer_id[1..3].iter().all(u8::is_ascii_alphabetic)
+            && peer_id[3..7].iter().all(u8::is_ascii_alphanumeric)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn utp(data: &[u8]) -> bool {
@@ -294,7 +334,11 @@ fn utp(data: &[u8]) -> bool {
         0x01 => false, // ST_DATA v1
         _ => return false,
     };
-    if syn && (header[8..12] != [0, 0, 0, 0] || header[18..20] != [0, 0]) {
+    if syn
+        && (header[8..12] != [0, 0, 0, 0]
+            || header[12..16] == [0, 0, 0, 0]
+            || header[18..20] != [0, 0])
+    {
         return false;
     }
     let mut extension = header[1];
@@ -321,9 +365,15 @@ fn utp(data: &[u8]) -> bool {
         return rest.starts_with(BT_HANDSHAKE_PREFIX);
     }
     // A TURN ChannelData frame on channel 0x41xx has the same first bytes
-    // as a SYN. Its length occupies the uTP connection ID.
+    // as a SYN. Its length occupies the uTP connection ID (possibly padded
+    // to a 4-byte boundary per RFC 5766 §11.4).
     let id = u16::from_be_bytes([header[2], header[3]]);
-    rest.is_empty() && id != 0 && usize::from(id) != data.len() - 4 && !dns_query(data)
+    let turn_len = usize::from(id);
+    rest.is_empty()
+        && id != 0
+        && turn_len != data.len() - 4
+        && turn_len.next_multiple_of(4) != data.len() - 4
+        && !dns_query(data)
 }
 
 // Only called for SYN-shaped packets (>= 20 bytes, NSCOUNT = ARCOUNT = 0).
@@ -1243,6 +1293,50 @@ Host: localhost\nfirst_name=John";
         assert!(!utp(&utp_pkt(4, 1, 0, &[0, 8, 0xff])));
         assert!(!utp(&utp_pkt(4, 1, 0, &[0, 3, 0xff, 0x00, 0xff])));
         assert!(!utp(&utp_pkt(4, 0, 0, &[])[..19]));
+
+        // Padded TURN ChannelData frames (RFC 5766 §11.4): 13..=16 byte payload padded to 16 bytes.
+        for padded_len in 13u16..=16 {
+            let mut turn = utp_pkt(4, 0, 0, &[]);
+            turn[2..4].copy_from_slice(&padded_len.to_be_bytes());
+            assert!(!utp(&turn), "TURN ChannelData len {padded_len} must not match uTP");
+        }
+        // Generic 20-byte binary packet with zeroed wnd_size must not match uTP ST_SYN.
+        let mut zero_wnd = utp_pkt(4, 0, 0, &[]);
+        zero_wnd[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        assert!(!utp(&zero_wnd));
+    }
+
+    #[test]
+    fn http_tracker_supports_absolute_uri_and_case_insensitive_scrape() {
+        for line in [
+            "GET http://tracker.example.com/announce?info_hash=x&peer_id=y",
+            "GET HTTP://tracker.example.com:8080/ann?info_hash=x&peer_id=y",
+            "GET http://tracker.example.com/Scrape?info_hash=x",
+            "GET /SCRAPE.php?info_hash=x",
+        ] {
+            let req = format!("{line} HTTP/1.1\r\nHost: tracker.example.com\r\n\r\n");
+            assert_eq!(
+                tcp_protocol(req.as_bytes()).unwrap().protocol,
+                "bittorrent",
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_tracker_detects_bep15_announce_without_false_positives() {
+        let mut announce = vec![0u8; 98];
+        announce[..8].copy_from_slice(&0x1122334455667788u64.to_be_bytes());
+        announce[8..12].copy_from_slice(&1u32.to_be_bytes()); // action = announce
+        announce[36..44].copy_from_slice(b"-qB4520-"); // Azureus-style peer_id
+        announce[80..84].copy_from_slice(&2u32.to_be_bytes()); // event = started
+        announce[96..98].copy_from_slice(&6881u16.to_be_bytes()); // port
+        assert!(udp_tracker(&announce));
+
+        // Without a BitTorrent peer_id, a 98-byte packet must not match.
+        let mut non_bt = announce.clone();
+        non_bt[36..44].copy_from_slice(b"not-a-bt");
+        assert!(!udp_tracker(&non_bt));
     }
 
     #[test]

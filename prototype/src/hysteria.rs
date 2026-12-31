@@ -200,7 +200,7 @@ pub struct Inbound {
     pub users: Arc<Users>,
     /// One password for everybody, used while there are no accounts.
     auth: String,
-    sniffing: Sniffing,
+    pub(crate) sniffing: Sniffing,
     certificates: Arc<Certificates>,
     udp_idle: Duration,
     masquerade: Arc<Masquerade>,

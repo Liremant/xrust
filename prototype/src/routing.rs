@@ -1760,6 +1760,14 @@ impl Router {
         self.hints_enabled.store(enabled, Relaxed);
     }
 
+    pub fn has_bittorrent_rule(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.protocols
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("bittorrent"))
+        })
+    }
+
     pub fn active_hints(&self) -> Option<&crate::hints::HintCache> {
         self.hints_enabled().then_some(self.hints.as_ref())
     }

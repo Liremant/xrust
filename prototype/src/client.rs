@@ -35,7 +35,7 @@ pub struct Inbound {
     udp: bool,
     udp_ip: Option<IpAddr>,
     pub(crate) socket_options: crate::config::SocketOptions,
-    sniffing: Sniffing,
+    pub(crate) sniffing: Sniffing,
 }
 
 #[derive(Clone, Copy, PartialEq)]
