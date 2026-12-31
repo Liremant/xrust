@@ -18,8 +18,8 @@ concurrency:
 env:
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
-  # Merge queue, main, manual runs and tags keep the production profile.
-  PROFILE: ${{ github.event_name == 'pull_request' && 'ci' || 'release' }}
+  # Integration PRs verify the proposed merge in production mode even without a merge queue.
+  PROFILE: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'integration/') && 'ci' || 'release' }}
 
 jobs:
   checks:
