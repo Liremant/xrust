@@ -164,7 +164,7 @@ pub fn compute_proportional_limit(
 
 enum RedisTransport {
     Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream<rustls::client::ClientSide, TcpStream>>),
 }
 
 impl AsyncRead for RedisTransport {

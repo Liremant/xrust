@@ -1469,6 +1469,7 @@ impl Router {
             network_bit: network_bit(network),
             inbound,
             user: "",
+            user_level: 0,
             protocol: protocol.unwrap_or(""),
         };
         let policy = self.policy.read().unwrap();
@@ -1778,7 +1779,7 @@ impl Router {
     }
 
     pub fn has_bittorrent_rule(&self) -> bool {
-        self.rules.iter().any(|rule| {
+        self.policy.read().unwrap().rules.iter().any(|rule| {
             rule.protocols
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case("bittorrent"))

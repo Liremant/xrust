@@ -756,15 +756,6 @@ async fn classify(
 ) -> Result<(Target, Vec<Vec<u8>>, Detected)> {
     let Packet { target, data } = packet;
     let native = matches!(ctx.backend, Backend::Native(_));
-    // A target that already has a socket keeps it: a second outbound socket
-    // would break a µTP stream whose first packets were not classified.
-    let routes = if sockets.contains_key(&target) {
-        Some(&mut *sockets)
-    } else if torrent_sockets.contains_key(&target) {
-        Some(&mut *torrent_sockets)
-    } else {
-        None
-    };
     if !torrent_sockets.contains_key(&target) && native && ctx.sniffing.udp_bittorrent(&data) {
         return Ok((
             target,
@@ -775,6 +766,15 @@ async fn classify(
             },
         ));
     }
+    // A target that already has a socket keeps it: a second outbound socket
+    // would break a µTP stream whose first packets were not classified.
+    let routes = if sockets.contains_key(&target) {
+        Some(&mut *sockets)
+    } else if torrent_sockets.contains_key(&target) {
+        Some(&mut *torrent_sockets)
+    } else {
+        None
+    };
     if let Some(routes) = routes {
         if let Some((socket, meter, active, _)) = routes.get_mut(&target) {
             active.store(true, Relaxed);

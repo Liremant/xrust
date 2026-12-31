@@ -1289,6 +1289,7 @@ fn event_from_proto(ctx: routing::RoutingContext) -> RoutingEvent {
         target_domain: ctx.target_domain,
         protocol: ctx.protocol,
         user: ctx.user,
+        user_level: 0,
         attributes: ctx.attributes,
         outbound_group_tags: ctx.outbound_group_tags,
         outbound_tag: ctx.outbound_tag,
@@ -3290,7 +3291,7 @@ impl StatsService for Api {
                     UserStat {
                         email,
                         ips: Vec::new(),
-                        traffic: Some(stats::UserTraffic { uplink, downlink }),
+                        traffic: Some(stats::TrafficUserStat { uplink, downlink }),
                     },
                 );
             }

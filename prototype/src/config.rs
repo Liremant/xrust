@@ -1070,9 +1070,6 @@ fn build_inbound_tls_config(
         .with_server_credential_resolver(Arc::new(resolver))
         .context("invalid inbound TLS credentials")?;
     tls.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
-    // Respect client cipher suite order (matching real web-server behavior like nginx
-    // for TLS 1.3 rather than forcing a single server-hardcoded cipher).
-    tls.ignore_client_order = false;
     if enable_session_resumption {
         // Emit 2 TLS 1.3 session tickets like nginx when session resumption is enabled.
         tls.send_tls13_tickets = Tls13Tickets { default: 2, max: 2 };
@@ -1646,6 +1643,7 @@ fn reality_settings(mut value: serde_json::Value) -> Result<RealitySettings> {
     Ok(serde_json::from_value(value)?)
 }
 
+#[derive(Debug, Clone)]
 pub enum RealityTarget {
     Address(SocketAddr),
     Domain(Target),
@@ -3582,7 +3580,7 @@ impl StreamSettings {
                 let (tls, verifier) = reality_tls(
                     &reality.private_key,
                     &reality.short_ids,
-                    reality.server_names,
+                    reality.server_names.clone(),
                     version(&reality.min_client_ver, [0; 3])?,
                     version(&reality.max_client_ver, [255; 3])?,
                     Duration::from_millis(reality.max_time_diff),
@@ -3592,7 +3590,7 @@ impl StreamSettings {
                 Ok(Transport::Reality {
                     tls,
                     verifier,
-                    fallback: Some(reality.target),
+                    fallback: Some(reality.target.clone()),
                     fallback_proxy_version: reality.xver,
                     fallback_limits: crate::fallback_limit::Limits {
                         upload: reality.limit_fallback_upload,
