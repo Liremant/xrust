@@ -73,8 +73,9 @@ pub unsafe extern "C" fn xrust_start_json(json_ptr: *const std::ffi::c_char) -> 
     };
     match std::panic::catch_unwind(|| Instance::start_json(json)) {
         Ok(Ok(inst)) => Box::into_raw(Box::new(inst)),
-        Ok(Err(err)) => {
-            crate::log::error("core/embed", &format!("xrust_start_json failed: {err:#}"));
+        Ok(Err(_)) => {
+            // Config errors can include credentials. Never print them through the FFI.
+            crate::log::error("core/embed", "xrust_start_json failed");
             std::ptr::null_mut()
         }
         Err(_) => {
@@ -104,11 +105,8 @@ pub unsafe extern "C" fn xrust_start_with_tun_fd(
     };
     match std::panic::catch_unwind(|| Instance::start_json_with_tun_fd(json, tun_fd)) {
         Ok(Ok(inst)) => Box::into_raw(Box::new(inst)),
-        Ok(Err(err)) => {
-            crate::log::error(
-                "core/embed",
-                &format!("xrust_start_with_tun_fd failed: {err:#}"),
-            );
+        Ok(Err(_)) => {
+            crate::log::error("core/embed", "xrust_start_with_tun_fd failed");
             std::ptr::null_mut()
         }
         Err(_) => {
@@ -138,8 +136,8 @@ pub unsafe extern "C" fn xrust_reload_json(
     let inst = unsafe { &*handle };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inst.reload_json(json))) {
         Ok(Ok(())) => 0,
-        Ok(Err(err)) => {
-            crate::log::error("core/embed", &format!("xrust_reload_json failed: {err:#}"));
+        Ok(Err(_)) => {
+            crate::log::error("core/embed", "xrust_reload_json failed");
             -1
         }
         Err(_) => {
@@ -188,6 +186,84 @@ pub fn set_fd_protector(protector: Option<crate::address::FdProtector>) {
     crate::address::set_fd_protector(protector);
 }
 
+fn is_tun(inbound: &serde_json::Value) -> bool {
+    inbound["protocol"]
+        .as_str()
+        .is_some_and(|p| p.eq_ignore_ascii_case("tun"))
+}
+
+fn bind_tun_fd(profile: &mut serde_json::Value, fd: i32) -> Result<&mut serde_json::Value> {
+    let inbounds = profile
+        .as_object_mut()
+        .context("embedded config JSON must be an object")?
+        .entry("inbounds")
+        .or_insert(serde_json::Value::Null);
+    // As in the config loader, null means absent.
+    if inbounds.is_null() {
+        *inbounds = serde_json::json!([]);
+    }
+    let inbounds = inbounds
+        .as_array_mut()
+        .context("config `inbounds` must be an array")?;
+    let index = match inbounds.iter().position(is_tun) {
+        Some(index) => {
+            anyhow::ensure!(
+                !inbounds[index + 1..].iter().any(|other| {
+                    is_tun(other) && other["settings"]["tunFd"].as_i64() == Some(i64::from(fd))
+                }),
+                "multiple TUN inbounds cannot own the same descriptor"
+            );
+            index
+        }
+        None => {
+            inbounds.push(serde_json::json!({
+                "tag": "tun-in",
+                "protocol": "tun",
+                "settings": {"mtu": 1500},
+                "sniffing": {
+                    "enabled": true,
+                    "destOverride": ["http", "tls", "quic", "fakedns"]
+                }
+            }));
+            inbounds.len() - 1
+        }
+    };
+    let inbound = &mut inbounds[index];
+    config::normalize_inbound(inbound);
+    if inbound["settings"].is_null() {
+        inbound["settings"] = serde_json::json!({});
+    }
+    inbound["settings"]
+        .as_object_mut()
+        .context("tun settings must be an object")?
+        .insert("tunFd".into(), fd.into());
+    Ok(inbound)
+}
+
+/// The TUN task is the sole fd owner. Reload may match it, never reopen it.
+pub(crate) struct HostTun {
+    fd: i32,
+    pub(crate) tag: String,
+    key: (String, u16, Option<i32>),
+}
+
+impl HostTun {
+    pub(crate) async fn reload_json(
+        &self,
+        reloader: &Arc<reload::ConfigReloader>,
+        json: &str,
+    ) -> Result<reload::ReloadSummary> {
+        let mut profile = serde_json::from_str(json).context("decode reload config JSON")?;
+        let inbound = bind_tun_fd(&mut profile, self.fd)?;
+        let next = crate::tun::Inbound::parse(inbound.clone())?;
+        anyhow::ensure!(
+            next.tag == self.tag && next.bind_key() == self.key,
+            "changing the embedded TUN binding requires restarting with a new descriptor"
+        );
+        reloader.reload_value(profile).await
+    }
+}
+
 /// A running embedded XRUST instance backed by its own Tokio runtime thread.
 pub struct Instance {
     shutdown: Option<oneshot::Sender<()>>,
@@ -199,6 +275,7 @@ pub struct Instance {
     observatory_refresh: Arc<tokio::sync::Notify>,
     _network_hook: Arc<NetworkHook>,
     reloader: Arc<reload::ConfigReloader>,
+    host_tun: Option<Arc<HostTun>>,
 }
 
 type ReadyPayload = (
@@ -208,6 +285,7 @@ type ReadyPayload = (
     Arc<Backend>,
     Arc<tokio::sync::Notify>,
     Arc<reload::ConfigReloader>,
+    Option<Arc<HostTun>>,
 );
 
 impl Instance {
@@ -222,56 +300,18 @@ impl Instance {
         anyhow::ensure!(tun_fd >= 0, "invalid tun_fd: {tun_fd}");
         let mut value: serde_json::Value =
             serde_json::from_str(json).context("decode embedded config JSON")?;
-        let obj = value
-            .as_object_mut()
-            .context("embedded config JSON must be an object")?;
-        // Go reads `"inbounds": null` as an empty list.
-        if obj.get("inbounds").is_some_and(serde_json::Value::is_null) {
-            obj.remove("inbounds");
-        }
-        let inbounds = obj
-            .entry("inbounds")
-            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-            .as_array_mut()
-            .context("config `inbounds` must be an array")?;
-
-        let mut patched = false;
-        for inbound in inbounds.iter_mut() {
-            if inbound.get("protocol").and_then(|v| v.as_str()) == Some("tun") {
-                let settings = inbound
-                    .as_object_mut()
-                    .context("tun inbound must be an object")?
-                    .entry("settings")
-                    .or_insert_with(|| serde_json::json!({}))
-                    .as_object_mut()
-                    .context("tun settings must be an object")?;
-                settings.insert("tunFd".into(), serde_json::json!(tun_fd));
-                patched = true;
-                break;
-            }
-        }
-        if !patched {
-            inbounds.push(serde_json::json!({
-                "tag": "tun-in",
-                "protocol": "tun",
-                "settings": {
-                    "mtu": 1500,
-                    "tunFd": tun_fd
-                },
-                "sniffing": {
-                    "enabled": true,
-                    "destOverride": ["http", "tls", "quic", "fakedns"]
-                }
-            }));
-        }
+        bind_tun_fd(&mut value, tun_fd)?;
         let merged = serde_json::to_string(&value).context("encode embedded TUN config JSON")?;
-        Self::start_json(&merged)
+        Self::start(merged, Some(tun_fd))
     }
 
     /// Parses `json` as an Xray/XRUST configuration and starts all configured
     /// inbounds, outbounds, DNS, routing, observatory, and API services.
     pub fn start_json(json: &str) -> Result<Self> {
-        let json = json.to_owned();
+        Self::start(json.to_owned(), None)
+    }
+
+    fn start(json: String, tun_fd: Option<i32>) -> Result<Self> {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<ReadyPayload>>(1);
         let running = Arc::new(AtomicBool::new(true));
         let running_bg = running.clone();
@@ -308,6 +348,14 @@ impl Instance {
                             return;
                         }
                     };
+                    drop(json);
+                    let host_tun = tun_fd.zip(cfg.tun.first()).map(|(fd, inbound)| {
+                        Arc::new(HostTun {
+                            fd,
+                            tag: state::display_tag(&inbound.tag).to_owned(),
+                            key: inbound.bind_key(),
+                        })
+                    });
                     tblocker::registry().attach_state(&cfg.state);
                     let observatory_refresh = Arc::new(tokio::sync::Notify::new());
 
@@ -347,12 +395,22 @@ impl Instance {
                                 shutdown_rx.clone(),
                             ));
                         }
-                        if let Some(address) = cfg.api_tcp {
-                            services.spawn(api::serve_tcp_with_reloader(
-                                address,
+                        // Bind all configured endpoints before serving any of them or reporting ready.
+                        let unix = cfg
+                            .api_socket
+                            .as_deref()
+                            .map(api::Listener::bind_unix)
+                            .transpose()?;
+                        let tcp = match cfg.api_tcp {
+                            Some(address) => Some(api::Listener::bind_tcp(address).await?),
+                            None => None,
+                        };
+                        for listener in unix.into_iter().chain(tcp) {
+                            services.spawn(listener.serve(
                                 cfg.state.clone(),
                                 cfg.backend.clone(),
                                 Some(reloader.clone()),
+                                host_tun.clone(),
                             ));
                         }
                         Ok(())
@@ -379,6 +437,7 @@ impl Instance {
                             backend,
                             observatory_refresh,
                             reloader.clone(),
+                            host_tun.clone(),
                         )))
                         .is_err()
                     {
@@ -404,7 +463,7 @@ impl Instance {
             .context("spawn xrust runtime thread")?;
 
         match ready_rx.recv() {
-            Ok(Ok((shutdown, handle, stats, backend, observatory_refresh, reloader))) => {
+            Ok(Ok((shutdown, handle, stats, backend, observatory_refresh, reloader, host_tun))) => {
                 let hook_backend = backend.clone();
                 let hook_obs = observatory_refresh.clone();
                 let network_hook: Arc<NetworkHook> = Arc::new(move || {
@@ -425,6 +484,7 @@ impl Instance {
                     backend,
                     observatory_refresh,
                     reloader,
+                    host_tun,
                     _network_hook: network_hook,
                 })
             }
@@ -440,7 +500,8 @@ impl Instance {
     }
 
     /// Atomically hot-reloads this embedded instance with a new JSON configuration
-    /// without dropping active connections.
+    /// without dropping active connections. A host-supplied TUN keeps its original
+    /// descriptor; changes requiring it to be reopened are rejected.
     pub fn reload_json(&self, json: &str) -> Result<()> {
         // `Handle::block_on` panics when called from inside a Tokio context (a host
         // callback running on a runtime worker); say so instead of aborting the host.
@@ -448,10 +509,12 @@ impl Instance {
             tokio::runtime::Handle::try_current().is_err(),
             "reload_json must not be called from inside a Tokio runtime"
         );
-        let reloader = self.reloader.clone();
-        let json = json.to_owned();
-        self.handle
-            .block_on(async move { reloader.reload_from_json(&json).await })?;
+        if let Some(tun) = &self.host_tun {
+            self.handle
+                .block_on(tun.reload_json(&self.reloader, json))?;
+        } else {
+            self.handle.block_on(self.reloader.reload_from_json(json))?;
+        }
         Ok(())
     }
 
@@ -592,20 +655,45 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn embedded_api_must_bind_before_start_returns() -> Result<()> {
+        let _serial = serial();
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = occupied.local_addr()?;
+        let cfg = format!(r#"{{"api":{{"listen":"{addr}"}}}}"#);
+        let err = Instance::start_json(&cfg)
+            .err()
+            .context("API bind must fail")?;
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::AddrInUse)
+        );
+        drop(occupied);
+        let inst = Instance::start_json(&cfg)?;
+        let _conn = std::net::TcpStream::connect(addr)?;
+        inst.stop();
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn embedded_abstract_api_must_bind_before_start_returns() -> Result<()> {
+        let _serial = serial();
+        let name = uuid::Uuid::new_v4();
+        let cfg = format!(r#"{{"api":{{"listen":"@xrust-test-{name}"}}}}"#);
+        let inst = Instance::start_json(&cfg)?;
+        assert!(Instance::start_json(&cfg).is_err());
+        inst.stop();
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn embedded_start_with_tun_fd_and_c_abi_lifecycle() -> Result<()> {
+        use std::os::fd::IntoRawFd;
+
         let _serial = serial();
-        let mut fds = [0i32; 2];
-        let rc = unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                0,
-                fds.as_mut_ptr(),
-            )
-        };
-        assert_eq!(rc, 0);
+        let (peer, tun) = std::os::unix::net::UnixDatagram::pair()?;
         let cfg = r#"{
             "outbounds": [{
                 "tag": "direct",
@@ -613,12 +701,48 @@ mod tests {
             }]
         }"#;
         let c_cfg = std::ffi::CString::new(cfg)?;
-        let handle = unsafe { xrust_start_with_tun_fd(c_cfg.as_ptr(), fds[1]) };
+        let handle = unsafe { xrust_start_with_tun_fd(c_cfg.as_ptr(), tun.into_raw_fd()) };
         assert!(!handle.is_null(), "xrust_start_with_tun_fd should succeed");
         assert_eq!(unsafe { xrust_is_running(handle) }, 1);
+        let result = unsafe { xrust_reload_json(handle, c_cfg.as_ptr()) };
+        let sent = peer.send(&[0]);
         unsafe { xrust_stop(handle) };
-        unsafe { libc::close(fds[0]) };
+        assert_eq!(result, 0);
+        assert_eq!(sent?, 1, "reload must keep the injected TUN alive");
+        assert!(peer.send(&[0]).is_err(), "stop must release the TUN");
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_keeps_existing_host_tun_and_rejects_rebinding() -> Result<()> {
+        use std::os::fd::IntoRawFd;
+
+        let _serial = serial();
+        let (peer, tun) = std::os::unix::net::UnixDatagram::pair()?;
+        let cfg = r#"{"inbounds":[{"protocol":"TuN","tag":"vpn","settings":null}],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}]}"#;
+        let fd = tun.into_raw_fd();
+        let inst = Instance::start_json_with_tun_fd(cfg, fd)?;
+        let err = Instance::start_json_with_tun_fd(cfg, fd)
+            .err()
+            .context("second instance took the same fd")?;
+        assert!(format!("{err:#}").contains("tunFd is already in use"));
+        inst.reload_json(cfg)?;
+        let changed = cfg.replace("null", r#"{"mtu":1400}"#);
+        assert!(inst.reload_json(&changed).is_err());
+        inst.reload_json(cfg)?;
+        assert_eq!(peer.send(&[0])?, 1);
+        inst.stop();
+        Ok(())
+    }
+
+    #[test]
+    fn host_tun_fd_must_not_be_owned_twice() {
+        let mut profile = serde_json::json!({"inbounds": [
+            {"protocol": "tun"}, {"protocol": "TUN", "settings": {"tunFd": 42}}
+        ]});
+        assert!(bind_tun_fd(&mut profile, 42).is_err());
     }
 
     #[test]
@@ -649,6 +773,7 @@ mod tests {
         assert_eq!(rc, 0);
         let cfg = r#"{"inbounds": null, "outbounds": [{"tag": "direct", "protocol": "freedom"}]}"#;
         let inst = Instance::start_json_with_tun_fd(cfg, fds[1])?;
+        inst.reload_json(cfg)?;
         inst.stop();
         unsafe { libc::close(fds[0]) };
         Ok(())

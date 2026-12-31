@@ -188,13 +188,10 @@ curl -fsSL https://raw.githubusercontent.com/mironPrivet/xrust/main/deploy/patch
 ```sh
 git clone https://github.com/mironPrivet/xrust.git
 cd xrust
-git clone https://github.com/ssrlive/reality-rs.git
-git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
-git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
-cd prototype && cargo build --locked --release
+cargo build --manifest-path prototype/Cargo.toml --locked --release
 ```
 
-Бинарник появится в `prototype/target/release/xrust`.
+Бинарник появится в `prototype/target/release/xrust`. Cargo сам получает `mironPrivet/reality-rs` по ревизии из `prototype/Cargo.toml` и `prototype/Cargo.lock`. Клонировать и патчить зависимость вручную не нужно. Для сборки в Docker из корня репозитория: `python3 install.py build`.
 
 ### Версия и номер билда
 
@@ -223,8 +220,8 @@ XRUST Core 26.11.10-xrust.v42 (build v42) (Xray-core compatible, Rust native cor
 ### Standalone
 
 ```sh
-./xrust run -c config.json
-./xrust -test -c config.json
+./prototype/target/release/xrust run -test -c config.json
+./prototype/target/release/xrust run -c config.json
 ```
 
 ### Remnanode

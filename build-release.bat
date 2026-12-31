@@ -48,7 +48,6 @@ if not exist "%MANIFEST%" (
 
 if not exist "%DIST%" mkdir "%DIST%" || exit /b 1
 
-call :ensure_reality_rs || exit /b 1
 call :setup_cmake_ninja_perl
 
 if "%BUILD_WIN%"=="1" (
@@ -83,14 +82,6 @@ exit /b 0
 :usage_err
 call :usage
 exit /b 1
-
-:ensure_reality_rs
-if exist "%REPO%\reality-rs\.git" exit /b 0
-echo [STEP] Bootstrapping patched reality-rs...
-git clone https://github.com/ssrlive/reality-rs.git "%REPO%\reality-rs" || exit /b 1
-git -C "%REPO%\reality-rs" checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a || exit /b 1
-git -C "%REPO%\reality-rs" apply --recount --ignore-space-change --ignore-whitespace ..\prototype\reality-xray.patch || exit /b 1
-exit /b 0
 
 :setup_cmake_ninja_perl
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"

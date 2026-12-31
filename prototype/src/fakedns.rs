@@ -104,7 +104,7 @@ struct Pool {
     base: u128,
     capacity: usize,
     is_v4: bool,
-    inner: Mutex<PoolInner>,
+    inner: PoolInner,
 }
 
 impl Pool {
@@ -118,14 +118,14 @@ impl Pool {
             IpNet::V6(v6) => 128u32.saturating_sub(u32::from(v6.prefix_len())),
         };
         ensure!(host_bits >= 2, "fakedns ipPool is too small: {}", net);
-        let max_hosts: u128 = if host_bits >= 64 {
-            u128::from(MAX_POOL_SIZE as u64)
+        // Fake addresses start at network + 1; only the network address is reserved.
+        let max_hosts = if host_bits >= usize::BITS {
+            usize::MAX
         } else {
-            (1u128 << host_bits).saturating_sub(2)
+            (1usize << host_bits) - 1
         };
-        // Xray's check (app/dns/fakedns): the LRU must be smaller than the subnet.
         ensure!(
-            config.pool_size == 0 || (config.pool_size as f64).log2() < f64::from(host_bits),
+            config.pool_size <= max_hosts,
             "fakedns poolSize {} is bigger than subnet {}",
             config.pool_size,
             net
@@ -135,7 +135,7 @@ impl Pool {
         } else {
             config.pool_size.min(MAX_POOL_SIZE)
         };
-        let capacity = (requested as u128).min(max_hosts) as usize;
+        let capacity = requested.min(max_hosts);
         ensure!(capacity > 0, "fakedns poolSize must be positive");
         let (base, is_v4) = match net {
             IpNet::V4(v4) => (u128::from(u32::from(v4.network())) + 1, true),
@@ -146,14 +146,14 @@ impl Pool {
             base,
             capacity,
             is_v4,
-            inner: Mutex::new(PoolInner {
+            inner: PoolInner {
                 slots: Vec::new(),
                 links: Vec::new(),
                 head: NO_SLOT,
                 tail: NO_SLOT,
                 by_domain: HashMap::new(),
                 cursor: 0,
-            }),
+            },
         })
     }
 
@@ -186,8 +186,8 @@ impl Pool {
     /// Allocates (or refreshes) the fake IP for `domain`. LRU semantics as in Xray:
     /// a hit moves the domain to the most-recent end; when the pool is full the
     /// least recently used domain is evicted and its IP is reused.
-    fn allocate(&self, domain: &str) -> IpAddr {
-        let mut inner = self.inner.lock().unwrap();
+    fn allocate(&mut self, domain: &str) -> IpAddr {
+        let inner = &mut self.inner;
         if let Some(&slot) = inner.by_domain.get(domain) {
             inner.touch(slot);
             return self.slot_to_ip(slot);
@@ -218,33 +218,34 @@ impl Pool {
         self.slot_to_ip(slot)
     }
 
-    fn lookup(&self, ip: IpAddr) -> Option<String> {
+    fn lookup(&mut self, ip: IpAddr) -> Option<String> {
         let slot = self.ip_to_slot(ip)?;
-        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut self.inner;
         let domain = inner.slots.get(slot)?.clone()?;
         inner.touch(slot);
         Some(domain)
     }
 
-    fn snapshot_mappings(&self) -> Vec<(IpAddr, String)> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, domain)| {
-                domain
-                    .as_ref()
-                    .map(|name| (self.slot_to_ip(slot), name.clone()))
-            })
-            .collect()
+    fn preserve_into(&self, pools: &mut [Pool]) {
+        // insert_preserved appends to the MRU end, so visit oldest first.
+        let mut slot = self.inner.head;
+        while slot != NO_SLOT {
+            let ip = self.slot_to_ip(slot);
+            let domain = self.inner.slots[slot].as_deref().unwrap();
+            for pool in pools.iter_mut() {
+                if pool.insert_preserved(ip, domain) {
+                    break;
+                }
+            }
+            slot = self.inner.links[slot].1;
+        }
     }
 
-    fn insert_preserved(&self, ip: IpAddr, domain: &str) -> bool {
+    fn insert_preserved(&mut self, ip: IpAddr, domain: &str) -> bool {
         let Some(slot) = self.ip_to_slot(ip) else {
             return false;
         };
-        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut self.inner;
         if inner.by_domain.contains_key(domain) {
             return true;
         }
@@ -261,17 +262,12 @@ impl Pool {
 }
 
 pub struct FakeDns {
-    pools: Vec<Pool>,
+    // A query must use one generation of the table, even when it spans several pools.
+    pools: Mutex<Vec<Pool>>,
 }
 
 impl FakeDns {
     pub fn compile(configs: Vec<PoolConfig>) -> Result<Self> {
-        Self::compile_preserving(configs, None)
-    }
-
-    /// Compiles a new FakeDNS pool table and copies over any valid IP -> domain
-    /// mappings from `previous` whose fake IP still falls inside a new pool.
-    pub fn compile_preserving(configs: Vec<PoolConfig>, previous: Option<&Self>) -> Result<Self> {
         let configs = if configs.is_empty() {
             vec![
                 PoolConfig {
@@ -291,26 +287,35 @@ impl FakeDns {
             .into_iter()
             .map(Pool::new)
             .collect::<Result<Vec<_>>>()?;
-        let next = Self { pools };
-        if let Some(prev) = previous {
-            for old_pool in &prev.pools {
-                for (ip, domain) in old_pool.snapshot_mappings() {
-                    for new_pool in &next.pools {
-                        if new_pool.insert_preserved(ip, &domain) {
-                            break;
-                        }
-                    }
-                }
-            }
+        Ok(Self {
+            pools: Mutex::new(pools),
+        })
+    }
+
+    /// Existing DNS sessions keep this handle. Hold the allocation lock from
+    /// the last read of the old mappings through the switch to the new pools.
+    pub fn reload(&self, replacement: Option<Self>) {
+        let mut current = self.pools.lock().unwrap();
+        let Some(replacement) = replacement else {
+            current.clear();
+            return;
+        };
+        let mut next = replacement.pools.into_inner().unwrap();
+        let params = |pool: &Pool| (pool.net.trunc(), pool.capacity);
+        if current.iter().map(params).eq(next.iter().map(params)) {
+            return;
         }
-        Ok(next)
+        for pool in current.iter() {
+            pool.preserve_into(&mut next);
+        }
+        *current = next;
     }
 
     /// Allocates fake IP(s) for `domain` matching the requested IP family filter.
     pub fn resolve(&self, domain: &str, want_v4: bool, want_v6: bool) -> Vec<IpAddr> {
         let key = domain.trim_end_matches('.').to_ascii_lowercase();
         let mut out = Vec::new();
-        for pool in &self.pools {
+        for pool in self.pools.lock().unwrap().iter_mut() {
             if (pool.is_v4 && want_v4) || (!pool.is_v4 && want_v6) {
                 out.push(pool.allocate(&key));
             }
@@ -320,7 +325,11 @@ impl FakeDns {
 
     /// Reverse-maps a fake IP back to its original domain name.
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
-        self.pools.iter().find_map(|pool| pool.lookup(ip))
+        self.pools
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find_map(|pool| pool.lookup(ip))
     }
 }
 
@@ -346,14 +355,15 @@ mod tests {
         assert_eq!(fdns.lookup(ip1).as_deref(), Some("c.example"));
     }
 
+    fn pool(ip_pool: &str, pool_size: usize) -> Result<FakeDns> {
+        FakeDns::compile(vec![PoolConfig {
+            ip_pool: ip_pool.into(),
+            pool_size,
+        }])
+    }
+
     #[test]
     fn a_pool_bigger_than_its_subnet_is_refused_as_in_xray() {
-        let pool = |ip_pool: &str, pool_size| {
-            FakeDns::compile(vec![PoolConfig {
-                ip_pool: ip_pool.into(),
-                pool_size,
-            }])
-        };
         assert!(pool("198.18.0.0/30", 100).is_err());
         assert!(pool("198.18.0.0/16", 65_536).is_err());
         assert!(pool("198.18.0.0/16", 65_535).is_ok());
@@ -362,42 +372,56 @@ mod tests {
     }
 
     #[test]
+    fn fakedns_slash_24_holds_255_mappings_before_eviction() {
+        let fdns = pool("198.18.0.0/24", 255).unwrap();
+        for host in 1..=255 {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, host));
+            assert_eq!(fdns.resolve(&format!("{host}.example"), true, false), [ip]);
+        }
+        let first = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
+        assert_eq!(fdns.resolve("next.example", true, false), [first]);
+    }
+
+    #[test]
+    fn fakedns_removal_stops_old_sessions_issuing_fake_addresses() {
+        let fdns = pool("198.18.0.0/24", 2).unwrap();
+        fdns.reload(None);
+        assert!(fdns.resolve("late.example", true, false).is_empty());
+    }
+
+    #[test]
+    fn fakedns_reload_preserves_lru_not_slot_order() {
+        let fdns = pool("198.18.0.0/24", 2).unwrap();
+        let hot = fdns.resolve("hot.example", true, false)[0];
+        let cold = fdns.resolve("cold.example", true, false)[0];
+        assert_eq!(fdns.lookup(hot).as_deref(), Some("hot.example"));
+
+        fdns.reload(Some(pool("198.18.0.0/24", 3).unwrap()));
+        let third = fdns.resolve("third.example", true, false)[0];
+        assert_ne!(third, cold);
+        assert_eq!(fdns.resolve("fourth.example", true, false), [cold]);
+        assert_eq!(fdns.lookup(hot).as_deref(), Some("hot.example"));
+    }
+
+    #[test]
     fn fakedns_compile_preserving_keeps_valid_mappings_and_drops_out_of_range() {
-        let old = FakeDns::compile(vec![PoolConfig {
-            ip_pool: "198.18.0.0/24".into(),
-            pool_size: 8,
-        }])
-        .unwrap();
-        let ip_a = old.resolve("a.example", true, false)[0];
-        let ip_b = old.resolve("b.example", true, false)[0];
+        let fdns = pool("198.18.0.0/24", 8).unwrap();
+        let ip_a = fdns.resolve("a.example", true, false)[0];
+        let ip_b = fdns.resolve("b.example", true, false)[0];
 
         // Expand pool: both mappings must survive at their exact IPs.
-        let expanded = FakeDns::compile_preserving(
-            vec![PoolConfig {
-                ip_pool: "198.18.0.0/22".into(),
-                pool_size: 32,
-            }],
-            Some(&old),
-        )
-        .unwrap();
-        assert_eq!(expanded.lookup(ip_a).as_deref(), Some("a.example"));
-        assert_eq!(expanded.lookup(ip_b).as_deref(), Some("b.example"));
+        fdns.reload(Some(pool("198.18.0.0/22", 32).unwrap()));
+        assert_eq!(fdns.lookup(ip_a).as_deref(), Some("a.example"));
+        assert_eq!(fdns.lookup(ip_b).as_deref(), Some("b.example"));
         // Resolving existing domain returns the preserved IP, and a new domain gets a fresh IP.
-        assert_eq!(expanded.resolve("a.example", true, false)[0], ip_a);
-        let ip_c = expanded.resolve("c.example", true, false)[0];
+        assert_eq!(fdns.resolve("a.example", true, false)[0], ip_a);
+        let ip_c = fdns.resolve("c.example", true, false)[0];
         assert_ne!(ip_c, ip_a);
         assert_ne!(ip_c, ip_b);
 
         // Disjoint pool: old mappings are cleanly dropped without error.
-        let disjoint = FakeDns::compile_preserving(
-            vec![PoolConfig {
-                ip_pool: "198.19.0.0/24".into(),
-                pool_size: 8,
-            }],
-            Some(&old),
-        )
-        .unwrap();
-        assert_eq!(disjoint.lookup(ip_a), None);
+        fdns.reload(Some(pool("198.19.0.0/24", 8).unwrap()));
+        assert_eq!(fdns.lookup(ip_a), None);
     }
 
     #[test]

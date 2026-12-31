@@ -6,15 +6,11 @@
 
 ## 1. Сборка на Linux
 
-Требуются Docker, Git, место для сборки и доступ к исходникам. Исходная зависимость `reality-rs` закреплена на конкретном коммите. Перед сборкой проверьте её патч и лицензии.
+Требуются Docker, Git, место для сборки и доступ к исходникам. Cargo сам загрузит зависимости в версиях, зафиксированных в [prototype/Cargo.lock](../prototype/Cargo.lock). Ревизия `reality-rs` указана в [prototype/Cargo.toml](../prototype/Cargo.toml). Перед сборкой проверьте лицензии зависимостей.
 
 ```sh
 git clone https://github.com/mironPrivet/xrust.git
 cd xrust
-git clone https://github.com/ssrlive/reality-rs.git
-git -C reality-rs checkout --detach e71b6c20b0860d9fa9589862e81fa8869ed4fa7a
-git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace --check ../prototype/reality-xray.patch
-git -C reality-rs apply --recount --ignore-space-change --ignore-whitespace ../prototype/reality-xray.patch
 docker run --rm --cpus 2 --memory 3g -e CARGO_BUILD_JOBS=2 \
   -v "$PWD:/src" -w /src/prototype rust:bookworm cargo test --locked --release
 docker run --rm --cpus 2 --memory 3g -e CARGO_BUILD_JOBS=2 \
