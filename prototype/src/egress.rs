@@ -2253,12 +2253,9 @@ impl VlessProxy {
             ..
         } = &mut security
         {
-            // A WebSocket upgrade is HTTP/1.1 whatever is written.
-            let upgrades = matches!(
-                transport,
-                Transport::WebSocket { .. } | Transport::HttpUpgrade { .. }
-            );
-            let protocols: Vec<_> = if *reality || alpn.is_empty() || upgrades {
+            // Honor explicit ALPN overrides (e.g. ["h2", "http/1.1"] on WS/HTTPUpgrade)
+            // instead of forcing h1-only ALPN; fall back to transport default when empty.
+            let protocols: Vec<_> = if *reality || alpn.is_empty() {
                 transport.alpn().iter().map(|&p| p.into()).collect()
             } else {
                 alpn.iter().map(|p| p.as_bytes().to_vec().into()).collect()
@@ -3490,11 +3487,11 @@ fn parse_client_hello_profile(
         "safari" | "ios" | "hellosafari_26_3" => ClientHelloProfile::Safari,
         "edge" => ClientHelloProfile::Edge,
         "random" | "randomized" | "randomizednoalpn" => {
-            const CHOICES: [ClientHelloProfile; 4] = [
+            // Prefer modern PQ-capable browser profiles over legacy profiles.
+            const CHOICES: [ClientHelloProfile; 3] = [
                 ClientHelloProfile::Chrome,
                 ClientHelloProfile::Firefox,
                 ClientHelloProfile::Safari,
-                ClientHelloProfile::Edge,
             ];
             let mut byte = [0u8; 1];
             let _ = aws_lc_rs::rand::fill(&mut byte);
@@ -4275,10 +4272,19 @@ mod send_through_tests {
             ));
         }
 
-        // Repeated random selections always choose ML-KEM-capable profiles.
-        for _ in 0..32 {
-            let p = parse_client_hello_profile("random", true).unwrap().unwrap();
-            assert!(p.offers_mlkem());
+        // Repeated random selections always choose modern PQ-capable profiles
+        // (Chrome, Firefox, Safari) rather than legacy profiles.
+        for name in ["random", "randomized", "randomizednoalpn"] {
+            for _ in 0..32 {
+                let p = parse_client_hello_profile(name, true).unwrap().unwrap();
+                assert!(p.offers_mlkem());
+                assert!(matches!(
+                    p,
+                    ClientHelloProfile::Chrome
+                        | ClientHelloProfile::Firefox
+                        | ClientHelloProfile::Safari
+                ));
+            }
         }
     }
 

@@ -1033,7 +1033,13 @@ fn build_inbound_tls_config(
         .with_server_credential_resolver(Arc::new(resolver))
         .context("invalid inbound TLS credentials")?;
     tls.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
-    if !enable_session_resumption {
+    // Respect client cipher suite order (matching real web-server behavior like nginx
+    // for TLS 1.3 rather than forcing a single server-hardcoded cipher).
+    tls.ignore_client_order = false;
+    if enable_session_resumption {
+        // Emit 2 TLS 1.3 session tickets like nginx when session resumption is enabled.
+        tls.send_tls13_tickets = Tls13Tickets { default: 2, max: 2 };
+    } else {
         tls.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
         tls.session_storage = Arc::new(NoServerSessionStorage {});
     }
@@ -2865,6 +2871,23 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
             || matches!(transport, Transport::Tls { .. }),
         "fallbacks require a TLS or REALITY TCP inbound"
     );
+    if matches!(
+        transport,
+        Transport::Tls {
+            xhttp: None,
+            grpc: None,
+            ..
+        }
+    ) && !fallbacks.iter().any(Fallback::is_default)
+    {
+        crate::log::warn(
+            "proxy/vless/inbound",
+            &format!(
+                "inbound {}: TLS VLESS inbound has no default fallback (dest without name/alpn/path)",
+                crate::state::display_tag(&config.tag),
+            ),
+        );
+    }
     let fragment = stream
         .finalmask
         .take()
@@ -4739,5 +4762,40 @@ mod sockopt_null_tests {
         assert_eq!(partial.happy_eyeballs.interleave, 1);
         assert_eq!(partial.happy_eyeballs.max_concurrent_try, 4);
         assert_eq!(partial.happy_eyeballs.try_delay_ms, 250);
+    }
+
+    #[test]
+    fn inbound_tls_session_tickets_and_cipher_order() {
+        let cert = rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let source = CertificateSource {
+            certificates: vec![InboundTlsCertificate {
+                certificate: Some(cert.cert.pem().lines().map(str::to_owned).collect()),
+                certificate_file: None,
+                key: Some(
+                    cert.signing_key
+                        .serialize_pem()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                key_file: None,
+                ocsp_stapling: 0,
+                one_time_loading: true,
+                _usage: String::new(),
+                _build_chain: false,
+            }],
+            provider: tls_provider("", "").unwrap(),
+        };
+        let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        let enabled = build_inbound_tls_config(&source, &alpn, false, true).unwrap();
+        assert_eq!(enabled.send_tls13_tickets.default, 2);
+        assert_eq!(enabled.send_tls13_tickets.max, 2);
+        assert!(!enabled.ignore_client_order);
+
+        let disabled = build_inbound_tls_config(&source, &alpn, true, false).unwrap();
+        assert_eq!(disabled.send_tls13_tickets.default, 0);
+        assert_eq!(disabled.send_tls13_tickets.max, 0);
+        assert!(!disabled.ignore_client_order);
     }
 }

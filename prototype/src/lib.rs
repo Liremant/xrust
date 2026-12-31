@@ -1048,16 +1048,42 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
+    handshake_done: std::time::Instant,
 ) -> Result<()> {
     if !inbound.fallbacks.is_empty() {
-        let head = timeout(CONNECT_TIMEOUT, stream.peek()).await??.to_vec();
+        // Anchor the header/fallback read timeout to TLS handshake completion
+        // rather than restarting it after the first data byte.
+        let header_budget = CONNECT_TIMEOUT.saturating_sub(handshake_done.elapsed());
+        let head = match timeout(header_budget, stream.peek()).await {
+            Ok(result) => result?.to_vec(),
+            Err(_elapsed) => {
+                // On idle h2 timeout before first client bytes, send GOAWAY (NO_ERROR).
+                if stream.alpn().eq_ignore_ascii_case("h2") {
+                    let _ = stream
+                        .write_all(&fallback::h2_goaway_frame(fallback::H2_NO_ERROR))
+                        .await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                }
+                return Ok(());
+            }
+        };
         // Closed without a word: Xray does not fall back either.
         if head.is_empty() {
             return Ok(());
         }
-        // A version byte and a known account, as Xray tells its clients apart.
+        // A version byte, a known account, and (when present in the initial flight)
+        // a valid VLESS command byte so malformed headers fall back instead of
+        // leaking a UUID oracle.
+        let valid_command = if head.len() >= 18 {
+            let cmd_pos = 18 + usize::from(head[17]);
+            head.len() <= cmd_pos || vless::VlessCommand::from_u8(head[cmd_pos]).is_ok()
+        } else {
+            false
+        };
         let ours = head.len() >= 18
             && head[0] == 0
+            && valid_command
             && Uuid::from_slice(&head[1..17]).is_ok_and(|id| {
                 inbound
                     .users
@@ -1073,6 +1099,17 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             );
         }
         if !ours {
+            // When ALPN negotiated h2 and the client did not send the HTTP/2
+            // connection preface, respond with GOAWAY (PROTOCOL_ERROR) instead
+            // of forwarding non-h2 bytes to an h2c backend.
+            if stream.alpn().eq_ignore_ascii_case("h2") && !fallback::is_h2_preface(&head) {
+                let _ = stream
+                    .write_all(&fallback::h2_goaway_frame(fallback::H2_PROTOCOL_ERROR))
+                    .await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
             let fallback = fallback::select(
                 &inbound.fallbacks,
                 stream.server_name(),
@@ -1088,7 +1125,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 peer,
                 listener,
             };
-            let mut target = site.open(&[]).await?;
+            let mut target = site.open_with_retry(&[]).await?;
             let (mut client_read, mut client_write) = tokio::io::split(stream);
             let (mut target_read, mut target_write) = tokio::io::split(target.io());
             let progress = half_close::Progress::default();
@@ -1424,7 +1461,16 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ))
                 .await;
             }
-            raw_session(stream, peer, listener, inbound, backend, traffic).await
+            raw_session(
+                stream,
+                peer,
+                listener,
+                inbound,
+                backend,
+                traffic,
+                std::time::Instant::now(),
+            )
+            .await
         }
         Transport::Raw => {
             Box::pin(vless_session(
@@ -1527,7 +1573,16 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ))
                 .await;
             }
-            raw_session(stream, peer, listener, inbound, backend, traffic).await
+            raw_session(
+                stream,
+                peer,
+                listener,
+                inbound,
+                backend,
+                traffic,
+                std::time::Instant::now(),
+            )
+            .await
         }
     }
 }
@@ -1555,6 +1610,35 @@ impl RealitySite<'_> {
         let mut site = self.connect().await?;
         self.forward(&mut site, preface).await?;
         Ok(site)
+    }
+
+    /// Connects and forwards what the client has sent so far, retrying transient
+    /// dial failures with exponential backoff.
+    async fn open_with_retry(&self, preface: &[u8]) -> Result<RealityConnection> {
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut backoff = Duration::from_millis(50);
+        let mut last_error = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.open(preface).await {
+                Ok(conn) => return Ok(conn),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < MAX_ATTEMPTS {
+                        tokio::time::sleep(backoff).await;
+                        backoff = backoff.saturating_mul(2);
+                    }
+                }
+            }
+        }
+        let error = last_error.expect("at least one dial attempt");
+        log::warn(
+            "proxy/vless/inbound",
+            &format!(
+                "from {}: failed to dial to fallback target {:?}: {error:#}",
+                self.peer, self.target
+            ),
+        );
+        Err(error.context(format!("failed to dial to fallback target {:?}", self.target)))
     }
 
     async fn connect(&self) -> Result<RealityConnection> {
