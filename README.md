@@ -27,7 +27,7 @@
 ### Производительность и оптимизации
 
 - Оптимизирована работа с TLS, HTTP/2 (XHTTP/gRPC), WebSocket, `splice(2)` и буферами — кратно меньшее потребление RAM (13–30 MiB против 49–162 MiB у Go Xray), меньше нагрузка на CPU и выше скорость установки соединений (`conn/s`). Подробные замеры и расшифровка метрик: [бенчмарки xrust v36 vs Go Xray](docs/BENCHMARKS.md).
-- Протоколы **VMess** и **Trojan** намеренно не поддерживаются (убраны для упрощения и оптимизации ядра).
+- Протоколы **VMess** и **Trojan** не поддерживаются: это устаревшие протоколы, которые не нужны в современном ядре.
 
 ### Отпечатки TLS / REALITY (`fingerprint`)
 
@@ -380,7 +380,7 @@ XRUST поддерживает нативный **SMUX v1** (sing-mux carrier v0
 | `onlyTcp` | Мультиплексировать только TCP, не отправляя UDP в SMUX (`true`/`false`) |
 | `maxConnections` | Максимум carrier-соединений в пуле (до `8`) |
 | `minStreams` | Минимум потоков перед открытием нового carrier |
-| `maxStreams` | Максимум потоков на один carrier |
+| `maxStreams` | Максимум потоков на один carrier (не сочетается с `minStreams` и `maxConnections`) |
 | `logicalHalfClose` | Режим логического half-close (`"off"` или `""`) |
 
 ```json
@@ -402,7 +402,6 @@ XRUST поддерживает нативный **SMUX v1** (sing-mux carrier v0
         "onlyTcp": false,
         "maxConnections": 4,
         "minStreams": 4,
-        "maxStreams": 32,
         "logicalHalfClose": "off"
       },
       "streamSettings": {
@@ -727,28 +726,6 @@ cargo build --manifest-path prototype/Cargo.toml --locked --release
 ```
 
 Бинарник появится в `prototype/target/release/xrust`. Cargo сам получает `mironPrivet/reality-rs` по ревизии из `prototype/Cargo.toml` и `prototype/Cargo.lock`. Клонировать и патчить зависимость вручную не нужно. Для сборки в Docker из корня репозитория: `python3 install.py build`.
-
-### Версия и номер билда
-
-Версия крейта следует за Xray (`26.11.10`) и между релизами не меняется, поэтому ядро
-дополнительно несёт номер билда. `build.rs` берёт его из `XRUST_BUILD`, а если переменной нет, то из
-`git describe --tags --match 'v[0-9]*' --dirty`: `v41` на теге, `v41-20-g37cc219` через 20 коммитов после него,
-`-dirty` при незакоммиченных правках. Для сборки из архива без `.git` задайте `XRUST_BUILD=v42` явно, иначе
-билд будет `unknown`. В CI нужны теги: `actions/checkout` с `fetch-depth: 0`.
-
-```text
-$ xrust version
-XRUST Core 26.11.10-xrust.v42 (build v42) (Xray-core compatible, Rust native core) 37cc219 (rustc 1.99.1 linux/amd64)
-```
-
-Первая строка нужна Remnawave Node: он берёт из неё первую версию через
-`semver.coerce(..., {includePrerelease: true})` и отдаёт панели как версию ядра. Поэтому имя ядра и билд
-идут pre-release-частью версии Xray: панель получает `26.11.10-xrust.v42` (после тега:
-`26.11.10-xrust.v42-20-g37cc219`, с правками: `26.11.10-xrust.v42-dirty`), а стоковый Xray остаётся `26.11.10`.
-В pre-release попадают только `[0-9A-Za-z.-]`, ведущие нули числовых частей срезаются, иначе semver обрезал бы тег.
-С патчем панели [`deploy/patch-remnawave-xrust.sh`](deploy/patch-remnawave-xrust.sh) таблица нод, карточка и
-окно деталей показывают это как `xrust 26.11.10 (v42)`, а подписи «Xray V.»/«Версия Xray Core» становятся
-общими «Core v.»/«Версия ядра». Стартовая строка лога: `[Warning] core: XRUST Core 26.11.10-xrust.v42 (build v42) started`.
 
 ## Запуск
 
