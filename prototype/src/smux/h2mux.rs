@@ -160,9 +160,7 @@ impl H2Stream {
     fn poll_shutdown_inner(mut self: Pin<&mut Self>) -> Poll<io::Result<()>> {
         if !self.write_closed {
             self.write_closed = true;
-            self.send
-                .send_data(Bytes::new(), true)
-                .map_err(h2_err)?;
+            self.send.send_data(Bytes::new(), true).map_err(h2_err)?;
         }
         Poll::Ready(Ok(()))
     }
@@ -259,11 +257,7 @@ impl AsyncWrite for H2ClientStream {
     }
 }
 
-pub(super) async fn serve<S, F, Fut>(
-    io: S,
-    max_read_frame_size: u32,
-    on_stream: F,
-) -> Result<()>
+pub(super) async fn serve<S, F, Fut>(io: S, max_read_frame_size: u32, on_stream: F) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(H2ServerStream) -> Fut + Send + Sync + 'static,
@@ -419,7 +413,8 @@ async fn write_all_h2(send: &mut h2::SendStream<Bytes>, mut data: &[u8]) -> Resu
 
 fn h2_err(err: h2::Error) -> io::Error {
     if err.is_io() {
-        err.into_io().unwrap_or_else(|| io::Error::other("h2 io error"))
+        err.into_io()
+            .unwrap_or_else(|| io::Error::other("h2 io error"))
     } else {
         io::Error::other(err)
     }

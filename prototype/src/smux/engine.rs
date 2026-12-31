@@ -396,7 +396,10 @@ impl Session {
                 }
                 // 0ms fast path: deliver immediately when both channel and window have capacity.
                 if let Ok(permit) = sender.try_reserve()
-                    && let Ok(credit) = stream.window.clone().try_acquire_many_owned(data.len() as u32)
+                    && let Ok(credit) = stream
+                        .window
+                        .clone()
+                        .try_acquire_many_owned(data.len() as u32)
                 {
                     permit.send((io::Cursor::new(data), credit));
                     return;

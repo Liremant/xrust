@@ -416,7 +416,6 @@ async fn fuzz_wire() {
     let _ = packet(&mut data.as_slice(), None).await;
 }
 
-
 #[tokio::test]
 async fn h2mux_tcp_udp_and_padding_round_trip() -> Result<()> {
     let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

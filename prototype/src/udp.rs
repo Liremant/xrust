@@ -908,9 +908,7 @@ async fn open(
                             let stream = client
                                 .open(&route.target, true, || async {
                                     Ok((
-                                        proxy
-                                            .open_smux_transport(router, Some(flow.peer))
-                                            .await?,
+                                        proxy.open_smux_transport(router, Some(flow.peer)).await?,
                                         None,
                                     ))
                                 })

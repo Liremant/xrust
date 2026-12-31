@@ -229,9 +229,8 @@ impl<S> PaddedIo<S> {
         S: AsyncWrite + Unpin,
     {
         while self.write_pos < self.write_buf.len() {
-            let n = ready!(
-                Pin::new(&mut self.io).poll_write(cx, &self.write_buf[self.write_pos..])
-            )?;
+            let n =
+                ready!(Pin::new(&mut self.io).poll_write(cx, &self.write_buf[self.write_pos..]))?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }

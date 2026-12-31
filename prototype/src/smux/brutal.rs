@@ -33,8 +33,10 @@ impl BrutalOpts {
         if !self.enabled {
             return Ok(None);
         }
-        let send_bps = parse_rate(&self.up).with_context(|| format!("invalid brutal up rate {:?}", self.up))?;
-        let recv_bps = parse_rate(&self.down).with_context(|| format!("invalid brutal down rate {:?}", self.down))?;
+        let send_bps = parse_rate(&self.up)
+            .with_context(|| format!("invalid brutal up rate {:?}", self.up))?;
+        let recv_bps = parse_rate(&self.down)
+            .with_context(|| format!("invalid brutal down rate {:?}", self.down))?;
         ensure!(
             send_bps >= MIN_SPEED_BPS,
             "brutal up rate {send_bps} B/s is below minimum {MIN_SPEED_BPS} B/s"
@@ -56,10 +58,7 @@ pub(crate) fn parse_rate(value: &str) -> Result<u64> {
         "brutal rate must not have leading or trailing whitespace"
     );
 
-    let digit_end = value
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digit_end = value.bytes().take_while(|b| b.is_ascii_digit()).count();
     ensure!(digit_end > 0, "brutal rate must start with digits");
 
     let num: u64 = value[..digit_end]
@@ -121,7 +120,10 @@ fn encode_uvarint(mut v: u64) -> Vec<u8> {
     out
 }
 
-async fn read_uvarint_string(stream: &mut (impl AsyncRead + Unpin), max_len: usize) -> Result<String> {
+async fn read_uvarint_string(
+    stream: &mut (impl AsyncRead + Unpin),
+    max_len: usize,
+) -> Result<String> {
     let len = read_uvarint(stream).await?;
     ensure!(
         len <= max_len as u64,
@@ -132,10 +134,7 @@ async fn read_uvarint_string(stream: &mut (impl AsyncRead + Unpin), max_len: usi
     String::from_utf8(buf).context("invalid UTF-8 in diagnostic message")
 }
 
-async fn write_brutal_failure(
-    stream: &mut (impl AsyncWrite + Unpin),
-    msg: &str,
-) -> Result<()> {
+async fn write_brutal_failure(stream: &mut (impl AsyncWrite + Unpin), msg: &str) -> Result<()> {
     let len = encode_uvarint(msg.len() as u64);
     let mut buf = Vec::with_capacity(1 + len.len() + msg.len());
     buf.push(0u8);
@@ -208,7 +207,7 @@ pub(super) async fn server_exchange(
         return Ok(false);
     }
 
-    let Some(_cfg) = cfg else {
+    let Some(cfg) = cfg else {
         write_brutal_failure(stream, "TCP Brutal is not enabled").await?;
         return Ok(false);
     };
@@ -225,7 +224,7 @@ pub(super) async fn server_exchange(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = fd;
+        let _ = (cfg, fd);
         write_brutal_failure(stream, "TCP Brutal is only supported on Linux").await?;
         return Ok(false);
     }

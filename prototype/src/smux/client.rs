@@ -130,10 +130,7 @@ struct Pool {
 }
 
 enum Carrier {
-    Smux {
-        session: Arc<Session>,
-        last_id: u32,
-    },
+    Smux { session: Arc<Session>, last_id: u32 },
     H2Mux(Arc<H2Carrier>),
 }
 
@@ -260,8 +257,11 @@ impl Client {
                     if let Some(brutal_cfg) = self.brutal {
                         let req = brutal_request()?;
                         let mut ctrl = h2.open_raw(&req).await?;
-                        timeout(HANDSHAKE, brutal::client_exchange(&mut ctrl, brutal_cfg, fd))
-                            .await??;
+                        timeout(
+                            HANDSHAKE,
+                            brutal::client_exchange(&mut ctrl, brutal_cfg, fd),
+                        )
+                        .await??;
                     }
                     let stream = h2.open(&request).await?;
                     let mut pool = self.pool.lock().unwrap();
@@ -313,8 +313,7 @@ impl Client {
                                     true
                                 }
                                 Err(err) => {
-                                    if self.half_close == HalfCloseMode::Auto
-                                        && neg == NEG_UNKNOWN
+                                    if self.half_close == HalfCloseMode::Auto && neg == NEG_UNKNOWN
                                     {
                                         drop(tunnel);
                                         let (mut fresh, fresh_fd) = dial().await?;
@@ -361,8 +360,11 @@ impl Client {
                     if let Some(brutal_cfg) = self.brutal {
                         let req = brutal_request()?;
                         let mut ctrl = carrier.open_smux_raw(&req)?;
-                        timeout(HANDSHAKE, brutal::client_exchange(&mut ctrl, brutal_cfg, fd))
-                            .await??;
+                        timeout(
+                            HANDSHAKE,
+                            brutal::client_exchange(&mut ctrl, brutal_cfg, fd),
+                        )
+                        .await??;
                     }
                     let mut pool = self.pool.lock().unwrap();
                     ensure!(!reset.is_cancelled(), "SMUX pool reset");
