@@ -302,6 +302,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     let Some(first) = args.peek() else {
         bail!("supply a config file");
     };
+    let mut test_only = false;
     match first.as_str() {
         "version" | "-version" | "--version" | "-v" => return Ok(CliAction::Version),
         "help" | "-h" | "--help" => {
@@ -360,9 +361,12 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         "run" => {
             args.next();
         }
+        "check" => {
+            args.next();
+            test_only = true;
+        }
         _ => {}
     }
-    let mut test_only = false;
     let mut dump = false;
     let mut watch_secs: Option<u64> = None;
     let mut paths: Vec<String> = Vec::new();
@@ -2284,6 +2288,28 @@ async fn vless_session_inner(
         listener,
     };
     let proxy = async {
+        if let Some(ref reverse_tag) = user.reverse_tag {
+            let portal = match backend.as_ref() {
+                Backend::Native(router) => router.reverse_portal(reverse_tag),
+                Backend::Go(_) => None,
+            }
+            .with_context(|| format!("VLESS reverse portal {reverse_tag:?} not found"))?;
+            reply(&mut stream, server_hint).await?;
+            let bridge = portal.accept_bridge().await?;
+            return if vision {
+                Box::pin(relay_vision_tcp(
+                    stream,
+                    bridge,
+                    id,
+                    direct.as_deref(),
+                    None,
+                    None,
+                ))
+                .await
+            } else {
+                Box::pin(relay_plain_tcp(stream, bridge)).await
+            };
+        }
         let sing = command == 1 && target.as_ref().is_some_and(smux::sentinel);
         if sing {
             let bans = tblocker::registry();
@@ -2378,7 +2404,8 @@ async fn vless_session_inner(
                 let relay = |input: Box<dyn AsyncRead + Unpin + Send>| async move {
                     let first = vision.then_some(id);
                     if sing {
-                        smux::relay(input, write, context, first).await
+                        let smux_cfg = context.inbound.smux;
+                        smux::relay_with_config(input, write, context, first, smux_cfg, None).await
                     } else {
                         mux::relay(input, write, context, first).await
                     }

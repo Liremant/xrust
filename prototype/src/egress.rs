@@ -1940,11 +1940,19 @@ struct VlessServer {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OutboundVlessReverse {
+    tag: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VlessUser {
     id: UuidValue,
     encryption: String,
     #[serde(default)]
     flow: String,
+    #[serde(default)]
+    reverse: Option<OutboundVlessReverse>,
     // Policy levels, account labels and VMess leftovers change nothing here.
     #[serde(default, rename = "level")]
     _level: u32,
@@ -2171,6 +2179,12 @@ impl VlessProxy {
         );
         let server = only(settings.vnext, "VLESS server")?;
         let user = only(server.users, "VLESS account")?;
+        if let Some(reverse) = &user.reverse {
+            ensure!(
+                !reverse.tag.trim().is_empty(),
+                "VLESS reverse.tag cannot be empty"
+            );
+        }
         let encryption = crate::vless_enc::ClientInstance::parse(&user.encryption)?;
         ensure!(
             matches!(

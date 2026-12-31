@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
-//! VLESS command 1, sing-mux carrier v0/v1, SMUX v1 (not Mux.Cool).
+//! VLESS command 1, sing-mux carrier v0/v1/v2, SMUX v1 and H2MUX (not Mux.Cool).
+mod brutal;
 mod client;
 mod engine;
+mod h2mux;
+pub(crate) use brutal::{BrutalConfig, BrutalOpts};
 pub(crate) use client::{Client, Settings};
 #[cfg(test)]
 mod tests;
 mod wire;
 
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use anyhow::{Context as _, Result, bail, ensure};
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::backend::Backend;
@@ -23,20 +33,174 @@ pub(crate) use wire::{carrier_target, datagram, packet, sentinel};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InboundConfig {
+    pub brutal: Option<BrutalConfig>,
+    pub h2mux_max_read_frame_size: u32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InboundSettings {
+    #[serde(rename = "brutal-opts")]
+    pub brutal_opts: Option<BrutalOpts>,
+    pub h2mux_max_read_frame_size: u32,
+}
+
+impl InboundSettings {
+    pub(crate) fn compile(self) -> Result<InboundConfig> {
+        ensure!(
+            self.h2mux_max_read_frame_size == 0
+                || (h2mux::MIN_MAX_READ_FRAME_SIZE..=h2mux::MAX_MAX_READ_FRAME_SIZE)
+                    .contains(&self.h2mux_max_read_frame_size),
+            "smux.h2muxMaxReadFrameSize must be 0 or in {}..={}",
+            h2mux::MIN_MAX_READ_FRAME_SIZE,
+            h2mux::MAX_MAX_READ_FRAME_SIZE,
+        );
+        let brutal = match self.brutal_opts {
+            Some(opts) => opts.compile()?,
+            None => None,
+        };
+        Ok(InboundConfig {
+            brutal,
+            h2mux_max_read_frame_size: self.h2mux_max_read_frame_size,
+        })
+    }
+}
+
+struct SplitIo<R, W> {
+    reader: R,
+    writer: W,
+}
+
+impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for SplitIo<R, W> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for SplitIo<R, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
 pub(crate) async fn relay(
-    mut reader: impl AsyncRead + Unpin,
-    writer: impl AsyncWrite + Unpin,
+    reader: impl AsyncRead + Unpin + Send + 'static,
+    writer: impl AsyncWrite + Unpin + Send + 'static,
     context: mux::Context,
     vision: Option<Uuid>,
 ) -> Result<()> {
-    let padding = timeout(HANDSHAKE, wire::preface(&mut reader)).await??;
-    let (session, queue) = Session::new();
-    session
-        .run(reader, writer, queue, padding, Some(&context), vision)
-        .await
+    relay_with_config(reader, writer, context, vision, None, None).await
 }
 
-async fn serve_stream(mut stream: Stream, ctx: &mux::Context, first: &Semaphore) -> Result<()> {
+pub(crate) async fn relay_with_config(
+    mut reader: impl AsyncRead + Unpin + Send + 'static,
+    mut writer: impl AsyncWrite + Unpin + Send + 'static,
+    context: mux::Context,
+    mut vision: Option<Uuid>,
+    inbound_cfg: Option<InboundConfig>,
+    fd: Option<i32>,
+) -> Result<()> {
+    let preface = timeout(HANDSHAKE, wire::preface(&mut reader)).await??;
+    if let Some(resp) = preface.v2_response {
+        if let Some(id) = vision.take() {
+            crate::vless::vision_first(&mut writer, id, &resp).await?;
+        } else {
+            writer.write_all(&resp).await?;
+            writer.flush().await?;
+        }
+        if !preface.logical_half_close {
+            bail!("sing-mux v2 negotiation rejected");
+        }
+    }
+    let brutal = inbound_cfg.and_then(|c| c.brutal);
+    if preface.protocol == wire::PROTO_H2MUX {
+        let max_frame_size = inbound_cfg.map_or(0, |c| c.h2mux_max_read_frame_size);
+        let ctx = Arc::new(context);
+        let first = Arc::new(Semaphore::new(1));
+        let brutal_done = Arc::new(AtomicBool::new(false));
+        let carrier_close = CancellationToken::new();
+        let close_for_handler = carrier_close.clone();
+        let io = SplitIo { reader, writer };
+        let on_stream = move |stream: h2mux::H2ServerStream| {
+            let ctx = Arc::clone(&ctx);
+            let first = Arc::clone(&first);
+            let brutal_done = Arc::clone(&brutal_done);
+            let close = close_for_handler.clone();
+            async move {
+                let _ = serve_stream_io(
+                    stream,
+                    None,
+                    &ctx,
+                    &first,
+                    brutal,
+                    fd,
+                    &brutal_done,
+                    &close,
+                )
+                .await;
+            }
+        };
+        if preface.padding {
+            let io = wire::PaddedIo::new(io);
+            tokio::select! {
+                res = h2mux::serve(io, max_frame_size, on_stream) => res,
+                _ = carrier_close.cancelled() => Ok(()),
+            }
+        } else {
+            tokio::select! {
+                res = h2mux::serve(io, max_frame_size, on_stream) => res,
+                _ = carrier_close.cancelled() => Ok(()),
+            }
+        }
+    } else {
+        let (session, queue) = Session::new_with_options(preface.logical_half_close);
+        session
+            .run_with_brutal(
+                reader,
+                writer,
+                queue,
+                preface.padding,
+                Some(&context),
+                vision,
+                brutal,
+                fd,
+            )
+            .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_stream_io<S>(
+    mut stream: S,
+    fin: Option<CancellationToken>,
+    ctx: &mux::Context,
+    first: &Semaphore,
+    brutal_cfg: Option<BrutalConfig>,
+    fd: Option<i32>,
+    brutal_done: &AtomicBool,
+    carrier_close: &CancellationToken,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (flags, target) = match timeout(HANDSHAKE, wire::request(&mut stream)).await? {
         Ok(req) => req,
         Err(err) => {
@@ -44,6 +208,14 @@ async fn serve_stream(mut stream: Stream, ctx: &mux::Context, first: &Semaphore)
             return Err(err);
         }
     };
+    if brutal::is_brutal_dest(&target) {
+        let close_carrier =
+            brutal::server_exchange(&mut stream, flags, brutal_cfg, fd, brutal_done).await?;
+        if close_carrier {
+            carrier_close.cancel();
+        }
+        return Ok(());
+    }
     // The carrier already owns one user slot. Count each additional live stream.
     let included = first.try_acquire().ok();
     let _extra = if included.is_none() {
@@ -61,21 +233,32 @@ async fn serve_stream(mut stream: Stream, ctx: &mux::Context, first: &Semaphore)
         None
     };
     if let Err(e) = stream.write_all(&[0]).await {
-        ensure!(stream.fin.is_cancelled(), "SMUX response failed: {e}");
+        ensure!(
+            fin.as_ref().is_some_and(CancellationToken::is_cancelled),
+            "SMUX response failed: {e}"
+        );
     }
     if flags == 0 {
-        tcp(stream, ctx, &target).await
+        tcp(stream, fin, ctx, &target).await
     } else {
         udp::USER_LEVEL
             .scope(
                 ctx.user.level,
-                packets(stream, ctx, (flags == 1).then_some(target)),
+                packets(stream, fin, ctx, (flags == 1).then_some(target)),
             )
             .await
     }
 }
 
-async fn tcp(mut stream: Stream, ctx: &mux::Context, target: &Target) -> Result<()> {
+async fn tcp<S>(
+    mut stream: S,
+    fin: Option<CancellationToken>,
+    ctx: &mux::Context,
+    target: &Target,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let sniff = &ctx.inbound.sniffing;
     let origin = if matches!(ctx.backend.as_ref(), Backend::Native(_)) && sniff.enabled {
         crate::open_sniffed_tcp_level(
@@ -102,7 +285,6 @@ async fn tcp(mut stream: Stream, ctx: &mux::Context, target: &Target) -> Result<
     };
     let idle = origin.meter().policy().conn_idle_timeout();
     let progress = half_close::Progress::default();
-    let fin = stream.fin.clone();
     let (read, mut write) = tokio::io::split(stream);
     let (source, mut dest) = origin.into_split();
     let relay = async {
@@ -117,22 +299,34 @@ async fn tcp(mut stream: Stream, ctx: &mux::Context, target: &Target) -> Result<
         tokio::pin!(upload);
         tokio::select! {
             result = &mut upload => result,
-            result = half_close::copy(&mut source,&mut write) => {
-                if fin.is_cancelled() { upload.await } else { result?; Ok(()) }
+            result = half_close::copy(&mut source, &mut write) => {
+                if fin.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    upload.await
+                } else {
+                    result?;
+                    Ok(())
+                }
             }
         }
     };
     half_close::until_idle(relay, progress.clone(), idle).await
 }
 
-async fn packets(stream: Stream, ctx: &mux::Context, fixed: Option<Target>) -> Result<()> {
+async fn packets<S>(
+    stream: S,
+    fin: Option<CancellationToken>,
+    ctx: &mux::Context,
+    fixed: Option<Target>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let info = udp::ContextInfo {
         backend: &ctx.backend,
         traffic: ctx.traffic.clone(),
         flow: ctx.flow(),
         sniffing: &ctx.inbound.sniffing,
     };
-    let fin = stream.fin.clone();
     let (mut read, mut write) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel(16);
     let (replies, mut down) = mpsc::channel::<udp::Packet>(16);
@@ -166,7 +360,11 @@ async fn packets(stream: Stream, ctx: &mux::Context, fixed: Option<Target>) -> R
     tokio::pin!(relay);
     tokio::select! {
         result = &mut relay => result,
-        result = download => if fin.is_cancelled() { relay.await } else { result },
+        result = download => if fin.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            relay.await
+        } else {
+            result
+        },
         _ = udp::until_idle(&activity, Duration::from_secs(120)) => Ok(()),
     }
 }

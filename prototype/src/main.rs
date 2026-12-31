@@ -66,6 +66,7 @@ mod tests {
     fn run_mode_detection() {
         assert!(is_run_mode(args(&["-c", "config.json"])));
         assert!(is_run_mode(args(&["run", "-test"])));
+        assert!(is_run_mode(args(&["check", "-c", "config.json"])));
         assert!(is_run_mode(args(&["config.json"])));
         assert!(!is_run_mode(args(&["api", "stats"])));
         assert!(!is_run_mode(args(&["uuid"])));

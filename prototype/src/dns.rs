@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use hickory_proto::rr::{Name, RData, RecordType};
@@ -734,6 +735,7 @@ pub struct Resolver {
     cache: Option<[AnswerCache; 2]>,
     serve_stale: bool,
     serve_expired_ttl: Duration,
+    enable_parallel_query: bool,
     tls: Option<Arc<ClientConfig>>,
     doh_tls: Option<Arc<ClientConfig>>,
     doq: Option<quinn::ClientConfig>,
@@ -873,7 +875,6 @@ impl Resolver {
         if config.use_system_hosts {
             load_system_hosts(&mut hosts, geodata);
         }
-        let _ = config.enable_parallel_query;
         let default_subnet = parse_client_subnet(&config.client_ip)?;
         let mut servers = config
             .servers
@@ -1023,6 +1024,7 @@ impl Resolver {
             }),
             serve_stale: config.serve_stale,
             serve_expired_ttl: Duration::from_secs(config.serve_expired_ttl),
+            enable_parallel_query: config.enable_parallel_query,
             tls,
             doh_tls,
             doq,
@@ -1141,125 +1143,14 @@ impl Resolver {
             server.domains.matches(name)
                 || matches!(server.address, ServerAddress::System) && is_local_name(name)
         };
-        for server in self.order(priority) {
-            let (sv4, sv6) = match server.query_strategy {
-                Some(Strategy::UseIP) => (v4, v6),
-                Some(Strategy::UseIPv4) => (v4, false),
-                Some(Strategy::UseIPv6) => (false, v6),
-                None => (v4, v6),
-            };
-            if !sv4 && !sv6 {
-                continue;
-            }
-            let tag = if server.tag.is_empty() {
-                &self.tag
-            } else {
-                &server.tag
-            };
-            let allow_udp = |address| allow_udp(tag, address);
-            let allow_tcp = |address| allow_tcp(tag, address);
-            let (mut ips, ttl) = match &server.address {
-                ServerAddress::FakeDns => {
-                    if !fake {
-                        continue;
-                    }
-                    let Some(fakedns) = &self.fakedns else {
-                        continue;
-                    };
-                    let ips = fakedns.resolve(name, sv4, sv6);
-                    if !ips.is_empty() {
-                        return Ok(ips.into());
-                    }
-                    continue;
-                }
-                ServerAddress::System => {
-                    let Ok(addresses) = system_lookup(name, 0, server.timeout).await else {
-                        continue;
-                    };
-                    let ips = addresses
-                        .into_iter()
-                        .map(|addr| addr.ip())
-                        .filter(|ip| (sv4 && ip.is_ipv4()) || (sv6 && ip.is_ipv6()))
-                        .collect::<Vec<_>>();
-                    (ips, 0)
-                }
-                address => {
-                    let transport = match address {
-                        ServerAddress::Udp(address) if allow_udp(*address) => {
-                            QueryTransport::Udp(*address)
-                        }
-                        ServerAddress::Tcp(address) if allow_tcp(*address) => {
-                            QueryTransport::Tcp(*address)
-                        }
-                        ServerAddress::Tls(upstream) => QueryTransport::Tls(
-                            upstream,
-                            self.tls
-                                .as_ref()
-                                .context("DoT client configuration unavailable")?,
-                        ),
-                        ServerAddress::Https(upstream) => QueryTransport::Https(
-                            upstream,
-                            self.doh_tls
-                                .as_ref()
-                                .context("DoH client configuration unavailable")?,
-                        ),
-                        ServerAddress::Quic(upstream) => QueryTransport::Quic(
-                            upstream,
-                            self.doq
-                                .as_ref()
-                                .context("DoQ client configuration unavailable")?,
-                        ),
-                        _ => continue,
-                    };
-                    let (ips, ttl, complete) = resolve_records(
-                        transport,
-                        &query,
-                        QueryOptions {
-                            v4: sv4,
-                            v6: sv6,
-                            timeout: server.timeout,
-                            client_subnet: server.client_subnet,
-                        },
-                        &allow_udp,
-                        &allow_tcp,
-                    )
-                    .await;
-                    // A failed A/AAAA branch must not poison the cache with a partial answer.
-                    (ips, if complete { ttl } else { 0 })
-                }
-            };
-            if !server.expect_ips.is_empty() {
-                let kept: Vec<IpAddr> = ips
-                    .iter()
-                    .copied()
-                    .filter(|ip| server.expect_ips.iter().any(|net| net.contains(ip)))
-                    .collect();
-                if !server.expect_prior || !kept.is_empty() {
-                    ips = kept;
-                }
-            }
-            if !server.unexpected_ips.is_empty() {
-                let kept: Vec<IpAddr> = ips
-                    .iter()
-                    .copied()
-                    .filter(|ip| !server.unexpected_ips.iter().any(|net| net.contains(ip)))
-                    .collect();
-                if !server.unexpected_prior || !kept.is_empty() {
-                    ips = kept;
-                }
-            }
-            if ips.is_empty() {
-                if server.final_query {
-                    break;
-                }
-                continue;
-            }
+        let order = self.order(priority);
+        let finalize = |mut ips: Vec<IpAddr>, ttl: u32, disable_cache: bool| -> Arc<[IpAddr]> {
             let mut seen = std::collections::HashSet::new();
             ips.retain(|ip| seen.insert(*ip));
             ips.truncate(MAX_ANSWER_IPS);
             let ips: Arc<[IpAddr]> = ips.into();
             if let Some(cache) = cache
-                && !server.disable_cache
+                && !disable_cache
                 && ttl != 0
             {
                 cache.insert(
@@ -1268,12 +1159,182 @@ impl Resolver {
                     Duration::from_secs(u64::from(ttl.min(86400))),
                 );
             }
-            return Ok(ips);
+            ips
+        };
+        if self.enable_parallel_query {
+            let start = if fake
+                && let Some(first) = order.first()
+                && matches!(first.address, ServerAddress::FakeDns)
+            {
+                if let Some((ips, _)) = self
+                    .query_server(first, name, &query, v4, v6, fake, &allow_udp, &allow_tcp)
+                    .await?
+                {
+                    return Ok(ips.into());
+                }
+                1
+            } else {
+                0
+            };
+            let mut pending = FuturesUnordered::new();
+            for &server in &order[start..] {
+                let query = &query;
+                let allow_udp = &allow_udp;
+                let allow_tcp = &allow_tcp;
+                pending.push(async move {
+                    let result = self
+                        .query_server(server, name, query, v4, v6, fake, allow_udp, allow_tcp)
+                        .await;
+                    (server.disable_cache, result)
+                });
+            }
+            while let Some((disable_cache, result)) = pending.next().await {
+                if let Ok(Some((ips, ttl))) = result {
+                    return Ok(finalize(ips, ttl, disable_cache));
+                }
+            }
+        } else {
+            for server in order {
+                let Some((ips, ttl)) = self
+                    .query_server(server, name, &query, v4, v6, fake, &allow_udp, &allow_tcp)
+                    .await?
+                else {
+                    if server.final_query {
+                        break;
+                    }
+                    continue;
+                };
+                if matches!(server.address, ServerAddress::FakeDns) {
+                    return Ok(ips.into());
+                }
+                return Ok(finalize(ips, ttl, server.disable_cache));
+            }
         }
         if let Some(ips) = stale_ips {
             return Ok(ips);
         }
         bail!("no address from configured DNS servers")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_server(
+        &self,
+        server: &Server,
+        name: &str,
+        query: &Name,
+        v4: bool,
+        v6: bool,
+        fake: bool,
+        allow_udp: &(impl Fn(&str, SocketAddr) -> bool),
+        allow_tcp: &(impl Fn(&str, SocketAddr) -> bool),
+    ) -> Result<Option<(Vec<IpAddr>, u32)>> {
+        let (sv4, sv6) = match server.query_strategy {
+            Some(Strategy::UseIP) => (v4, v6),
+            Some(Strategy::UseIPv4) => (v4, false),
+            Some(Strategy::UseIPv6) => (false, v6),
+            None => (v4, v6),
+        };
+        if !sv4 && !sv6 {
+            return Ok(None);
+        }
+        let tag = if server.tag.is_empty() {
+            &self.tag
+        } else {
+            &server.tag
+        };
+        let allow_udp = |address| allow_udp(tag, address);
+        let allow_tcp = |address| allow_tcp(tag, address);
+        let (mut ips, ttl) = match &server.address {
+            ServerAddress::FakeDns => {
+                if !fake {
+                    return Ok(None);
+                }
+                let Some(fakedns) = &self.fakedns else {
+                    return Ok(None);
+                };
+                let ips = fakedns.resolve(name, sv4, sv6);
+                return Ok((!ips.is_empty()).then_some((ips, 0)));
+            }
+            ServerAddress::System => {
+                let Ok(addresses) = system_lookup(name, 0, server.timeout).await else {
+                    return Ok(None);
+                };
+                let ips = addresses
+                    .into_iter()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| (sv4 && ip.is_ipv4()) || (sv6 && ip.is_ipv6()))
+                    .collect::<Vec<_>>();
+                (ips, 0)
+            }
+            address => {
+                let transport = match address {
+                    ServerAddress::Udp(address) if allow_udp(*address) => {
+                        QueryTransport::Udp(*address)
+                    }
+                    ServerAddress::Tcp(address) if allow_tcp(*address) => {
+                        QueryTransport::Tcp(*address)
+                    }
+                    ServerAddress::Tls(upstream) => QueryTransport::Tls(
+                        upstream,
+                        self.tls
+                            .as_ref()
+                            .context("DoT client configuration unavailable")?,
+                    ),
+                    ServerAddress::Https(upstream) => QueryTransport::Https(
+                        upstream,
+                        self.doh_tls
+                            .as_ref()
+                            .context("DoH client configuration unavailable")?,
+                    ),
+                    ServerAddress::Quic(upstream) => QueryTransport::Quic(
+                        upstream,
+                        self.doq
+                            .as_ref()
+                            .context("DoQ client configuration unavailable")?,
+                    ),
+                    _ => return Ok(None),
+                };
+                let (ips, ttl, complete) = resolve_records(
+                    transport,
+                    query,
+                    QueryOptions {
+                        v4: sv4,
+                        v6: sv6,
+                        timeout: server.timeout,
+                        client_subnet: server.client_subnet,
+                    },
+                    &allow_udp,
+                    &allow_tcp,
+                )
+                .await;
+                // A failed A/AAAA branch must not poison the cache with a partial answer.
+                (ips, if complete { ttl } else { 0 })
+            }
+        };
+        if !server.expect_ips.is_empty() {
+            let kept: Vec<IpAddr> = ips
+                .iter()
+                .copied()
+                .filter(|ip| server.expect_ips.iter().any(|net| net.contains(ip)))
+                .collect();
+            if !server.expect_prior || !kept.is_empty() {
+                ips = kept;
+            }
+        }
+        if !server.unexpected_ips.is_empty() {
+            let kept: Vec<IpAddr> = ips
+                .iter()
+                .copied()
+                .filter(|ip| !server.unexpected_ips.iter().any(|net| net.contains(ip)))
+                .collect();
+            if !server.unexpected_prior || !kept.is_empty() {
+                ips = kept;
+            }
+        }
+        if ips.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((ips, ttl)))
     }
 }
 
@@ -3721,6 +3782,52 @@ mod audit_fix_tests {
             resolver.servers[3].address,
             ServerAddress::Udp(addr) if addr == "1.0.0.1:5300".parse::<SocketAddr>().unwrap()
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enable_parallel_query_returns_fast_when_first_server_is_unresponsive() -> Result<()> {
+        let slow_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let slow_port = slow_server.local_addr()?.port();
+        let fast_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let fast_port = fast_server.local_addr()?.port();
+
+        let fast_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = fast_server.recv_from(&mut buf).await?;
+            let req = Message::from_vec(&buf[..len])?;
+            let query = req.queries[0].clone();
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.add_query(query.clone());
+            resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                query.name().clone(),
+                60,
+                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(203, 0, 113, 42))),
+            ));
+            fast_server.send_to(&resp.to_vec()?, peer).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let resolver = compile(serde_json::json!({
+            "enableParallelQuery": true,
+            "queryStrategy": "UseIPv4",
+            "servers": [
+                { "address": "127.0.0.1", "port": slow_port, "timeoutMs": 2000 },
+                { "address": "127.0.0.1", "port": fast_port, "timeoutMs": 2000 }
+            ]
+        }))?;
+
+        let started = Instant::now();
+        let ips = look(&resolver, "parallel.test").await?;
+        let elapsed = started.elapsed();
+
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))]);
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "parallel query waited on slow server: {elapsed:?}"
+        );
+        fast_task.await??;
+        drop(slow_server);
         Ok(())
     }
 }

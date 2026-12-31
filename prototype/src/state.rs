@@ -322,6 +322,8 @@ pub struct User {
     pub level: u32,
     /// Optional per-user speed limit override (overrides `policy.levels[level]`).
     pub speed_limit: Option<crate::shaper::SpeedLimit>,
+    /// Optional modern VLESS reverse proxy portal tag (`clients[].reverse.tag`).
+    pub reverse_tag: Option<String>,
     /// Shared by every clone of the account (the map entry and its live sessions).
     signal: Arc<UserSignal>,
     /// Added at runtime through the API (not from the config file); a reload
@@ -339,6 +341,7 @@ impl User {
             vision: flow == VISION,
             level: 0,
             speed_limit: None,
+            reverse_tag: None,
             signal: Arc::default(),
             dynamic: false,
         })
@@ -368,6 +371,11 @@ impl User {
 
     pub fn with_speed_limit(mut self, speed_limit: Option<crate::shaper::SpeedLimit>) -> Self {
         self.speed_limit = speed_limit;
+        self
+    }
+
+    pub fn with_reverse_tag(mut self, reverse_tag: Option<String>) -> Self {
+        self.reverse_tag = reverse_tag;
         self
     }
 

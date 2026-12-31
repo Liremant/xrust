@@ -246,7 +246,9 @@ pub async fn dial_with_source(
         Egress::Vless(proxy) => {
             if let Some(client) = &proxy.smux {
                 return client
-                    .open(target, false, proxy.open_smux_transport(router, source))
+                    .open(target, false, || async {
+                        Ok((proxy.open_smux_transport(router, source).await?, None))
+                    })
                     .await;
             }
             if let Some(mux) = proxy.mux() {

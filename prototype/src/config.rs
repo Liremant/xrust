@@ -41,6 +41,7 @@ pub struct Inbound {
     pub socket_options: SocketOptions,
     pub sniffing: Sniffing,
     pub decryption: Option<Arc<crate::vless_enc::ServerInstance>>,
+    pub smux: Option<crate::smux::InboundConfig>,
 }
 
 pub enum Transport {
@@ -593,6 +594,25 @@ fn no_outbounds() -> serde_json::Value {
     serde_json::Value::Array(Vec::new())
 }
 
+const PROFILE_FIELDS: &[&str] = &[
+    "version",
+    "log",
+    "api",
+    "metrics",
+    "policy",
+    "fakedns",
+    "fakeDns",
+    "inbounds",
+    "outbounds",
+    "routing",
+    "dns",
+    "observatory",
+    "burstObservatory",
+    "reverse",
+    "hints",
+    "stats",
+];
+
 #[derive(Deserialize)]
 struct Profile {
     #[serde(default)]
@@ -643,6 +663,17 @@ struct VlessInbound {
     sniffing: Option<Sniffing>,
 }
 
+const VLESS_INBOUND_FIELDS: &[&str] = &[
+    "tag",
+    "protocol",
+    "port",
+    "listen",
+    "settings",
+    "streamSettings",
+    "sniffing",
+    "smux",
+];
+
 const VLESS_SETTINGS_FIELDS: &[&str] = &[
     "users",
     "clients",
@@ -668,8 +699,18 @@ const VLESS_CLIENT_FIELDS: &[&str] = &[
 
 /// Unknown fields as Xray treats them: ignored, but not silently.
 fn warn_vless_inbound_fields(value: &serde_json::Value) {
+    warn_unknown_fields(Some(value), VLESS_INBOUND_FIELDS, "VLESS inbound");
     let settings = value.get("settings");
     warn_unknown_fields(settings, VLESS_SETTINGS_FIELDS, "VLESS settings");
+    if settings
+        .and_then(|s| s.get("testseed"))
+        .is_some_and(|v| !v.is_null())
+    {
+        crate::log::warn(
+            "infra/conf",
+            "VLESS settings: ignoring unsupported field \"testseed\"",
+        );
+    }
     for list in ["users", "clients"] {
         for client in settings
             .and_then(|settings| settings.get(list))
@@ -678,10 +719,32 @@ fn warn_vless_inbound_fields(value: &serde_json::Value) {
             .flatten()
         {
             warn_unknown_fields(Some(client), VLESS_CLIENT_FIELDS, "VLESS client");
+            if client.get("testseed").is_some_and(|v| !v.is_null()) {
+                crate::log::warn(
+                    "infra/conf",
+                    "VLESS client: ignoring unsupported field \"testseed\"",
+                );
+            }
         }
     }
     let stream = value.get("streamSettings");
     warn_unknown_fields(stream, STREAM_SETTINGS_FIELDS, "streamSettings");
+    for ignored in [
+        "kcpSettings",
+        "hysteriaSettings",
+        "masqueSettings",
+        "xdriveSettings",
+    ] {
+        if stream
+            .and_then(|s| s.get(ignored))
+            .is_some_and(|v| !v.is_null())
+        {
+            crate::log::warn(
+                "infra/conf",
+                &format!("streamSettings: ignoring unsupported field {ignored:?}"),
+            );
+        }
+    }
     warn_unknown_fields(
         stream.and_then(|stream| stream.get("tlsSettings")),
         TLS_SETTINGS_FIELDS,
@@ -692,11 +755,18 @@ fn warn_vless_inbound_fields(value: &serde_json::Value) {
         REALITY_SETTINGS_FIELDS,
         "realitySettings",
     );
-    warn_unknown_fields(
-        stream.and_then(|stream| stream.get("sockopt")),
-        SOCKOPT_FIELDS,
-        "sockopt",
-    );
+    let sockopt = stream.and_then(|stream| stream.get("sockopt"));
+    warn_unknown_fields(sockopt, SOCKOPT_FIELDS, "sockopt");
+    if sockopt
+        .and_then(|s| s.get("customSockopt"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        crate::log::warn(
+            "infra/conf",
+            "sockopt: ignoring unsupported field \"customSockopt\"",
+        );
+    }
 }
 
 // Fields Xray reads that this core accepts and does not use.
@@ -731,6 +801,12 @@ struct VlessClientsDefaults {
     flow: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VlessReverseConfig {
+    pub tag: String,
+}
+
 // Fields Xray reads that this core accepts and does not use.
 #[allow(dead_code)]
 #[derive(Deserialize)]
@@ -742,9 +818,9 @@ struct VlessClient {
     encryption: String,
     #[serde(default)]
     testseed: serde::de::IgnoredAny,
-    /// Reverse proxy account: not served by this core.
+    /// Modern VLESS reverse proxy account (`reverse: { tag: "..." }`).
     #[serde(default)]
-    reverse: Option<serde_json::Value>,
+    reverse: Option<VlessReverseConfig>,
     #[serde(default)]
     email: String,
     #[serde(default)]
@@ -2425,6 +2501,7 @@ fn from_legacy(config: LegacyConfig) -> Result<Config> {
             socket_options: SocketOptions::default(),
             sniffing: Sniffing::default(),
             decryption: None,
+            smux: None,
         }],
         Vec::new(),
         None,
@@ -2666,6 +2743,7 @@ pub(crate) fn parse_reload_parts_allowing(
     strip_nulls(&mut value);
     reject_env(&value)?;
     refuse_retired(&value)?;
+    warn_unknown_fields(Some(&value), PROFILE_FIELDS, "profile");
     warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value).context("decode Xray profile")?;
     if let Some(version) = &profile.version {
@@ -2729,7 +2807,7 @@ pub(crate) fn parse_reload_parts_allowing(
             None => bail!("inbound without a protocol"),
         }
     }
-    let (reverse_bridges, reverse_portals) = if let Some(rev) = profile.reverse {
+    let (reverse_bridges, mut reverse_portals) = if let Some(rev) = profile.reverse {
         let bridges = rev
             .bridges
             .into_iter()
@@ -2744,6 +2822,7 @@ pub(crate) fn parse_reload_parts_allowing(
     } else {
         (Vec::new(), Vec::new())
     };
+    register_vless_reverse_portals(&inbounds, &mut reverse_portals)?;
     // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = name_inbounds(
         inbounds
@@ -2843,11 +2922,15 @@ fn lowercase_protocol(value: &mut serde_json::Value) {
 }
 
 fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
-    ensure!(
-        value.get("smux").is_none(),
-        "inbound smux options are unsupported; VLESS detects SMUX automatically"
-    );
     warn_vless_inbound_fields(&value);
+    let smux = match value.get("smux").filter(|v| !v.is_null()) {
+        Some(raw) => Some(
+            serde_json::from_value::<crate::smux::InboundSettings>(raw.clone())
+                .context("invalid inbound smux settings")?
+                .compile()?,
+        ),
+        None => None,
+    };
     // A unix listener has no port; Xray profiles often still write `"port": 0`.
     // It must not fail PortSpec's positive-port check before `listen` is read.
     if value["listen"]
@@ -2922,6 +3005,14 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
             client.speed_burst.as_deref(),
         )
         .with_context(|| format!("invalid speed limit for client {:?}", client.email))?;
+        let reverse_tag = match client.reverse {
+            Some(rev) => {
+                let tag = rev.tag.trim().to_owned();
+                ensure!(!tag.is_empty(), "VLESS client reverse.tag must not be empty");
+                Some(tag)
+            }
+            None => None,
+        };
         ensure!(
             users
                 .insert(
@@ -2929,7 +3020,8 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
                     User::new(client.email, flow)?
                         .with_id(id)
                         .with_level(client.level)
-                        .with_speed_limit(client_speed),
+                        .with_speed_limit(client_speed)
+                        .with_reverse_tag(reverse_tag),
                 )
                 .is_none(),
             "duplicate client UUID"
@@ -3034,11 +3126,34 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
         socket_options: stream.sockopt,
         sniffing: config.sniffing.unwrap_or_default(),
         decryption,
+        smux,
     })
+}
+
+fn register_vless_reverse_portals(
+    inbounds: &[Inbound],
+    reverse_portals: &mut Vec<Arc<crate::reverse::Portal>>,
+) -> Result<()> {
+    for inbound in inbounds {
+        for user in inbound.users.read().unwrap().values() {
+            if let Some(tag) = &user.reverse_tag
+                && !reverse_portals.iter().any(|portal| portal.tag() == tag)
+            {
+                reverse_portals.push(crate::reverse::Portal::new(
+                    crate::reverse::PortalConfig {
+                        tag: tag.clone(),
+                        domain: format!("{tag}.vless-reverse.internal"),
+                    },
+                )?);
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let companion_path = std::env::var_os("XRUST_ROUTE_CORE").map(PathBuf::from);
+    warn_unknown_fields(Some(&value), PROFILE_FIELDS, "profile");
     warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value.clone()).context("decode Xray profile")?;
     if let Some(version) = &profile.version {
@@ -3149,7 +3264,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             None => bail!("inbound without a protocol"),
         }
     }
-    let (reverse_bridges, reverse_portals) = if let Some(rev) = profile.reverse {
+    let (reverse_bridges, mut reverse_portals) = if let Some(rev) = profile.reverse {
         let bridges = rev
             .bridges
             .into_iter()
@@ -3164,6 +3279,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     } else {
         (Vec::new(), Vec::new())
     };
+    register_vless_reverse_portals(&inbounds, &mut reverse_portals)?;
     // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = name_inbounds(
         inbounds

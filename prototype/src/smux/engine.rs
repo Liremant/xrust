@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -15,7 +16,8 @@ use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, PollSender};
 use uuid::Uuid;
 
-use super::wire::{DATA, FIN, Frames, OPEN, PAD_RECORDS, encode, padded};
+use super::brutal::BrutalConfig;
+use super::wire::{DATA, FIN, Frames, HALF_CLOSE, OPEN, PAD_RECORDS, encode, padded};
 use crate::mux;
 
 pub(super) const LIMIT: usize = 64;
@@ -25,11 +27,20 @@ const CREDIT_TIMEOUT: Duration = Duration::from_millis(125);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Chunk = (std::io::Cursor<Vec<u8>>, OwnedSemaphorePermit);
+
+enum OverflowItem {
+    Data(Vec<u8>),
+    Fin,
+    HalfClose,
+}
+
 struct Inbox {
     sender: Option<mpsc::Sender<Chunk>>,
     window: Arc<Semaphore>,
     fin: CancellationToken,
+    peer_half_closed: Arc<AtomicBool>,
     abort: CancellationToken,
+    overflow: Option<mpsc::Sender<OverflowItem>>,
 }
 
 pub(super) struct Session {
@@ -37,6 +48,7 @@ pub(super) struct Session {
     output: mpsc::Sender<Vec<u8>>,
     pub(super) closed: CancellationToken,
     activity: crate::udp::Activity,
+    logical_half_close: bool,
 }
 
 pub(super) struct Stream {
@@ -47,7 +59,9 @@ pub(super) struct Stream {
     status: Option<Pin<Box<tokio::time::Sleep>>>,
     output: PollSender<Vec<u8>>,
     close: Option<mpsc::OwnedPermit<Vec<u8>>>,
+    write_closed: bool,
     pub(super) fin: CancellationToken,
+    peer_half_closed: Arc<AtomicBool>,
     abort: CancellationToken,
 }
 
@@ -105,7 +119,7 @@ impl AsyncRead for Stream {
             if cursor.position() == cursor.get_ref().len() as u64 {
                 self.current = None;
             }
-        } else if !self.fin.is_cancelled() {
+        } else if !self.fin.is_cancelled() && !self.peer_half_closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
         }
         Poll::Ready(Ok(()))
@@ -118,7 +132,8 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.close.is_none()
+        if self.write_closed
+            || self.close.is_none()
             || self.fin.is_cancelled()
             || self.abort.is_cancelled()
             || self.session.closed.is_cancelled()
@@ -136,7 +151,25 @@ impl AsyncWrite for Stream {
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.session.logical_half_close {
+            if !self.write_closed {
+                if self.close.is_none()
+                    || self.fin.is_cancelled()
+                    || self.abort.is_cancelled()
+                    || self.session.closed.is_cancelled()
+                {
+                    self.write_closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+                if ready!(self.output.poll_reserve(cx)).is_ok() {
+                    let _ = self.output.send_item(encode(HALF_CLOSE, self.id, &[]));
+                }
+                self.write_closed = true;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        self.write_closed = true;
         self.finish();
         Poll::Ready(Ok(()))
     }
@@ -148,12 +181,25 @@ fn handle<'a>(
     stream: Stream,
     context: &'a mux::Context,
     first: &'a Semaphore,
+    brutal: Option<BrutalConfig>,
+    fd: Option<i32>,
+    brutal_done: &'a AtomicBool,
+    carrier_close: &'a CancellationToken,
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
         let abort = stream.abort.clone();
         let fin = stream.fin.clone();
         tokio::select! {
-            _ = super::serve_stream(stream, context, first) => (),
+            _ = super::serve_stream_io(
+                stream,
+                Some(fin.clone()),
+                context,
+                first,
+                brutal,
+                fd,
+                brutal_done,
+                carrier_close,
+            ) => (),
             _ = abort.cancelled() => (),
             // Let a request immediately followed by FIN drain to its backend.
             _ = async { fin.cancelled().await; tokio::time::sleep(WRITE_TIMEOUT).await } => (),
@@ -163,6 +209,12 @@ fn handle<'a>(
 
 impl Session {
     pub(super) fn new() -> (Arc<Self>, mpsc::Receiver<Vec<u8>>) {
+        Self::new_with_options(false)
+    }
+
+    pub(super) fn new_with_options(
+        logical_half_close: bool,
+    ) -> (Arc<Self>, mpsc::Receiver<Vec<u8>>) {
         let (output, queue) = mpsc::channel(256);
         (
             Arc::new(Self {
@@ -170,6 +222,7 @@ impl Session {
                 output,
                 closed: CancellationToken::new(),
                 activity: crate::udp::Activity::new(),
+                logical_half_close,
             }),
             queue,
         )
@@ -193,6 +246,7 @@ impl Session {
             .map_err(|_| anyhow::anyhow!("SMUX writer busy"))?;
         let (sender, input) = mpsc::channel(128);
         let fin = CancellationToken::new();
+        let peer_half_closed = Arc::new(AtomicBool::new(false));
         let abort = CancellationToken::new();
         streams.insert(
             id,
@@ -200,7 +254,9 @@ impl Session {
                 sender: Some(sender),
                 window: Arc::new(Semaphore::new(WINDOW)),
                 fin: fin.clone(),
+                peer_half_closed: peer_half_closed.clone(),
                 abort: abort.clone(),
+                overflow: None,
             },
         );
         Ok(Some(Stream {
@@ -211,7 +267,9 @@ impl Session {
             status: None,
             output: PollSender::new(self.output.clone()),
             close: Some(close),
+            write_closed: false,
             fin,
+            peer_half_closed,
             abort,
         }))
     }
@@ -221,7 +279,13 @@ impl Session {
     }
 
     pub(super) fn open(self: &Arc<Self>, id: u32, request: &[u8]) -> Result<Stream> {
-        let mut stream = self
+        let mut stream = self.open_raw(id, request)?;
+        stream.status = Some(Box::pin(tokio::time::sleep(super::HANDSHAKE)));
+        Ok(stream)
+    }
+
+    pub(super) fn open_raw(self: &Arc<Self>, id: u32, request: &[u8]) -> Result<Stream> {
+        let stream = self
             .admit(id)?
             .ok_or_else(|| anyhow::anyhow!("duplicate SMUX id"))?;
         let mut frames = encode(OPEN, id, &[]);
@@ -229,40 +293,133 @@ impl Session {
         self.output
             .try_send(frames)
             .map_err(|_| anyhow::anyhow!("SMUX writer busy"))?;
-        stream.status = Some(Box::pin(tokio::time::sleep(super::HANDSHAKE)));
         Ok(stream)
     }
 
-    async fn deliver(&self, id: u32, cmd: u8, data: Vec<u8>) {
-        let (sender, window) = {
+    fn spawn_overflow_grace(
+        self: &Arc<Self>,
+        id: u32,
+        sender: mpsc::Sender<Chunk>,
+        window: Arc<Semaphore>,
+        mut ov_rx: mpsc::Receiver<OverflowItem>,
+    ) {
+        let session = self.clone();
+        tokio::spawn(async move {
+            while let Some(item) = ov_rx.recv().await {
+                match item {
+                    OverflowItem::Data(data) => {
+                        let enqueue = async {
+                            let credit = window.acquire_many_owned(data.len() as u32).await.ok()?;
+                            sender.send((io::Cursor::new(data), credit)).await.ok()
+                        };
+                        if !matches!(timeout(CREDIT_TIMEOUT, enqueue).await, Ok(Some(()))) {
+                            if let Some(stream) = session.streams.lock().unwrap().get_mut(&id) {
+                                stream.abort.cancel();
+                                stream.sender = None;
+                                stream.overflow = None;
+                            }
+                            return;
+                        }
+                    }
+                    OverflowItem::Fin => {
+                        if let Some(stream) = session.streams.lock().unwrap().get_mut(&id) {
+                            stream.fin.cancel();
+                            stream.sender = None;
+                            stream.overflow = None;
+                        }
+                        return;
+                    }
+                    OverflowItem::HalfClose => {
+                        if let Some(stream) = session.streams.lock().unwrap().get_mut(&id) {
+                            stream.peer_half_closed.store(true, Ordering::Release);
+                            stream.sender = None;
+                            stream.overflow = None;
+                        }
+                        return;
+                    }
+                }
+                let mut streams = session.streams.lock().unwrap();
+                if ov_rx.is_empty() {
+                    if let Some(stream) = streams.get_mut(&id) {
+                        stream.overflow = None;
+                    }
+                    return;
+                }
+            }
+        });
+    }
+
+    async fn deliver(self: &Arc<Self>, id: u32, cmd: u8, data: Vec<u8>) {
+        let pending_retry = {
             let mut streams = self.streams.lock().unwrap();
             let Some(stream) = streams.get_mut(&id) else {
                 return;
             };
-            let Some(sender) = &stream.sender else { return };
-            if cmd == FIN {
-                stream.fin.cancel();
-                stream.sender = None;
+            let Some(sender) = stream.sender.clone() else {
+                return;
+            };
+            if let Some(ov_tx) = stream.overflow.clone() {
+                let item = if cmd == FIN {
+                    OverflowItem::Fin
+                } else if cmd == HALF_CLOSE {
+                    OverflowItem::HalfClose
+                } else if data.is_empty() {
+                    return;
+                } else {
+                    OverflowItem::Data(data)
+                };
+                match ov_tx.try_send(item) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Full(item)) => Some((ov_tx, item)),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        stream.abort.cancel();
+                        stream.sender = None;
+                        stream.overflow = None;
+                        return;
+                    }
+                }
+            } else {
+                if cmd == FIN {
+                    stream.fin.cancel();
+                    stream.sender = None;
+                    return;
+                }
+                if cmd == HALF_CLOSE {
+                    stream.peer_half_closed.store(true, Ordering::Release);
+                    stream.sender = None;
+                    return;
+                }
+                if data.is_empty() {
+                    return;
+                }
+                // 0ms fast path: deliver immediately when both channel and window have capacity.
+                if let Ok(permit) = sender.try_reserve()
+                    && let Ok(credit) = stream.window.clone().try_acquire_many_owned(data.len() as u32)
+                {
+                    permit.send((io::Cursor::new(data), credit));
+                    return;
+                }
+                // Window or channel is full: offload to a per-stream grace task so sibling
+                // streams never stall on CREDIT_TIMEOUT in the carrier reader loop.
+                let (ov_tx, ov_rx) = mpsc::channel(1);
+                let _ = ov_tx.try_send(OverflowItem::Data(data));
+                stream.overflow = Some(ov_tx);
+                self.spawn_overflow_grace(id, sender, stream.window.clone(), ov_rx);
                 return;
             }
-            if data.is_empty() {
-                return;
-            }
-            (sender.clone(), stream.window.clone())
         };
 
-        // A ready carrier can fill the entire window in one Tokio turn.
-        // Allow a short reader scheduling pause without increasing the window.
-        // This wait also delays siblings, so it must stay bounded.
-        let enqueue = async {
-            let credit = window.acquire_many_owned(data.len() as u32).await.ok()?;
-            sender.send((io::Cursor::new(data), credit)).await.ok()
-        };
-        if !matches!(timeout(CREDIT_TIMEOUT, enqueue).await, Ok(Some(())))
-            && let Some(stream) = self.streams.lock().unwrap().get_mut(&id)
-        {
-            stream.abort.cancel();
-            stream.sender = None;
+        if let Some((ov_tx, item)) = pending_retry {
+            // Single cooperative yield (0ms) so an actively draining reader on a ready
+            // carrier can free credit without ever awaiting CREDIT_TIMEOUT inline.
+            tokio::task::yield_now().await;
+            if ov_tx.try_send(item).is_err()
+                && let Some(stream) = self.streams.lock().unwrap().get_mut(&id)
+            {
+                stream.abort.cancel();
+                stream.sender = None;
+                stream.overflow = None;
+            }
         }
     }
 
@@ -270,8 +427,11 @@ impl Session {
         self: &Arc<Self>,
         mut frames: Frames<impl AsyncRead + Unpin>,
         server: Option<&mux::Context>,
+        brutal: Option<BrutalConfig>,
+        fd: Option<i32>,
     ) -> Result<()> {
         let first = Semaphore::new(1);
+        let brutal_done = AtomicBool::new(false);
         let mut children = FuturesUnordered::<BoxFuture<'_, ()>>::new();
         loop {
             // Keep both the partial read and credit wait pinned while polling
@@ -279,6 +439,13 @@ impl Session {
             let mut next = std::pin::pin!(async {
                 let (cmd, id, data) = frames.next().await?;
                 self.activity.touch();
+                if cmd == HALF_CLOSE {
+                    ensure!(
+                        self.logical_half_close,
+                        "smux half-close frame received without negotiation"
+                    );
+                    ensure!(id != 0 && data.is_empty(), "invalid SMUX half-close frame");
+                }
                 if cmd != OPEN {
                     self.deliver(id, cmd, data).await;
                 }
@@ -300,7 +467,15 @@ impl Session {
             if let Some(context) = server {
                 match self.admit(id) {
                     Ok(Some(stream)) => {
-                        children.push(handle(stream, context, &first));
+                        children.push(handle(
+                            stream,
+                            context,
+                            &first,
+                            brutal,
+                            fd,
+                            &brutal_done,
+                            &self.closed,
+                        ));
                         continue;
                     }
                     Ok(None) => continue,
@@ -316,11 +491,27 @@ impl Session {
     pub(super) async fn run(
         self: &Arc<Self>,
         reader: impl AsyncRead + Unpin,
+        writer: impl AsyncWrite + Unpin,
+        queue: mpsc::Receiver<Vec<u8>>,
+        padding: bool,
+        server: Option<&mux::Context>,
+        vision: Option<Uuid>,
+    ) -> Result<()> {
+        self.run_with_brutal(reader, writer, queue, padding, server, vision, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_with_brutal(
+        self: &Arc<Self>,
+        reader: impl AsyncRead + Unpin,
         mut writer: impl AsyncWrite + Unpin,
         mut queue: mpsc::Receiver<Vec<u8>>,
         padding: bool,
         server: Option<&mux::Context>,
         mut vision: Option<Uuid>,
+        brutal: Option<BrutalConfig>,
+        fd: Option<i32>,
     ) -> Result<()> {
         let write = async {
             let mut left = if padding { PAD_RECORDS } else { 0 };
@@ -348,7 +539,7 @@ impl Session {
         });
         let result = tokio::select! {
             _ = crate::udp::until_idle(&self.activity, idle) => Ok(()),
-            result = self.read(Frames::new(reader, padding), server) => result,
+            result = self.read(Frames::new(reader, padding), server, brutal, fd) => result,
             result = write => result,
             _ = self.closed.cancelled() => Ok(()),
         };
