@@ -28,13 +28,17 @@
 #   7. Native TUN inbound settings & mixed inbound protocol:
 #        - tunFd, address, autoRoute, packetInfo, udpTimeout, maxTcpSessions, maxUdpSessions
 #        - protocol: "mixed"
-#   8. Extra transport / routing / DNS / SMUX extensions:
-#        - sockopt.trustedProxyProtocolSources (CIDR array)
+#   8. Extra transport / routing / DNS / SMUX / API / protocol extensions:
+#        - sockopt.trustedProxyProtocolSources (CIDR array), tlsSettings.echServerKeys
 #        - finalmask.tcp (filter, realm, header/http, header/dns, noise, proxy-protocol) & finalmask.udp (filter, udphop)
 #        - observatory.probeURL alias, legacy reverse: { bridges, portals }, VLESS user/client reverse: { tag }
 #        - dns.enableParallelQuery (boolean)
-#        - smux on VLESS inbounds (brutal-opts, h2muxMaxReadFrameSize) & outbounds (enabled, protocol, padding, onlyTCP, maxConnections, minStreams, maxStreams, logicalHalfClose, brutal-opts)
+#        - smux on inbounds (brutal-opts, h2muxMaxReadFrameSize) & mux/smux + sendThrough on any outbound
 #        - freedom outbound settings.firewall[] (with reply: { type, customResponseData })
+#        - new inbound/outbound protocols: anytls, tuic, tuic5, shadowtls, naive, mieru, shadowquic
+#        - api: type/mode/protocol ("xray"|"clash"|"rest"|"both"), clash ({ listen, secret, externalUi, corsAllowOrigins })
+#        - routing: ruleSet/ruleSets, processName, packageName, uid
+#        - top-level: autoRedirect/auto_redirect, ioUring/io_uring, autoRoute/auto_route, proxyGroups, proxyProviders
 #   9. Core name in the node list, node card and node details:
 #        - versions.xray "26.11.10-xrust.v42" from /api/ responses is shown as
 #          "xrust 26.11.10 (v42)" (XHR/fetch wrapper, fail-open); plain Xray
@@ -1054,6 +1058,81 @@ const XRUST_VLESS_REVERSE_SCHEMA = {
     },
 };
 
+const XRUST_NEW_PROTOCOLS = ['anytls', 'tuic', 'tuic5', 'shadowtls', 'naive', 'mieru', 'shadowquic'];
+
+const XRUST_API_MODE_SCHEMA = {
+    type: 'string',
+    enum: ['xray', 'clash', 'rest', 'both'],
+    description: 'XRUST API mode/type/protocol: "xray", "clash", "rest", or "both".',
+};
+
+const XRUST_API_CLASH_SCHEMA = {
+    title: 'Clash API Settings (XRUST)',
+    type: 'object',
+    additionalProperties: false,
+    description: 'XRUST Clash / REST API server settings.',
+    properties: {
+        listen: { type: 'string', description: 'Listen address (e.g. "127.0.0.1:9090").' },
+        secret: { type: 'string', description: 'Optional Bearer secret token.' },
+        externalUi: { type: 'string', description: 'Optional path to external UI static assets.' },
+        corsAllowOrigins: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Allowed CORS origins.',
+        },
+    },
+};
+
+const XRUST_ECH_SERVER_KEYS_SCHEMA = {
+    title: 'ECH Server Keys (XRUST)',
+    description: 'Encrypted Client Hello (ECH) server key(s) in PEM/base64 format.',
+    anyOf: [
+        { type: 'string' },
+        { type: 'array', items: { type: 'string' } },
+    ],
+};
+
+const XRUST_STRING_OR_ARRAY_SCHEMA = {
+    anyOf: [
+        { type: 'string' },
+        { type: 'array', items: { type: 'string' } },
+    ],
+};
+
+const XRUST_UID_MATCH_SCHEMA = {
+    description: 'XRUST Linux UID matcher (integer, string, or array).',
+    anyOf: [
+        { type: 'integer', minimum: 0 },
+        { type: 'string' },
+        { type: 'array', items: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'string' }] } },
+    ],
+};
+
+const XRUST_RULE_SET_DEF_SCHEMA = {
+    title: 'Routing Rule Sets (XRUST)',
+    type: 'array',
+    description: 'XRUST routing rule-set definitions (local or remote SRS/JSON).',
+    items: {
+        type: 'object',
+        properties: {
+            tag: { type: 'string', minLength: 1 },
+            type: { type: 'string', enum: ['local', 'remote', 'inline'] },
+            format: { type: 'string', enum: ['binary', 'source'] },
+            path: { type: 'string' },
+            url: { type: 'string' },
+            downloadDetour: { type: 'string' },
+            updateInterval: { type: 'string' },
+        },
+    },
+};
+
+const XRUST_BOOL_OR_OBJ_SCHEMA = {
+    anyOf: [
+        { type: 'boolean' },
+        { type: 'object' },
+    ],
+};
+
 const XRUST_FREEDOM_FIREWALL_SCHEMA = {
     title: 'Freedom Firewall Rules (XRUST / Xray)',
     type: 'array',
@@ -1083,7 +1162,7 @@ const XRUST_FREEDOM_FIREWALL_SCHEMA = {
 function patchXraySchema(schema) {
     const defs = schema.definitions || {};
 
-    // 1. Root definition: add `version`, `hints`, `reverse`
+    // 1. Root definition: add `version`, `hints`, `reverse`, and XRUST top-level fields
     if (typeof schema.$ref === 'string' && schema.$ref.startsWith('#/definitions/')) {
         const rootName = schema.$ref.slice('#/definitions/'.length);
         const rootDef = defs[rootName];
@@ -1097,6 +1176,47 @@ function patchXraySchema(schema) {
             if (!rootDef.properties.reverse) {
                 rootDef.properties.reverse = XRUST_REVERSE_SCHEMA;
             }
+            for (const topKey of ['autoRedirect', 'auto_redirect', 'ioUring', 'io_uring', 'autoRoute', 'auto_route']) {
+                if (!rootDef.properties[topKey]) {
+                    rootDef.properties[topKey] = XRUST_BOOL_OR_OBJ_SCHEMA;
+                }
+            }
+            if (!rootDef.properties.proxyGroups) {
+                rootDef.properties.proxyGroups = {
+                    type: 'array',
+                    items: { type: 'object' },
+                    description: 'XRUST proxy groups (Clash-compatible selector/urltest/fallback/load-balance).',
+                };
+            }
+            if (!rootDef.properties.proxyProviders) {
+                rootDef.properties.proxyProviders = {
+                    anyOf: [{ type: 'object' }, { type: 'array', items: { type: 'object' } }],
+                    description: 'XRUST proxy providers.',
+                };
+            }
+        }
+    }
+
+    // 1b. ApiObject: add `type`, `mode`, `protocol`, `clash`
+    const apiObj = defs.ApiObject || defs.APIObject;
+    if (apiObj && apiObj.properties) {
+        for (const k of ['type', 'mode', 'protocol']) {
+            if (!apiObj.properties[k]) {
+                apiObj.properties[k] = XRUST_API_MODE_SCHEMA;
+            }
+        }
+        if (!apiObj.properties.clash) {
+            apiObj.properties.clash = XRUST_API_CLASH_SCHEMA;
+        }
+    }
+
+    // 1c. RoutingObject: add `ruleSet` / `ruleSets`
+    if (defs.RoutingObject && defs.RoutingObject.properties) {
+        if (!defs.RoutingObject.properties.ruleSet) {
+            defs.RoutingObject.properties.ruleSet = XRUST_RULE_SET_DEF_SCHEMA;
+        }
+        if (!defs.RoutingObject.properties.ruleSets) {
+            defs.RoutingObject.properties.ruleSets = XRUST_RULE_SET_DEF_SCHEMA;
         }
     }
 
@@ -1126,6 +1246,21 @@ function patchXraySchema(schema) {
             routingBranch.properties.userBanDuration = XRUST_USER_BAN_DURATION_SCHEMA;
             routingBranch.properties.banScope = XRUST_BAN_SCOPE_SCHEMA;
             routingBranch.properties.globalBan = XRUST_GLOBAL_BAN_SCHEMA;
+            if (!routingBranch.properties.ruleSet) {
+                routingBranch.properties.ruleSet = XRUST_STRING_OR_ARRAY_SCHEMA;
+            }
+            if (!routingBranch.properties.ruleSets) {
+                routingBranch.properties.ruleSets = XRUST_STRING_OR_ARRAY_SCHEMA;
+            }
+            if (!routingBranch.properties.processName) {
+                routingBranch.properties.processName = XRUST_STRING_OR_ARRAY_SCHEMA;
+            }
+            if (!routingBranch.properties.packageName) {
+                routingBranch.properties.packageName = XRUST_STRING_OR_ARRAY_SCHEMA;
+            }
+            if (!routingBranch.properties.uid) {
+                routingBranch.properties.uid = XRUST_UID_MATCH_SCHEMA;
+            }
         }
     }
 
@@ -1181,6 +1316,40 @@ function patchXraySchema(schema) {
                 addRequireMlkem(defs[rs.$ref.slice('#/definitions/'.length)]);
             } else {
                 addRequireMlkem(rs);
+            }
+        }
+    }
+
+    // 4b. TLSObject / tlsSettings: add `echServerKeys`
+    const addEchServerKeys = (node) => {
+        if (!node || typeof node !== 'object') return;
+        if (node.properties && typeof node.properties === 'object') {
+            if (!node.properties.echServerKeys) {
+                node.properties.echServerKeys = XRUST_ECH_SERVER_KEYS_SCHEMA;
+            }
+        }
+        for (const key of ['anyOf', 'oneOf', 'allOf']) {
+            if (Array.isArray(node[key])) {
+                for (const branch of node[key]) {
+                    if (branch && typeof branch.$ref === 'string' && branch.$ref.startsWith('#/definitions/')) {
+                        addEchServerKeys(defs[branch.$ref.slice('#/definitions/'.length)]);
+                    } else {
+                        addEchServerKeys(branch);
+                    }
+                }
+            }
+        }
+    };
+    for (const [defName, defVal] of Object.entries(defs)) {
+        if (/^tls/i.test(defName)) {
+            addEchServerKeys(defVal);
+        }
+        if (defVal && defVal.properties && defVal.properties.tlsSettings) {
+            const ts = defVal.properties.tlsSettings;
+            if (typeof ts.$ref === 'string' && ts.$ref.startsWith('#/definitions/')) {
+                addEchServerKeys(defs[ts.$ref.slice('#/definitions/'.length)]);
+            } else {
+                addEchServerKeys(ts);
             }
         }
     }
@@ -1244,26 +1413,51 @@ function patchXraySchema(schema) {
         }
     }
 
-    // 7. InboundObject: add `mixed` protocol and `smux`
-    if (defs.InboundObject && defs.InboundObject.properties) {
-        if (
-            defs.InboundObject.properties.protocol &&
-            Array.isArray(defs.InboundObject.properties.protocol.anyOf)
-        ) {
-            const hasMixed = defs.InboundObject.properties.protocol.anyOf.some((x) => x && x.const === 'mixed');
-            if (!hasMixed) {
-                defs.InboundObject.properties.protocol.anyOf.push({ const: 'mixed' });
+    // 7. InboundObject: add `mixed` + XRUST protocols and `smux`
+    const addProtocolValues = (protoProp, values) => {
+        if (!protoProp) return;
+        if (Array.isArray(protoProp.anyOf)) {
+            const existing = new Set(protoProp.anyOf.map((x) => x && x.const));
+            for (const v of values) {
+                if (!existing.has(v)) {
+                    protoProp.anyOf.push({ const: v });
+                    existing.add(v);
+                }
+            }
+        } else if (Array.isArray(protoProp.enum)) {
+            const existing = new Set(protoProp.enum);
+            for (const v of values) {
+                if (!existing.has(v)) {
+                    protoProp.enum.push(v);
+                    existing.add(v);
+                }
             }
         }
+    };
+    if (defs.InboundObject && defs.InboundObject.properties) {
+        addProtocolValues(defs.InboundObject.properties.protocol, ['mixed', ...XRUST_NEW_PROTOCOLS]);
         if (!defs.InboundObject.properties.smux) {
             defs.InboundObject.properties.smux = XRUST_SMUX_INBOUND_SCHEMA;
         }
     }
 
-    // 7b. OutboundObject: add `smux`
+    // 7b. OutboundObject: add XRUST protocols, `smux`, `sendThrough`, `mux`
     if (defs.OutboundObject && defs.OutboundObject.properties) {
+        addProtocolValues(defs.OutboundObject.properties.protocol, XRUST_NEW_PROTOCOLS);
         if (!defs.OutboundObject.properties.smux) {
             defs.OutboundObject.properties.smux = XRUST_SMUX_OUTBOUND_SCHEMA;
+        }
+        if (!defs.OutboundObject.properties.sendThrough) {
+            defs.OutboundObject.properties.sendThrough = {
+                type: 'string',
+                description: 'Local IP address or interface for outbound connections.',
+            };
+        }
+        if (!defs.OutboundObject.properties.mux) {
+            defs.OutboundObject.properties.mux = {
+                type: 'object',
+                description: 'Multiplexing settings (supported on any outbound in XRUST).',
+            };
         }
     }
 
@@ -1603,6 +1797,9 @@ ${PATCH_MARKER_START}
     const VALID_SMUX_PROTOCOLS = new Set(['', 'smux', 'h2mux']);
     const VALID_HALF_CLOSE_MODES = new Set(['', 'off', 'auto', 'require']);
     const VALID_FIREWALL_REPLY_TYPES = new Set(['', 'none', 'http', 'custom']);
+    const XRUST_ONLY_PROTOCOLS = new Set(['anytls', 'tuic', 'tuic5', 'shadowtls', 'naive', 'mieru', 'shadowquic']);
+    const VALID_API_MODES = new Set(['xray', 'clash', 'rest', 'both']);
+    const VALID_API_CLASH_KEYS = new Set(['listen', 'secret', 'externalUi', 'corsAllowOrigins']);
 
     function isPlainObject(v) {
         return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -2018,7 +2215,7 @@ ${PATCH_MARKER_START}
     function validateAndSanitizeXrust(cfg) {
         if (!isPlainObject(cfg)) return null;
 
-        // 1. version, hints, reverse
+        // 1. version, hints, reverse, and XRUST top-level fields
         const verErr = validateVersion(cfg.version);
         if (verErr) return 'xrust: ' + verErr;
         if (cfg.version !== undefined) delete cfg.version;
@@ -2030,6 +2227,70 @@ ${PATCH_MARKER_START}
         const revErr = validateReverse(cfg.reverse);
         if (revErr) return 'xrust: ' + revErr;
         if (cfg.reverse !== undefined) delete cfg.reverse;
+
+        for (const topKey of ['autoRedirect', 'auto_redirect', 'ioUring', 'io_uring', 'autoRoute', 'auto_route']) {
+            if (cfg[topKey] !== undefined && cfg[topKey] !== null) {
+                if (typeof cfg[topKey] !== 'boolean' && !isPlainObject(cfg[topKey])) {
+                    return 'xrust: ' + topKey + ' must be a boolean or object';
+                }
+                delete cfg[topKey];
+            }
+        }
+        if (cfg.proxyGroups !== undefined && cfg.proxyGroups !== null) {
+            if (!Array.isArray(cfg.proxyGroups)) {
+                return 'xrust: proxyGroups must be an array';
+            }
+            for (let i = 0; i < cfg.proxyGroups.length; i++) {
+                if (!isPlainObject(cfg.proxyGroups[i])) {
+                    return 'xrust: proxyGroups[' + i + '] must be an object';
+                }
+            }
+            delete cfg.proxyGroups;
+        }
+        if (cfg.proxyProviders !== undefined && cfg.proxyProviders !== null) {
+            if (!isPlainObject(cfg.proxyProviders) && !Array.isArray(cfg.proxyProviders)) {
+                return 'xrust: proxyProviders must be an object or array';
+            }
+            delete cfg.proxyProviders;
+        }
+
+        // 1b. api: type/mode/protocol and clash
+        if (isPlainObject(cfg.api)) {
+            for (const k of ['type', 'mode', 'protocol']) {
+                if (cfg.api[k] !== undefined && cfg.api[k] !== null) {
+                    if (typeof cfg.api[k] !== 'string' || !VALID_API_MODES.has(cfg.api[k].toLowerCase())) {
+                        return 'xrust: api.' + k + ' must be "xray", "clash", "rest", or "both"';
+                    }
+                    delete cfg.api[k];
+                }
+            }
+            if (cfg.api.clash !== undefined && cfg.api.clash !== null) {
+                if (!isPlainObject(cfg.api.clash)) {
+                    return 'xrust: api.clash must be an object';
+                }
+                for (const k of Object.keys(cfg.api.clash)) {
+                    if (!VALID_API_CLASH_KEYS.has(k)) {
+                        return 'xrust: unknown field "api.clash.' + k + '"';
+                    }
+                }
+                for (const sk of ['listen', 'secret', 'externalUi']) {
+                    if (cfg.api.clash[sk] !== undefined && typeof cfg.api.clash[sk] !== 'string') {
+                        return 'xrust: api.clash.' + sk + ' must be a string';
+                    }
+                }
+                if (cfg.api.clash.corsAllowOrigins !== undefined) {
+                    if (!Array.isArray(cfg.api.clash.corsAllowOrigins)) {
+                        return 'xrust: api.clash.corsAllowOrigins must be an array of strings';
+                    }
+                    for (let i = 0; i < cfg.api.clash.corsAllowOrigins.length; i++) {
+                        if (typeof cfg.api.clash.corsAllowOrigins[i] !== 'string') {
+                            return 'xrust: api.clash.corsAllowOrigins[' + i + '] must be a string';
+                        }
+                    }
+                }
+                delete cfg.api.clash;
+            }
+        }
 
         // 2. log.inbounds[] and log.maskAddress = "none"
         if (isPlainObject(cfg.log)) {
@@ -2078,7 +2339,22 @@ ${PATCH_MARKER_START}
             }
         }
 
-        // 3. routing.rules[] tblocker extensions
+        // 3. routing.ruleSet / routing.ruleSets & routing.rules[] extensions
+        if (isPlainObject(cfg.routing)) {
+            for (const rsKey of ['ruleSet', 'ruleSets']) {
+                if (cfg.routing[rsKey] !== undefined && cfg.routing[rsKey] !== null) {
+                    if (!Array.isArray(cfg.routing[rsKey])) {
+                        return 'xrust: routing.' + rsKey + ' must be an array';
+                    }
+                    for (let i = 0; i < cfg.routing[rsKey].length; i++) {
+                        if (!isPlainObject(cfg.routing[rsKey][i])) {
+                            return 'xrust: routing.' + rsKey + '[' + i + '] must be an object';
+                        }
+                    }
+                    delete cfg.routing[rsKey];
+                }
+            }
+        }
         if (isPlainObject(cfg.routing) && Array.isArray(cfg.routing.rules)) {
             let fallbackOutboundTag = 'direct';
             if (Array.isArray(cfg.outbounds)) {
@@ -2090,6 +2366,27 @@ ${PATCH_MARKER_START}
                 const rule = cfg.routing.rules[i];
                 if (!isPlainObject(rule)) continue;
                 const prefix = 'xrust: routing.rules[' + i + ']';
+
+                for (const listField of ['ruleSet', 'ruleSets', 'processName', 'packageName']) {
+                    if (rule[listField] !== undefined && rule[listField] !== null) {
+                        const p = parseStringList(rule[listField], prefix + '.' + listField);
+                        if (!p.ok) return p.error;
+                        delete rule[listField];
+                    }
+                }
+                if (rule.uid !== undefined && rule.uid !== null) {
+                    const isValidUidItem = (v) => isNonNegInt(v) || typeof v === 'string';
+                    if (Array.isArray(rule.uid)) {
+                        for (let u = 0; u < rule.uid.length; u++) {
+                            if (!isValidUidItem(rule.uid[u])) {
+                                return prefix + '.uid[' + u + '] must be a non-negative integer or string';
+                            }
+                        }
+                    } else if (!isValidUidItem(rule.uid)) {
+                        return prefix + '.uid must be a non-negative integer, string, or array';
+                    }
+                    delete rule.uid;
+                }
 
                 const hasAction = rule.action !== undefined && rule.action !== null;
                 const hasIpDur = rule.ipBanDuration !== undefined && rule.ipBanDuration !== null && rule.ipBanDuration !== '';
@@ -2149,7 +2446,7 @@ ${PATCH_MARKER_START}
             }
         }
 
-        // 4. streamSettings: realitySettings.requireMlkem, sockopt.trustedProxyProtocolSources, xrust finalmask layers
+        // 4. streamSettings: realitySettings.requireMlkem, tlsSettings.echServerKeys, sockopt.trustedProxyProtocolSources, xrust finalmask layers
         const sanitizeStreamSettings = (stream, pathPrefix) => {
             if (!isPlainObject(stream)) return null;
             if (isPlainObject(stream.realitySettings) && stream.realitySettings.requireMlkem !== undefined) {
@@ -2157,6 +2454,11 @@ ${PATCH_MARKER_START}
                     return 'xrust: ' + pathPrefix + '.realitySettings.requireMlkem must be a boolean';
                 }
                 delete stream.realitySettings.requireMlkem;
+            }
+            if (isPlainObject(stream.tlsSettings) && stream.tlsSettings.echServerKeys !== undefined && stream.tlsSettings.echServerKeys !== null) {
+                const echParsed = parseStringList(stream.tlsSettings.echServerKeys, 'xrust: ' + pathPrefix + '.tlsSettings.echServerKeys');
+                if (!echParsed.ok) return echParsed.error;
+                delete stream.tlsSettings.echServerKeys;
             }
             if (isPlainObject(stream.sockopt) && stream.sockopt.trustedProxyProtocolSources !== undefined) {
                 const srcs = stream.sockopt.trustedProxyProtocolSources;
@@ -2322,6 +2624,14 @@ ${PATCH_MARKER_START}
                         }
                     }
                 }
+                if (typeof inb.protocol === 'string' && XRUST_ONLY_PROTOCOLS.has(inb.protocol.toLowerCase())) {
+                    if (inb.settings !== undefined && inb.settings !== null && !isPlainObject(inb.settings)) {
+                        return 'xrust: inbounds[' + i + '].settings must be an object';
+                    }
+                    const stub = { port: 1080, protocol: 'socks', settings: {} };
+                    if (typeof inb.tag === 'string' && inb.tag) stub.tag = inb.tag;
+                    cfg.inbounds[i] = stub;
+                }
             }
         }
         if (Array.isArray(cfg.outbounds)) {
@@ -2329,6 +2639,23 @@ ${PATCH_MARKER_START}
                 const out = cfg.outbounds[i];
                 if (!isPlainObject(out)) continue;
                 const outPrefix = 'xrust: outbounds[' + i + ']';
+                if (out.sendThrough !== undefined && out.sendThrough !== null) {
+                    if (typeof out.sendThrough !== 'string') {
+                        return outPrefix + '.sendThrough must be a string';
+                    }
+                    delete out.sendThrough;
+                }
+                if (out.mux !== undefined && out.mux !== null) {
+                    if (!isPlainObject(out.mux)) {
+                        return outPrefix + '.mux must be an object';
+                    }
+                    if (out.mux.enabled !== undefined && typeof out.mux.enabled !== 'boolean') {
+                        return outPrefix + '.mux.enabled must be a boolean';
+                    }
+                    if (typeof out.protocol !== 'string' || out.protocol.toLowerCase() !== 'vless') {
+                        delete out.mux;
+                    }
+                }
                 if (out.smux !== undefined && out.smux !== null) {
                     const smuxPrefix = outPrefix + '.smux';
                     if (!isPlainObject(out.smux)) return smuxPrefix + ' must be an object';
@@ -2392,6 +2719,14 @@ ${PATCH_MARKER_START}
                             }
                         }
                     }
+                }
+                if (typeof out.protocol === 'string' && XRUST_ONLY_PROTOCOLS.has(out.protocol.toLowerCase())) {
+                    if (out.settings !== undefined && out.settings !== null && !isPlainObject(out.settings)) {
+                        return outPrefix + '.settings must be an object';
+                    }
+                    const stub = { protocol: 'freedom', settings: {} };
+                    if (typeof out.tag === 'string' && out.tag) stub.tag = out.tag;
+                    cfg.outbounds[i] = stub;
                 }
             }
         }
