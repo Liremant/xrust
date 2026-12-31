@@ -6044,8 +6044,9 @@ mod tests {
             .into_inner();
         assert_eq!(all.users, ["user>>>alice>>>online"]);
 
-        // Bulk GetUsersStats with include_traffic + reset only reports and resets online users.
-        let bulk = client
+        // Bulk GetUsersStats with include_traffic + reset reports and resets online users
+        // as well as offline users who still have unread traffic.
+        let mut bulk = client
             .get_users_stats(GetUsersStatsRequest {
                 include_traffic: true,
                 reset: true,
@@ -6053,14 +6054,21 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(bulk.users.len(), 1);
+        bulk.users.sort_by(|a, b| a.email.cmp(&b.email));
+        assert_eq!(bulk.users.len(), 2);
         assert_eq!(bulk.users[0].email, "alice");
         assert_eq!(bulk.users[0].ips.len(), 2);
         let traffic = bulk.users[0].traffic.as_ref().unwrap();
         assert_eq!(traffic.uplink, 1024);
         assert_eq!(traffic.downlink, 2048);
 
-        // Bob (offline because loopback) must still have untouched traffic counter.
+        assert_eq!(bulk.users[1].email, "bob");
+        assert!(bulk.users[1].ips.is_empty());
+        let bob_traffic = bulk.users[1].traffic.as_ref().unwrap();
+        assert_eq!(bob_traffic.uplink, 512);
+        assert_eq!(bob_traffic.downlink, 0);
+
+        // Bob's traffic counter was reset by the bulk GetUsersStats call.
         let bob_up = client
             .get_stats(GetStatsRequest {
                 name: "user>>>bob>>>traffic>>>uplink".into(),
@@ -6071,7 +6079,7 @@ mod tests {
             .into_inner()
             .stat
             .unwrap();
-        assert_eq!(bob_up.value, 512);
+        assert_eq!(bob_up.value, 0);
 
         // Dropping one of the two IPv4 sessions keeps both IPs online.
         drop(a_v4_1);

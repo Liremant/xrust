@@ -16,9 +16,10 @@ const HEADER_SIZE: usize = 5;
 const MAX_RECORD_SIZE: usize = HEADER_SIZE + 16_384 + 2_048;
 /// Bytes of a handshake message rustls may hold back for the next record.
 const MAX_HELD: usize = 0xffff;
-/// Plaintext per record of a bulk write: 16 KiB matches standard TLS 1.3 web
-/// servers (nginx, Caddy) rather than a fixed 8 KiB fingerprint.
-const WRITE_RECORD: usize = 16 * 1024;
+/// Plaintext per record of a bulk write: 16 KiB ciphertext minus 17 bytes of
+/// TLS 1.3 inner content type + AEAD tag matches standard 16 KiB TLS 1.3
+/// records (nginx, Caddy) without producing 17-byte trailing fragments.
+const WRITE_RECORD: usize = 16 * 1024 - 17;
 /// A remainder this short is sealed into the record before it.
 const MIN_TAIL_RECORD: usize = 1024;
 /// Plaintext taken per write call: an HTTP/2 DATA frame of 64 KiB and its
@@ -1155,28 +1156,32 @@ mod receive_tests {
     #[tokio::test]
     async fn bulk_writes_leave_as_records_of_xrays_size() {
         let (mut server, mut client, _) = pair().await;
-        assert_eq!(server.write(&[3; 16_384]).await.unwrap(), 16_384);
+        let payload = [3; 2 * WRITE_RECORD];
+        assert_eq!(server.write(&payload).await.unwrap(), payload.len());
         server.flush().await.unwrap();
-        // Header, 8 KiB, inner content type and tag, twice.
-        let mut wire = vec![0; 2 * (5 + 8_192 + 1 + 16)];
+        // Header, 16 KiB TLS 1.3 record (plaintext + inner content type + tag), twice.
+        let mut wire = vec![0; 2 * (5 + WRITE_RECORD + 1 + 16)];
         client.socket.read_exact(&mut wire).await.unwrap();
         for record in wire.chunks(wire.len() / 2) {
             assert_eq!(record[0], 23);
-            assert_eq!(u16::from_be_bytes([record[3], record[4]]), 8_192 + 17);
+            assert_eq!(u16::from_be_bytes([record[3], record[4]]), 16_384);
         }
     }
 
     #[tokio::test]
     async fn vectored_writes_leave_as_records_of_xrays_size() {
         let (mut server, mut client, _) = pair().await;
-        let (head, body) = ([1u8; 9], [2u8; 16_375]);
+        let (head, body) = ([1u8; 9], [2u8; 2 * WRITE_RECORD - 9]);
         let slices = [io::IoSlice::new(&head), io::IoSlice::new(&body)];
-        assert_eq!(server.write_vectored(&slices).await.unwrap(), 16_384);
+        assert_eq!(
+            server.write_vectored(&slices).await.unwrap(),
+            2 * WRITE_RECORD
+        );
         server.flush().await.unwrap();
-        let mut wire = vec![0; 2 * (5 + 8_192 + 1 + 16)];
+        let mut wire = vec![0; 2 * (5 + WRITE_RECORD + 1 + 16)];
         client.socket.read_exact(&mut wire).await.unwrap();
         for record in wire.chunks(wire.len() / 2) {
-            assert_eq!(u16::from_be_bytes([record[3], record[4]]), 8_192 + 17);
+            assert_eq!(u16::from_be_bytes([record[3], record[4]]), 16_384);
         }
     }
 
@@ -1207,12 +1212,9 @@ mod receive_tests {
             lengths.push(length - 17);
             rest = &rest[5 + length..];
         }
-        // Seven records of 8 KiB, the last one with the 9 spare bytes, and close_notify.
-        assert_eq!(
-            lengths[..8],
-            [8192, 8192, 8192, 8192, 8192, 8192, 8192, 8201]
-        );
-        assert_eq!(lengths.len(), 9);
+        // Four full 16 KiB TLS 1.3 records, the 77-byte remainder, and close_notify.
+        assert_eq!(lengths[..5], [16367, 16367, 16367, 16367, 77]);
+        assert_eq!(lengths.len(), 6);
     }
 
     #[tokio::test]
@@ -1402,6 +1404,6 @@ mod receive_tests {
 
     #[test]
     fn write_record_matches_standard_16kib_tls_record_size() {
-        assert_eq!(WRITE_RECORD, 16_384);
+        assert_eq!(WRITE_RECORD + 17, 16_384);
     }
 }

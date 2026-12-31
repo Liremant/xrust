@@ -426,10 +426,15 @@ impl CertEntry {
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(reload);
+            key
         } else {
             reload();
+            self.current
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .clone()
         }
-        key
     }
 }
 
