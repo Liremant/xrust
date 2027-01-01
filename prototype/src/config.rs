@@ -319,6 +319,12 @@ pub struct Config {
     pub shadowsocks: Vec<crate::shadowsocks::Inbound>,
     pub hysteria: Vec<crate::hysteria::Inbound>,
     pub wireguard: Vec<crate::wireguard::Inbound>,
+    pub anytls: Vec<crate::anytls::AnyTlsInboundConfig>,
+    pub tuic: Vec<crate::tuic::TuicInbound>,
+    pub shadowtls: Vec<crate::shadowtls::ShadowTlsInboundConfig>,
+    pub naive: Vec<crate::naive::NaiveInboundConfig>,
+    pub mieru: Vec<crate::mieru::MieruInboundConfig>,
+    pub shadowquic: Vec<crate::shadowquic::ShadowQuicInbound>,
     /// Client side: local proxies for applications on this host.
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
@@ -326,6 +332,10 @@ pub struct Config {
     pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub api_socket: Option<String>,
     pub api_tcp: Option<SocketAddr>,
+    pub api_mode: crate::api_clash::ApiMode,
+    pub clash_api: Option<crate::api_clash::ClashApiConfig>,
+    pub auto_redirect: Option<crate::tproxy::AutoRedirectConfig>,
+    pub io_uring: crate::io_uring_copy::IoUringConfig,
     pub metrics_listen: Option<SocketAddr>,
     pub cert_reloader: Arc<crate::cert_reload::CertReloader>,
     pub backend: Arc<Backend>,
@@ -397,6 +407,10 @@ struct ApiConfig {
     tag: String,
     #[serde(default)]
     listen: String,
+    #[serde(default, rename = "type", alias = "mode", alias = "protocol")]
+    pub api_type: crate::api_clash::ApiMode,
+    #[serde(default)]
+    pub clash: Option<crate::api_clash::ClashApiConfig>,
     /// XRUST extension: the gRPC API has no authentication, so a non-loopback
     /// `listen` needs this explicit opt-in (or `XRUST_API_ALLOW_REMOTE=1`).
     #[serde(default, rename = "allowRemote")]
@@ -611,6 +625,10 @@ const PROFILE_FIELDS: &[&str] = &[
     "reverse",
     "hints",
     "stats",
+    "autoRedirect",
+    "auto_redirect",
+    "ioUring",
+    "io_uring",
 ];
 
 #[derive(Deserialize)]
@@ -644,6 +662,10 @@ struct Profile {
     reverse: Option<crate::reverse::ReverseConfig>,
     #[serde(default)]
     hints: Option<crate::hints::HintsConfig>,
+    #[serde(default, rename = "autoRedirect", alias = "auto_redirect")]
+    pub auto_redirect: Option<crate::tproxy::AutoRedirectConfig>,
+    #[serde(default, rename = "ioUring", alias = "io_uring")]
+    pub io_uring: crate::io_uring_copy::IoUringConfig,
 }
 
 #[derive(Deserialize)]
@@ -971,7 +993,7 @@ pub(crate) struct InboundTlsSettings {
     #[serde(default)]
     _master_key_log: String,
     #[serde(default)]
-    _ech_server_keys: String,
+    ech_server_keys: String,
     // Client-side fields Xray reads on every TLS block; an inbound does not use them.
     #[serde(default)]
     _pinned_peer_cert_sha256: serde::de::IgnoredAny,
@@ -1055,7 +1077,7 @@ impl InboundTlsSettings {
         quic::server_config(Arc::new(certificates), b"h3", transport)
     }
 
-    fn compile(mut self) -> Result<Arc<crate::cert_reload::ReloadableTlsAcceptor>> {
+    pub(crate) fn compile_resolved(mut self) -> Result<ResolvedInboundTls> {
         let _ = &self.server_name;
         ensure!(
             !self.allow_insecure,
@@ -1073,12 +1095,7 @@ impl InboundTlsSettings {
                 "inbound tlsSettings.curvePreferences is not enforced by rustls and will be ignored",
             );
         }
-        if !self._ech_server_keys.is_empty() {
-            crate::log::warn(
-                "transport/internet/tls",
-                "inbound tlsSettings.echServerKeys is not supported and will be ignored",
-            );
-        }
+        let ech = self.parse_ech_server_config()?;
         if !self._master_key_log.is_empty() {
             crate::log::warn(
                 "transport/internet/tls",
@@ -1126,8 +1143,38 @@ impl InboundTlsSettings {
         } else {
             crate::cert_reload::ReloadableTlsAcceptor::from_file_paths(reload_paths, build)?
         };
-        Ok(Arc::new(acceptor))
+        Ok(ResolvedInboundTls {
+            acceptor: Arc::new(acceptor),
+            ech,
+        })
     }
+
+    pub(crate) fn parse_ech_server_config(
+        &self,
+    ) -> Result<Option<Arc<crate::ech_server::EchServerConfig>>> {
+        let raw = self.ech_server_keys.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let cfg = if std::path::Path::new(raw).is_file() {
+            crate::ech_server::EchServerConfig::from_file(raw)
+                .with_context(|| format!("failed to load echServerKeys file {raw:?}"))?
+        } else {
+            crate::ech_server::EchServerConfig::from_pem_or_base64(raw)
+                .context("failed to parse inbound tlsSettings.echServerKeys")?
+        };
+        Ok(Some(Arc::new(cfg)))
+    }
+
+    fn compile(self) -> Result<Arc<crate::cert_reload::ReloadableTlsAcceptor>> {
+        Ok(self.compile_resolved()?.acceptor)
+    }
+}
+
+/// Resolved inbound TLS acceptor together with optional server-side ECH keys.
+pub struct ResolvedInboundTls {
+    pub acceptor: Arc<crate::cert_reload::ReloadableTlsAcceptor>,
+    pub ech: Option<Arc<crate::ech_server::EchServerConfig>>,
 }
 
 fn build_inbound_tls_config(
@@ -2753,6 +2800,12 @@ pub(crate) fn parse_reload_parts_allowing(
     let mut shadowsocks = Vec::new();
     let mut hysteria = Vec::new();
     let mut wireguard = Vec::new();
+    let mut anytls = Vec::new();
+    let mut tuic = Vec::new();
+    let mut shadowtls = Vec::new();
+    let mut naive = Vec::new();
+    let mut mieru = Vec::new();
+    let mut shadowquic = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
@@ -2799,6 +2852,24 @@ pub(crate) fn parse_reload_parts_allowing(
             Some("tun") => {
                 raw_kinds.push((value.clone(), RawInboundKind::Tun));
                 tun.push(crate::tun::Inbound::parse(value)?)
+            }
+            Some("anytls") => {
+                anytls.push(parse_anytls_inbound(value)?);
+            }
+            Some("tuic" | "tuic5") => {
+                tuic.push(parse_tuic_inbound(value)?);
+            }
+            Some("shadowtls") => {
+                shadowtls.push(parse_shadowtls_inbound(value)?);
+            }
+            Some("naive") => {
+                naive.push(parse_naive_inbound(value)?);
+            }
+            Some("mieru") => {
+                mieru.push(parse_mieru_inbound(value)?);
+            }
+            Some("shadowquic") => {
+                shadowquic.push(parse_shadowquic_inbound(value)?);
             }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
@@ -3169,12 +3240,24 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut shadowsocks = Vec::new();
     let mut hysteria = Vec::new();
     let mut wireguard = Vec::new();
+    let mut anytls = Vec::new();
+    let mut tuic = Vec::new();
+    let mut shadowtls = Vec::new();
+    let mut naive = Vec::new();
+    let mut mieru = Vec::new();
+    let mut shadowquic = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
     let mut raw_kinds = Vec::new();
     let mut api = None;
     let mut api_tcp: Option<SocketAddr> = None;
+    let api_mode = profile
+        .api
+        .as_ref()
+        .map(|a| a.api_type)
+        .unwrap_or_default();
+    let clash_api = profile.api.as_ref().and_then(|a| a.clash.clone());
     let api_tag = profile
         .api
         .as_ref()
@@ -3257,6 +3340,24 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some("tun") => {
                 raw_kinds.push((value.clone(), RawInboundKind::Tun));
                 tun.push(crate::tun::Inbound::parse(value)?)
+            }
+            Some("anytls") => {
+                anytls.push(parse_anytls_inbound(value)?);
+            }
+            Some("tuic" | "tuic5") => {
+                tuic.push(parse_tuic_inbound(value)?);
+            }
+            Some("shadowtls") => {
+                shadowtls.push(parse_shadowtls_inbound(value)?);
+            }
+            Some("naive") => {
+                naive.push(parse_naive_inbound(value)?);
+            }
+            Some("mieru") => {
+                mieru.push(parse_mieru_inbound(value)?);
+            }
+            Some("shadowquic") => {
+                shadowquic.push(parse_shadowquic_inbound(value)?);
             }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
@@ -3406,6 +3507,16 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         }
         let mut config = assemble(inbounds, shadowsocks, api, Backend::Native(router), None);
         config.api_tcp = api_tcp;
+        config.api_mode = api_mode;
+        config.clash_api = clash_api;
+        config.auto_redirect = profile.auto_redirect;
+        config.io_uring = profile.io_uring;
+        config.anytls = anytls;
+        config.tuic = tuic;
+        config.shadowtls = shadowtls;
+        config.naive = naive;
+        config.mieru = mieru;
+        config.shadowquic = shadowquic;
         config.metrics_listen = metrics_listen;
         if let Some(state) = Arc::get_mut(&mut config.state)
             && let Some(stats) = Arc::get_mut(&mut state.stats)
@@ -4088,6 +4199,127 @@ fn resolve_max_conns_per_user(policy: Option<&PolicyConfig>) -> Result<usize> {
     Ok(0)
 }
 
+fn parse_anytls_inbound(value: serde_json::Value) -> Result<crate::anytls::AnyTlsInboundConfig> {
+    let settings = value
+        .get("settings")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut cfg: crate::anytls::AnyTlsInboundConfig =
+        serde_json::from_value(settings).context("invalid anytls inbound settings")?;
+    if cfg.listen.is_none() {
+        cfg.listen = value
+            .get("listen")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+    }
+    if cfg.port == 0 {
+        cfg.port = value
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0);
+    }
+    Ok(cfg)
+}
+
+fn parse_tuic_inbound(value: serde_json::Value) -> Result<crate::tuic::TuicInbound> {
+    let cfg: crate::tuic::TuicInboundConfig = if let Some(settings) = value.get("settings") {
+        serde_json::from_value(settings.clone()).context("invalid tuic inbound settings")?
+    } else {
+        serde_json::from_value(value).context("invalid tuic inbound configuration")?
+    };
+    crate::tuic::TuicInbound::new(cfg)
+}
+
+fn parse_shadowtls_inbound(
+    value: serde_json::Value,
+) -> Result<crate::shadowtls::ShadowTlsInboundConfig> {
+    let settings = value
+        .get("settings")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut cfg: crate::shadowtls::ShadowTlsInboundConfig =
+        serde_json::from_value(settings).context("invalid shadowtls inbound settings")?;
+    if cfg.listen.is_none() {
+        cfg.listen = value
+            .get("listen")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+    }
+    if cfg.port == 0 {
+        cfg.port = value
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0);
+    }
+    Ok(cfg)
+}
+
+fn parse_naive_inbound(value: serde_json::Value) -> Result<crate::naive::NaiveInboundConfig> {
+    let settings = value
+        .get("settings")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut cfg: crate::naive::NaiveInboundConfig =
+        serde_json::from_value(settings).context("invalid naive inbound settings")?;
+    if cfg.tag.is_empty() {
+        if let Some(tag) = value.get("tag").and_then(|v| v.as_str()) {
+            cfg.tag = tag.to_owned();
+        }
+    }
+    if cfg.listen.is_none() {
+        cfg.listen = value
+            .get("listen")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+    }
+    if cfg.port == 0 {
+        cfg.port = value
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0);
+    }
+    Ok(cfg)
+}
+
+fn parse_mieru_inbound(value: serde_json::Value) -> Result<crate::mieru::MieruInboundConfig> {
+    let settings = value
+        .get("settings")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut cfg: crate::mieru::MieruInboundConfig =
+        serde_json::from_value(settings).context("invalid mieru inbound settings")?;
+    if cfg.listen.is_none() {
+        cfg.listen = value
+            .get("listen")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+    }
+    if cfg.port == 0 {
+        cfg.port = value
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0);
+    }
+    Ok(cfg)
+}
+
+fn parse_shadowquic_inbound(
+    value: serde_json::Value,
+) -> Result<crate::shadowquic::ShadowQuicInbound> {
+    let cfg: crate::shadowquic::ShadowQuicInboundConfig =
+        if let Some(settings) = value.get("settings") {
+            serde_json::from_value(settings.clone())
+                .context("invalid shadowquic inbound settings")?
+        } else {
+            serde_json::from_value(value).context("invalid shadowquic inbound configuration")?
+        };
+    crate::shadowquic::ShadowQuicInbound::new(cfg)
+}
+
 fn assemble(
     inbounds: Vec<Inbound>,
     shadowsocks: Vec<crate::shadowsocks::Inbound>,
@@ -4144,12 +4376,22 @@ fn assemble(
         shadowsocks,
         hysteria: Vec::new(),
         wireguard: Vec::new(),
+        anytls: Vec::new(),
+        tuic: Vec::new(),
+        shadowtls: Vec::new(),
+        naive: Vec::new(),
+        mieru: Vec::new(),
+        shadowquic: Vec::new(),
         local: Vec::new(),
         dokodemo: Vec::new(),
         tun: Vec::new(),
         reverse_bridges: Vec::new(),
         api_socket,
         api_tcp: None,
+        api_mode: crate::api_clash::ApiMode::default(),
+        clash_api: None,
+        auto_redirect: None,
+        io_uring: crate::io_uring_copy::IoUringConfig::default(),
         metrics_listen,
         cert_reloader,
         backend: Arc::new(backend),
@@ -5092,5 +5334,64 @@ mod sockopt_null_tests {
         assert!(!cache.check_and_insert(token_a));
         // Distinct ClientHello token MUST be accepted.
         assert!(cache.check_and_insert(token_b));
+    }
+
+    #[test]
+    fn api_config_defaults_to_xray_grpc() {
+        let cfg: ApiConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.api_type, crate::api_clash::ApiMode::XrayGrpc);
+        assert!(cfg.api_type.enable_xray_grpc());
+        assert!(!cfg.api_type.enable_clash_rest());
+        assert!(cfg.clash.is_none());
+    }
+
+    #[test]
+    fn api_config_switches_to_clash_and_both() {
+        let clash: ApiConfig = serde_json::from_str(
+            r#"{
+                "type": "clash",
+                "clash": {
+                    "listen": "127.0.0.1:9090",
+                    "secret": "top-secret"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(clash.api_type, crate::api_clash::ApiMode::ClashRest);
+        assert!(!clash.api_type.enable_xray_grpc());
+        assert!(clash.api_type.enable_clash_rest());
+        assert_eq!(clash.clash.as_ref().unwrap().listen, "127.0.0.1:9090");
+        assert_eq!(clash.clash.as_ref().unwrap().secret, "top-secret");
+
+        let both: ApiConfig = serde_json::from_str(r#"{"type": "both"}"#).unwrap();
+        assert_eq!(both.api_type, crate::api_clash::ApiMode::Both);
+        assert!(both.api_type.enable_xray_grpc());
+        assert!(both.api_type.enable_clash_rest());
+    }
+
+    #[test]
+    fn profile_deserializes_auto_redirect_and_io_uring() {
+        let profile: Profile = serde_json::from_str(
+            r#"{
+                "autoRedirect": {
+                    "enabled": true,
+                    "mode": "tproxy",
+                    "tproxyPort": 12345
+                },
+                "ioUring": {
+                    "enabled": true,
+                    "ring_entries": 128,
+                    "sqpoll": false
+                }
+            }"#,
+        )
+        .unwrap();
+        let ar = profile.auto_redirect.expect("autoRedirect should deserialize");
+        assert!(ar.enabled);
+        assert_eq!(ar.mode, crate::tproxy::RedirectMode::Tproxy);
+        assert_eq!(ar.tproxy_port, 12345);
+        assert!(profile.io_uring.enabled);
+        assert_eq!(profile.io_uring.ring_entries, 128);
+        assert!(!profile.io_uring.sqpoll);
     }
 }

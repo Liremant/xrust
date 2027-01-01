@@ -124,6 +124,8 @@ pub struct RoutingConfig {
     _domain_matcher: String,
     #[serde(default)]
     balancers: Vec<BalancerConfig>,
+    #[serde(default, alias = "rule_set", alias = "ruleSets")]
+    pub rule_set: Vec<crate::srs::RuleSetConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -137,6 +139,14 @@ pub(crate) struct RuleConfig {
     pub(crate) domain: StringList,
     #[serde(default)]
     pub(crate) ip: StringList,
+    #[serde(default, alias = "rule_set")]
+    pub(crate) rule_set: StringList,
+    #[serde(default, alias = "process_name")]
+    pub(crate) process_name: StringList,
+    #[serde(default, alias = "package_name")]
+    pub(crate) package_name: StringList,
+    #[serde(default)]
+    pub(crate) uid: Vec<u32>,
     #[serde(default)]
     pub(crate) network: String,
     #[serde(default)]
@@ -596,6 +606,8 @@ const FIELD_INBOUND: u16 = 1 << 9;
 const FIELD_USER: u16 = 1 << 10;
 const FIELD_PROTOCOL: u16 = 1 << 11;
 const FIELD_USER_LEVEL: u16 = 1 << 12;
+const FIELD_RULE_SET: u16 = 1 << 13;
+const FIELD_PROCESS: u16 = 1 << 14;
 
 const NET_TCP: u8 = 1 << 0;
 const NET_UDP: u8 = 1 << 1;
@@ -631,6 +643,8 @@ struct Rule {
     locals: IpGroups,
     ips: IpGroups,
     domains: Domains,
+    rule_sets: Box<[Box<str>]>,
+    process: crate::process_match::ProcessMatcher,
     webhook: Option<Webhook>,
     action: Option<RuleAction>,
     ban_scope: BanScope,
@@ -698,6 +712,16 @@ impl Rule {
             .filter(|p| !p.is_empty())
             .map(Box::<str>::from)
             .collect();
+        let rule_sets: Box<[Box<str>]> = Vec::from(config.rule_set)
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(Box::<str>::from)
+            .collect();
+        let process = crate::process_match::ProcessMatcher::compile(
+            config.process_name.into(),
+            config.package_name.into(),
+            config.uid,
+        )?;
         let users = UsersMatcher::compile(config.user.into())?;
         let webhook = config.webhook.map(Webhook::compile).transpose()?;
         let global_ban = config.global_ban.map(GlobalBan::compile).transpose()?;
@@ -758,6 +782,12 @@ impl Rule {
         if !user_levels.is_any() && !user_levels.matches(0) {
             present_mask |= FIELD_USER_LEVEL;
         }
+        if !rule_sets.is_empty() {
+            present_mask |= FIELD_RULE_SET;
+        }
+        if !process.is_empty() {
+            present_mask |= FIELD_PROCESS;
+        }
 
         let raw_domains: Vec<String> = config.domain.into();
         let has_domain_input = !raw_domains.is_empty();
@@ -798,6 +828,8 @@ impl Rule {
                 locals,
                 ips,
                 domains,
+                rule_sets,
+                process,
                 webhook,
                 action,
                 ban_scope,
@@ -860,6 +892,14 @@ impl Rule {
         {
             return false;
         }
+        if (mask & FIELD_PROCESS != 0)
+            && !query
+                .process
+                .as_ref()
+                .is_some_and(|info| self.process.matches(info))
+        {
+            return false;
+        }
         true
     }
 }
@@ -878,6 +918,7 @@ struct Query<'a> {
     inbound: &'a str,
     user: &'a str,
     protocol: &'a str,
+    pub process: Option<crate::process_match::ProcessInfo>,
 }
 
 enum OnDemandStep {
@@ -930,6 +971,7 @@ struct Policy {
     non_trie_rules: Vec<u32>,
     /// Indices into `rules` of active rules that carry a destination `ip` condition.
     ip_rules: Vec<u32>,
+    rule_sets: Arc<crate::srs::RuleSetManager>,
     outbounds: HashMap<String, Arc<Egress>>,
 }
 
@@ -939,6 +981,39 @@ impl Policy {
             dns.set_fakedns(fakedns.clone());
         }
         self.fakedns = Some(fakedns);
+    }
+
+    #[inline]
+    fn matches_rule_sets(&self, rule: &Rule, query: &Query<'_>, dst_ip: Option<IpAddr>) -> bool {
+        if rule.present_mask & FIELD_RULE_SET == 0 {
+            return true;
+        }
+        let network = match query.network_bit {
+            NET_TCP => "tcp",
+            NET_UDP => "udp",
+            _ => "",
+        };
+        let srs_query = crate::srs::SrsQuery {
+            domain: query.domain_lower,
+            domain_normalized: true,
+            dst_ip,
+            src_ip: query.source,
+            dst_port: query.dst_port,
+            src_port: query.source_port,
+            network,
+            protocol: query.protocol,
+            process_name: query
+                .process
+                .as_ref()
+                .and_then(|p| p.process_name.as_deref()),
+            package_name: query
+                .process
+                .as_ref()
+                .and_then(|p| p.package_name.as_deref()),
+        };
+        rule.rule_sets
+            .iter()
+            .any(|tag| self.rule_sets.matches(tag, &srs_query))
     }
 
     #[inline]
@@ -962,6 +1037,7 @@ impl Policy {
                 continue;
             }
             if rule.matches_metadata(query)
+                && self.matches_rule_sets(rule, query, ip)
                 && ((rule.present_mask & FIELD_IP == 0)
                     || ip.is_some_and(|ip| rule.ips.matches(ip)))
             {
@@ -978,7 +1054,11 @@ impl Policy {
         for &idx in &self.ip_rules {
             let idx = idx as usize;
             let rule = &self.rules[idx];
-            if rule.matches_metadata(query) && addrs.iter().any(|a| rule.ips.matches(a.ip())) {
+            if rule.matches_metadata(query)
+                && addrs.iter().any(|a| {
+                    rule.ips.matches(a.ip()) && self.matches_rule_sets(rule, query, Some(a.ip()))
+                })
+            {
                 return Some(idx);
             }
         }
@@ -1006,10 +1086,15 @@ impl Policy {
                 continue;
             }
             if rule.present_mask & FIELD_IP == 0 {
-                return OnDemandStep::Matched(Some(idx));
+                if self.matches_rule_sets(rule, query, None) {
+                    return OnDemandStep::Matched(Some(idx));
+                }
+                continue;
             }
             if let Some(ips) = resolved_ips {
-                if ips.iter().any(|&ip| rule.ips.matches(ip)) {
+                if ips.iter().any(|&ip| {
+                    rule.ips.matches(ip) && self.matches_rule_sets(rule, query, Some(ip))
+                }) {
                     return OnDemandStep::Matched(Some(idx));
                 }
             } else {
@@ -1135,6 +1220,7 @@ impl Router {
                 "duplicate outbound tag"
             );
         }
+        let rule_sets = crate::srs::RuleSetManager::load_configs(config.rule_set)?;
         let mut geodata = Geodata::default();
         let mut dns = dns
             .map(|config| Resolver::compile(config, &mut geodata))
@@ -1240,6 +1326,7 @@ impl Router {
             domain_index,
             non_trie_rules,
             ip_rules,
+            rule_sets,
             outbounds: handlers,
         })
     }
@@ -1426,6 +1513,7 @@ impl Router {
             inbound,
             user: "",
             protocol: "",
+            process: None,
         };
         let rule = policy
             .match_direct(&query, Some(address.ip()))
@@ -1479,6 +1567,7 @@ impl Router {
             user: "",
             user_level: 0,
             protocol: protocol.unwrap_or(""),
+            process: None,
         };
         let policy = self.policy.read().unwrap();
         let matched = policy.match_direct(&query, ip);
@@ -1718,6 +1807,7 @@ impl Router {
                 user: event.user.as_str(),
                 route: event.vless_route,
                 user_level: event.user_level,
+                process: None,
             };
             let (tag, group_tags, loopback_next) = {
                 let policy = self.policy.read().unwrap();
@@ -1970,6 +2060,7 @@ impl Router {
                 inbound: &current_inbound,
                 user: flow.email,
                 protocol: detected.protocol,
+                process: None,
             };
             let resolve_matched = |policy: &Policy,
                                    matched_rule_idx: Option<usize>|
@@ -2009,8 +2100,9 @@ impl Router {
                 {
                     global_ban.fire(flow, ban_duration_sec);
                 }
+                static BLOCK_EGRESS: std::sync::OnceLock<Arc<Egress>> = std::sync::OnceLock::new();
                 let egress = if matches!(rule.map(|r| &r.tag), Some(Destination::Block)) {
-                    Arc::new(Egress::Block)
+                    Arc::clone(BLOCK_EGRESS.get_or_init(|| Arc::new(Egress::Block)))
                 } else {
                     policy
                         .outbounds
@@ -3440,6 +3532,7 @@ mod tests {
                 inbound: "in",
                 user: "alice@example.com",
                 protocol: "tls",
+                process: None,
             }
         }
 
@@ -3553,6 +3646,7 @@ mod tests {
             inbound: "in",
             user: "",
             protocol: "",
+            process: None,
         };
 
         // Pass 1 sees trie_hit = Some(2) and NeedsDns at rule 0.
@@ -3620,6 +3714,7 @@ mod tests {
             inbound: "in",
             user: "",
             protocol: "",
+            process: None,
         };
 
         // String range "1,3-5"
@@ -3650,5 +3745,148 @@ mod tests {
         // Reject > 65535
         assert!(make_rule(json!(65536)).is_err());
         assert!(make_rule(json!("1-65536")).is_err());
+    }
+
+    #[test]
+    fn routing_srs_rule_set_process_match_and_geodata_coexist() {
+        fn adler32(data: &[u8]) -> u32 {
+            const MOD: u32 = 65521;
+            let (mut a, mut b) = (1u32, 0u32);
+            for &byte in data {
+                a = (a + u32::from(byte)) % MOD;
+                b = (b + a) % MOD;
+            }
+            (b << 16) | a
+        }
+
+        fn build_srs_keyword_rule(keyword: &str) -> Vec<u8> {
+            // 1 top-level default rule with ITEM_DOMAIN_KEYWORD (tag 3), ITEM_FINAL (0xFF), invert=false
+            let mut payload = Vec::new();
+            payload.push(1); // rule_count = 1
+            payload.push(0); // RULE_TYPE_DEFAULT
+            payload.push(3); // ITEM_DOMAIN_KEYWORD
+            payload.push(1); // list count = 1
+            payload.push(keyword.len() as u8);
+            payload.extend_from_slice(keyword.as_bytes());
+            payload.push(0xFF); // ITEM_FINAL
+            payload.push(0); // invert = false
+
+            let mut zlib = vec![0x78, 0x01, 0x01];
+            let len = payload.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(&payload);
+            zlib.extend_from_slice(&adler32(&payload).to_be_bytes());
+
+            let mut srs = Vec::new();
+            srs.extend_from_slice(&crate::srs::SRS_MAGIC);
+            srs.push(1); // version 1
+            srs.extend_from_slice(&zlib);
+            srs
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "xrust-routing-srs-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srs_path = dir.join("ads.srs");
+        std::fs::write(&srs_path, build_srs_keyword_rule("ads-tracker")).unwrap();
+
+        let router = test_router(json!({
+            "ruleSet": [
+                {
+                    "tag": "ads",
+                    "type": "local",
+                    "format": "binary",
+                    "path": srs_path.to_string_lossy(),
+                }
+            ],
+            "rules": [
+                {
+                    "type": "field",
+                    "ruleSet": ["ads"],
+                    "outboundTag": "EXIT"
+                },
+                {
+                    "type": "field",
+                    "processName": ["curl"],
+                    "packageName": ["com.example.app"],
+                    "uid": [10123],
+                    "outboundTag": "DIRECT"
+                },
+                {
+                    "type": "field",
+                    "ip": ["192.168.0.0/16"],
+                    "outboundTag": "DIRECT"
+                },
+                {
+                    "type": "field",
+                    "domain": ["domain:example.org"],
+                    "outboundTag": "EXIT"
+                }
+            ]
+        }));
+
+        let policy = router.policy.read().unwrap();
+        // Rule 0 (ruleSet) and Rule 1 (process) must not be absorbed into domain_index.
+        assert!(policy.non_trie_rules.contains(&0));
+        assert!(policy.non_trie_rules.contains(&1));
+
+        fn base_query<'a>(
+            dom: Option<&'a str>,
+            proc_info: Option<crate::process_match::ProcessInfo>,
+        ) -> Query<'a> {
+            Query {
+                domain_lower: dom,
+                dst_port: 443,
+                source: None,
+                source_port: 0,
+                local: None,
+                local_port: 0,
+                route: 0,
+                user_level: 0,
+                network_bit: NET_TCP,
+                inbound: "in",
+                user: "",
+                protocol: "",
+                process: proc_info,
+            }
+        }
+
+        // 1. `.srs` rule_set matches rule 0 -> EXIT
+        let q_srs = base_query(Some("pixel.ads-tracker.net"), None);
+        assert_eq!(policy.match_direct(&q_srs, None), Some(0));
+
+        // 2. Process / package / UID matches rule 1 -> DIRECT
+        let proc_ok = crate::process_match::ProcessInfo {
+            process_name: Some("curl".into()),
+            process_path: Some("/usr/bin/curl".into()),
+            uid: Some(10123),
+            package_name: Some("com.example.app".into()),
+        };
+        let q_proc = base_query(Some("unrelated.example"), Some(proc_ok.clone()));
+        assert_eq!(policy.match_direct(&q_proc, None), Some(1));
+
+        // Wrong UID does not match rule 1
+        let proc_bad_uid = crate::process_match::ProcessInfo {
+            uid: Some(9999),
+            ..proc_ok
+        };
+        let q_proc_miss = base_query(Some("unrelated.example"), Some(proc_bad_uid));
+        assert_eq!(policy.match_direct(&q_proc_miss, None), None);
+
+        // 3. Existing `geoip:private` rule still matches rule 2 -> DIRECT
+        let q_geoip = base_query(None, None);
+        assert_eq!(
+            policy.match_direct(&q_geoip, Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)))),
+            Some(2)
+        );
+
+        // 4. Existing pure-domain trie rule still matches rule 3 -> EXIT
+        let q_dom = base_query(Some("sub.example.org"), None);
+        assert_eq!(policy.match_direct(&q_dom, None), Some(3));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

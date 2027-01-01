@@ -286,23 +286,29 @@ impl ReactiveTracker {
         let mut notify = false;
         {
             let mut nodes = self.nodes.write().unwrap();
-            let state = nodes.entry(tag.to_owned()).or_default();
-            if state.evicted {
-                return;
-            }
-            if let Some(base) = state.dial_baseline {
-                if is_rtt_spike(base, rtt) {
-                    let excess = rtt.saturating_sub(base);
-                    state.spike_penalty = state.spike_penalty.max(excess);
-                    state.spike_at = Some(now);
-                    state.post_spike_healthy = 0;
-                    state.probe_requested = true;
-                    notify = true;
-                } else {
-                    state.dial_baseline = Some(ewma_duration(base, rtt, EWMA_BASELINE_ALPHA));
+            let mut update = |state: &mut NodeReactiveState| {
+                if state.evicted {
+                    return;
                 }
+                if let Some(base) = state.dial_baseline {
+                    if is_rtt_spike(base, rtt) {
+                        let excess = rtt.saturating_sub(base);
+                        state.spike_penalty = state.spike_penalty.max(excess);
+                        state.spike_at = Some(now);
+                        state.post_spike_healthy = 0;
+                        state.probe_requested = true;
+                        notify = true;
+                    } else {
+                        state.dial_baseline = Some(ewma_duration(base, rtt, EWMA_BASELINE_ALPHA));
+                    }
+                } else {
+                    state.dial_baseline = Some(rtt);
+                }
+            };
+            if let Some(state) = nodes.get_mut(tag) {
+                update(state);
             } else {
-                state.dial_baseline = Some(rtt);
+                update(nodes.entry(tag.to_owned()).or_default());
             }
         }
         if notify {

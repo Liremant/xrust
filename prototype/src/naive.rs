@@ -1,0 +1,1488 @@
+//! NaiveProxy protocol implementation (HTTP/2 & HTTP/3 CONNECT with Variant-1 padding).
+//!
+//! Implements both inbound (`NaiveInbound`) and outbound (`NaiveOutbound`) support for
+//! NaiveProxy tunnels:
+//! - HTTP/2 (`h2`) and HTTP/3 (`h3` + `quinn`) `CONNECT` method tunneling.
+//! - `Proxy-Authorization: Basic ...` with constant-time credential verification.
+//! - NaiveProxy padding negotiation headers (`padding`, `padding-type-request`,
+//!   `padding-type-reply`) using HPACK Huffman-non-indexed characters.
+//! - Variant-1 first-8-frames payload padding (`[2-byte BE payload_len][1-byte pad_len][payload][zeros]`)
+//!   followed by raw unpadded passthrough.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use http::header::{HeaderName, HeaderValue, PROXY_AUTHORIZATION, USER_AGENT};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::task::JoinSet;
+
+/// Number of initial frames padded under NaiveProxy Variant-1 padding.
+pub const MAX_PADDED_FRAMES: usize = 8;
+
+/// Maximum payload length per Variant-1 padded frame (`u16::MAX`).
+pub const MAX_PADDED_PAYLOAD: usize = u16::MAX as usize;
+
+/// Header carrying random HPACK Huffman-non-indexed padding bytes.
+pub const PADDING_HEADER: &str = "padding";
+
+/// Client request header advertising supported payload padding variants.
+pub const PADDING_TYPE_REQUEST_HEADER: &str = "padding-type-request";
+
+/// Server reply header selecting the negotiated payload padding variant.
+pub const PADDING_TYPE_REPLY_HEADER: &str = "padding-type-reply";
+
+/// Variant-1 payload padding identifier (first 8 frames framed with zero padding).
+pub const PADDING_TYPE_VARIANT1: &str = "1";
+
+/// Variant-0 payload padding identifier (no payload padding).
+pub const PADDING_TYPE_NONE: &str = "0";
+
+/// NaiveProxy Chromium client `padding-type-request` header value (Variant-1 with Variant-0 fallback).
+pub const PADDING_TYPE_REQUEST_VALUE: &str = "1, 0";
+
+/// Chrome-accurate default `User-Agent` header for NaiveProxy `CONNECT` requests.
+pub const CHROME_DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+/// Chrome/Chromium HTTP/2 wire SETTINGS profile for NaiveProxy tunnels.
+pub struct ChromeH2Profile;
+
+impl ChromeH2Profile {
+    /// Chrome `SETTINGS_INITIAL_WINDOW_SIZE` (6 MiB).
+    pub const INITIAL_WINDOW_SIZE: u32 = 6_291_456;
+    /// Chrome connection-level flow control window (15,663,105 bytes).
+    pub const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 15_663_105;
+    /// Chrome `SETTINGS_MAX_HEADER_LIST_SIZE` (256 KiB).
+    pub const MAX_HEADER_LIST_SIZE: u32 = 262_144;
+    /// Chrome `SETTINGS_ENABLE_PUSH` (disabled).
+    pub const ENABLE_PUSH: bool = false;
+
+    /// Builds an `h2::client::Builder` configured with Chrome's exact HTTP/2 SETTINGS.
+    pub fn client_builder() -> h2::client::Builder {
+        let mut builder = h2::client::Builder::new();
+        builder
+            .initial_window_size(Self::INITIAL_WINDOW_SIZE)
+            .initial_connection_window_size(Self::INITIAL_CONNECTION_WINDOW_SIZE)
+            .max_header_list_size(Self::MAX_HEADER_LIST_SIZE)
+            .enable_push(Self::ENABLE_PUSH);
+        builder
+    }
+
+    /// Builds an `h2::server::Builder` configured with Chrome-matched HTTP/2 SETTINGS.
+    pub fn server_builder() -> h2::server::Builder {
+        let mut builder = h2::server::Builder::new();
+        builder
+            .initial_window_size(Self::INITIAL_WINDOW_SIZE)
+            .initial_connection_window_size(Self::INITIAL_CONNECTION_WINDOW_SIZE)
+            .max_header_list_size(Self::MAX_HEADER_LIST_SIZE);
+        builder
+    }
+}
+
+/// Builds a `quinn::TransportConfig` populated with Chrome's QUIC / HTTP/3
+/// transport parameters from `xcommon::quic_fingerprint::QUIC_CHROME`.
+pub fn chrome_h3_transport_config() -> quinn::TransportConfig {
+    let spec = &xcommon::quic_fingerprint::QUIC_CHROME;
+    let mut cfg = quinn::TransportConfig::default();
+    if let Ok(timeout) =
+        quinn::IdleTimeout::try_from(Duration::from_millis(spec.max_idle_timeout_ms))
+    {
+        cfg.max_idle_timeout(Some(timeout));
+    }
+    cfg.receive_window(quinn::VarInt::from_u32(spec.initial_max_data as u32));
+    cfg.stream_receive_window(quinn::VarInt::from_u32(
+        spec.initial_max_stream_data_bidi_local as u32,
+    ));
+    cfg.max_concurrent_bidi_streams(quinn::VarInt::from_u32(
+        spec.initial_max_streams_bidi as u32,
+    ));
+    cfg.max_concurrent_uni_streams(quinn::VarInt::from_u32(
+        spec.initial_max_streams_uni as u32,
+    ));
+    cfg.datagram_receive_buffer_size(spec.max_datagram_frame_size.map(|v| v as usize));
+    let _ = spec.grease_quic_bit;
+    cfg.initial_mtu(spec.initial_padding_len);
+    cfg
+}
+
+/// HPACK Huffman-non-indexed printable ASCII characters used by NaiveProxy's
+/// `padding` header so HPACK/QPACK Huffman encoding does not compress them away.
+const NON_INDEXED_HUFFMAN_CHARS: &[u8] = b"!#$%&()+,-.<=>?@";
+
+const MIN_PADDING_HEADER_LEN: usize = 16;
+const MAX_PADDING_HEADER_LEN: usize = 48;
+const MAX_ACCEPTED_PADDING_HEADER_LEN: usize = 64;
+const H3_BRIDGE_BUFFER: usize = 64 * 1024;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_https_port() -> u16 {
+    443
+}
+
+/// Transport protocol for NaiveProxy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NaiveTransport {
+    /// HTTP/2 over TLS (`h2`).
+    #[default]
+    H2,
+    /// HTTP/3 over QUIC (`h3`).
+    H3,
+}
+
+/// Credential entry for NaiveProxy Basic authentication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NaiveUser {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+/// Configuration for a NaiveProxy inbound listener.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NaiveInboundConfig {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub transport: NaiveTransport,
+    #[serde(default)]
+    pub users: Vec<NaiveUser>,
+    #[serde(default = "default_true")]
+    pub padding: bool,
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
+}
+
+impl Default for NaiveInboundConfig {
+    fn default() -> Self {
+        Self {
+            tag: String::new(),
+            listen: None,
+            port: 0,
+            transport: NaiveTransport::H2,
+            users: Vec::new(),
+            padding: true,
+            extra_headers: HashMap::new(),
+        }
+    }
+}
+
+/// Configuration for a NaiveProxy outbound dialer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NaiveOutboundConfig {
+    pub server: String,
+    #[serde(default = "default_https_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub transport: NaiveTransport,
+    #[serde(default = "default_true")]
+    pub padding: bool,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub insecure: bool,
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
+}
+
+// ---------------------------------------------------------------------------
+// Basic Auth (constant-time)
+// ---------------------------------------------------------------------------
+
+/// Encodes `username:password` into a `Proxy-Authorization` Basic header value.
+pub fn encode_basic_auth(username: &str, password: &str) -> String {
+    let raw = format!("{username}:{password}");
+    format!("Basic {}", BASE64_STANDARD.encode(raw.as_bytes()))
+}
+
+/// Constant-time byte-slice equality (returns `false` if lengths differ).
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    bool::from(a.ct_eq(b))
+}
+
+/// Verifies a `Proxy-Authorization` header value against `users` using constant-time
+/// credential comparison. Returns the matching user if valid.
+pub fn verify_basic_auth<'a>(header_value: &str, users: &'a [NaiveUser]) -> Option<&'a NaiveUser> {
+    let encoded = header_value.strip_prefix("Basic ")?.trim();
+    let decoded = BASE64_STANDARD.decode(encoded).ok()?;
+    let decoded_str = std::str::from_utf8(&decoded).ok()?;
+    let (username, password) = decoded_str.split_once(':')?;
+
+    let mut matched: Option<&'a NaiveUser> = None;
+    for user in users {
+        let user_ok = ct_eq_bytes(username.as_bytes(), user.username.as_bytes());
+        let pass_ok = ct_eq_bytes(password.as_bytes(), user.password.as_bytes());
+        if user_ok && pass_ok && matched.is_none() {
+            matched = Some(user);
+        }
+    }
+    matched
+}
+
+// ---------------------------------------------------------------------------
+// Padding Negotiation Headers
+// ---------------------------------------------------------------------------
+
+fn random_bytes(buf: &mut [u8]) {
+    if aws_lc_rs::rand::fill(buf).is_err() {
+        // Fallback deterministic-free entropy from system time if CSPRNG ever fails.
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        for b in buf.iter_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = seed as u8;
+        }
+    }
+}
+
+/// Generates a NaiveProxy `padding` header value consisting of 16..=48 random
+/// HPACK Huffman-non-indexed characters.
+pub fn generate_padding_header() -> String {
+    let mut len_byte = [0u8; 1];
+    random_bytes(&mut len_byte);
+    let span = MAX_PADDING_HEADER_LEN - MIN_PADDING_HEADER_LEN + 1;
+    let len = MIN_PADDING_HEADER_LEN + (len_byte[0] as usize % span);
+
+    let mut raw = vec![0u8; len];
+    random_bytes(&mut raw);
+    let chars: Vec<u8> = raw
+        .into_iter()
+        .map(|b| NON_INDEXED_HUFFMAN_CHARS[b as usize % NON_INDEXED_HUFFMAN_CHARS.len()])
+        .collect();
+    // SAFETY: `NON_INDEXED_HUFFMAN_CHARS` is pure ASCII.
+    String::from_utf8(chars).expect("ASCII padding header")
+}
+
+/// Validates that a `padding` header value is non-empty, within bounds, and
+/// consists only of HPACK Huffman-non-indexed printable ASCII characters.
+pub fn validate_padding_header(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ACCEPTED_PADDING_HEADER_LEN {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| NON_INDEXED_HUFFMAN_CHARS.contains(b))
+}
+
+/// Parses a `padding-type-request` header (e.g. `"1"` or `"1, 0"`) and returns
+/// `true` if Variant-1 padding (`"1"`) is offered.
+pub fn parse_padding_type_request(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|token| token.trim() == PADDING_TYPE_VARIANT1)
+}
+
+/// Parses a `padding-type-reply` header and returns `true` if Variant-1 padding
+/// (`"1"`) was selected by the server.
+pub fn parse_padding_type_reply(value: &str) -> bool {
+    value.trim() == PADDING_TYPE_VARIANT1
+}
+
+// ---------------------------------------------------------------------------
+// Variant-1 Payload Padding Codec & Stream
+// ---------------------------------------------------------------------------
+
+/// Stateful encoder/decoder for NaiveProxy Variant-1 payload padding.
+///
+/// The first [`MAX_PADDED_FRAMES`] (8) frames in each direction are encoded as:
+/// `[2-byte big-endian payload_len][1-byte pad_len][payload][pad_len zero bytes]`
+///
+/// After 8 frames have been sent (or received), all subsequent bytes pass through
+/// without framing or padding.
+#[derive(Clone, Debug)]
+pub struct NaivePaddingCodec {
+    enabled: bool,
+    frames_sent: usize,
+    frames_recv: usize,
+}
+
+impl NaivePaddingCodec {
+    /// Creates a new codec. When `enabled` is `false`, all data passes through raw.
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            frames_sent: 0,
+            frames_recv: 0,
+        }
+    }
+
+    /// Returns `true` if Variant-1 padding is active.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Number of padded frames encoded so far.
+    pub fn frames_sent(&self) -> usize {
+        self.frames_sent
+    }
+
+    /// Number of padded frames decoded so far.
+    pub fn frames_recv(&self) -> usize {
+        self.frames_recv
+    }
+
+    /// Returns `true` if the next outgoing write still requires Variant-1 framing.
+    pub fn needs_send_padding(&self) -> bool {
+        self.enabled && self.frames_sent < MAX_PADDED_FRAMES
+    }
+
+    /// Returns `true` if incoming reads still expect Variant-1 framing.
+    pub fn needs_recv_padding(&self) -> bool {
+        self.enabled && self.frames_recv < MAX_PADDED_FRAMES
+    }
+
+    /// Encodes `payload` into `out` using a random padding length (`0..=255`)
+    /// while `frames_sent < MAX_PADDED_FRAMES`, or appends raw bytes afterwards.
+    pub fn encode(&mut self, payload: &[u8], out: &mut BytesMut) {
+        if !self.needs_send_padding() {
+            out.extend_from_slice(payload);
+            return;
+        }
+        let mut remaining = payload;
+        while !remaining.is_empty() && self.needs_send_padding() {
+            let chunk_len = remaining.len().min(MAX_PADDED_PAYLOAD);
+            let (chunk, rest) = remaining.split_at(chunk_len);
+            let mut pad_byte = [0u8; 1];
+            random_bytes(&mut pad_byte);
+            self.encode_frame_with_pad(chunk, pad_byte[0], out);
+            remaining = rest;
+        }
+        if !remaining.is_empty() {
+            out.extend_from_slice(remaining);
+        }
+    }
+
+    /// Encodes a single frame with an explicit `pad_len` (useful for deterministic tests).
+    /// If already past [`MAX_PADDED_FRAMES`] or disabled, appends `payload` raw.
+    pub fn encode_frame_with_pad(&mut self, payload: &[u8], pad_len: u8, out: &mut BytesMut) {
+        if !self.needs_send_padding() {
+            out.extend_from_slice(payload);
+            return;
+        }
+        debug_assert!(payload.len() <= MAX_PADDED_PAYLOAD);
+        let payload_len = payload.len().min(MAX_PADDED_PAYLOAD);
+        out.reserve(3 + payload_len + pad_len as usize);
+        out.put_u16(payload_len as u16);
+        out.put_u8(pad_len);
+        out.extend_from_slice(&payload[..payload_len]);
+        out.put_bytes(0, pad_len as usize);
+        self.frames_sent += 1;
+    }
+
+    /// Decodes as many complete Variant-1 frames (or raw passthrough bytes once
+    /// `frames_recv >= MAX_PADDED_FRAMES`) as possible from `src` into `dst`.
+    /// Returns the number of plaintext bytes appended to `dst`.
+    pub fn decode(&mut self, src: &mut BytesMut, dst: &mut BytesMut) -> Result<usize> {
+        let mut written = 0;
+
+        while self.needs_recv_padding() {
+            if src.len() < 3 {
+                return Ok(written);
+            }
+            let payload_len = u16::from_be_bytes([src[0], src[1]]) as usize;
+            let pad_len = src[2] as usize;
+            let frame_len = 3 + payload_len + pad_len;
+            if src.len() < frame_len {
+                return Ok(written);
+            }
+
+            src.advance(3);
+            let payload = src.split_to(payload_len);
+            dst.extend_from_slice(&payload);
+            written += payload_len;
+            src.advance(pad_len);
+            self.frames_recv += 1;
+        }
+
+        if !src.is_empty() {
+            let n = src.len();
+            dst.extend_from_slice(src);
+            src.clear();
+            written += n;
+        }
+
+        Ok(written)
+    }
+}
+
+/// Async stream wrapper applying NaiveProxy Variant-1 padding to the first 8
+/// frames in each direction, then passing through raw bytes.
+pub struct NaivePaddedStream<S> {
+    inner: S,
+    codec: NaivePaddingCodec,
+    read_raw: BytesMut,
+    read_plain: BytesMut,
+    write_buf: BytesMut,
+    eof: bool,
+}
+
+impl<S> NaivePaddedStream<S> {
+    /// Wraps `inner` with Variant-1 padding enabled or disabled.
+    pub fn new(inner: S, padding_enabled: bool) -> Self {
+        Self {
+            inner,
+            codec: NaivePaddingCodec::new(padding_enabled),
+            read_raw: BytesMut::with_capacity(8192),
+            read_plain: BytesMut::with_capacity(8192),
+            write_buf: BytesMut::with_capacity(8192),
+            eof: false,
+        }
+    }
+
+    /// Returns a reference to the underlying stream.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// Returns a mutable reference to the underlying stream.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    /// Consumes the wrapper and returns the underlying stream.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+
+    /// Returns a reference to the padding codec state.
+    pub fn codec(&self) -> &NaivePaddingCodec {
+        &self.codec
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for NaivePaddedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+
+        loop {
+            if !this.read_plain.is_empty() {
+                let to_copy = buf.remaining().min(this.read_plain.len());
+                buf.put_slice(&this.read_plain.split_to(to_copy));
+                return Poll::Ready(Ok(()));
+            }
+
+            if this.eof {
+                return Poll::Ready(Ok(()));
+            }
+
+            // Fast path: once past 8 padded frames and no buffered raw bytes remain,
+            // read directly into caller's buffer.
+            if !this.codec.needs_recv_padding() && this.read_raw.is_empty() {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+
+            let mut tmp = [0u8; 8192];
+            let mut tmp_buf = ReadBuf::new(&mut tmp);
+            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf))?;
+            let n = tmp_buf.filled().len();
+            if n == 0 {
+                this.eof = true;
+                if !this.read_raw.is_empty() && this.codec.needs_recv_padding() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated NaiveProxy padded frame",
+                    )));
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            this.read_raw.extend_from_slice(&tmp[..n]);
+            this.codec
+                .decode(&mut this.read_raw, &mut this.read_plain)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for NaivePaddedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+
+        // Drain any previously encoded bytes first.
+        while !this.write_buf.is_empty() {
+            let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.write_buf))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to flush NaiveProxy padded frame",
+                )));
+            }
+            this.write_buf.advance(n);
+        }
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        if !this.codec.needs_send_padding() {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+
+        // Encode up to MAX_PADDED_PAYLOAD in one frame.
+        let to_consume = buf.len().min(MAX_PADDED_PAYLOAD);
+        this.codec.encode(&buf[..to_consume], &mut this.write_buf);
+
+        // Best-effort write immediately.
+        while !this.write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write NaiveProxy padded frame",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.write_buf.advance(n),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => break,
+            }
+        }
+
+        Poll::Ready(Ok(to_consume))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        while !this.write_buf.is_empty() {
+            let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.write_buf))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to flush NaiveProxy write buffer",
+                )));
+            }
+            this.write_buf.advance(n);
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2 Bidirectional Stream Adapter
+// ---------------------------------------------------------------------------
+
+/// Adapts an `h2` (`RecvStream`, `SendStream<Bytes>`) pair into an
+/// `AsyncRead + AsyncWrite + Unpin + Send` stream.
+pub struct H2BidiStream {
+    recv: h2::RecvStream,
+    send: h2::SendStream<Bytes>,
+    recv_buf: Bytes,
+    send_closed: bool,
+}
+
+impl H2BidiStream {
+    pub fn new(recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
+        Self {
+            recv,
+            send,
+            recv_buf: Bytes::new(),
+            send_closed: false,
+        }
+    }
+}
+
+impl AsyncRead for H2BidiStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+
+        if !this.recv_buf.is_empty() {
+            let to_copy = buf.remaining().min(this.recv_buf.len());
+            buf.put_slice(&this.recv_buf.split_to(to_copy));
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            match ready!(this.recv.poll_data(cx)) {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let _ = this.recv.flow_control().release_capacity(chunk.len());
+                    let to_copy = buf.remaining().min(chunk.len());
+                    buf.put_slice(&chunk[..to_copy]);
+                    if to_copy < chunk.len() {
+                        this.recv_buf = chunk.slice(to_copy..);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Some(Err(e)) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                }
+                None => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for H2BidiStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if this.send_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "h2 send stream already closed",
+            )));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        this.send.reserve_capacity(buf.len());
+        match ready!(this.send.poll_capacity(cx)) {
+            Some(Ok(cap)) => {
+                let n = cap.min(buf.len());
+                this.send
+                    .send_data(Bytes::copy_from_slice(&buf[..n]), false)
+                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+                Poll::Ready(Ok(n))
+            }
+            Some(Err(e)) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e))),
+            None => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "h2 send stream closed",
+            ))),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if !this.send_closed {
+            this.send_closed = true;
+            let _ = this.send.send_data(Bytes::new(), true);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/3 Bidirectional Stream Bridge
+// ---------------------------------------------------------------------------
+
+/// Bridges an `h3` server `(SendStream, RecvStream)` pair to a `DuplexStream`.
+fn bridge_h3_server_stream(
+    mut send: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    mut recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
+) -> DuplexStream {
+    let (client_side, bridge_side) = tokio::io::duplex(H3_BRIDGE_BUFFER);
+    let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_side);
+
+    tokio::spawn(async move {
+        while let Ok(Some(mut chunk)) = recv.recv_data().await {
+            let data = chunk.copy_to_bytes(chunk.remaining());
+            if data.is_empty() {
+                continue;
+            }
+            if bridge_write.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = bridge_write.shutdown().await;
+    });
+
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match bridge_read.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if send
+                        .send_data(Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = send.finish().await;
+    });
+
+    client_side
+}
+
+/// Bridges an `h3` client `(SendStream, RecvStream)` pair to a `DuplexStream`.
+fn bridge_h3_client_stream(
+    mut send: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    mut recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
+) -> DuplexStream {
+    let (client_side, bridge_side) = tokio::io::duplex(H3_BRIDGE_BUFFER);
+    let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_side);
+
+    tokio::spawn(async move {
+        while let Ok(Some(mut chunk)) = recv.recv_data().await {
+            let data = chunk.copy_to_bytes(chunk.remaining());
+            if data.is_empty() {
+                continue;
+            }
+            if bridge_write.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = bridge_write.shutdown().await;
+    });
+
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match bridge_read.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if send
+                        .send_data(Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = send.finish().await;
+    });
+
+    client_side
+}
+
+// ---------------------------------------------------------------------------
+// NaiveInbound
+// ---------------------------------------------------------------------------
+
+/// NaiveProxy inbound server supporting HTTP/2 (`h2`) and HTTP/3 (`h3`/`quinn`).
+#[derive(Clone, Debug)]
+pub struct NaiveInbound {
+    config: NaiveInboundConfig,
+}
+
+impl NaiveInbound {
+    pub fn new(config: NaiveInboundConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &NaiveInboundConfig {
+        &self.config
+    }
+
+    /// Authenticates an incoming `CONNECT` request's headers.
+    ///
+    /// If `config.users` is empty, returns `Ok(None)` without requiring credentials.
+    /// Otherwise requires a valid `Proxy-Authorization: Basic ...` header.
+    pub fn authenticate(&self, headers: &HeaderMap) -> Result<Option<NaiveUser>> {
+        if self.config.users.is_empty() {
+            return Ok(None);
+        }
+        let auth_val = headers
+            .get(PROXY_AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| anyhow!("missing Proxy-Authorization header"))?;
+        verify_basic_auth(auth_val, &self.config.users)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| anyhow!("invalid NaiveProxy credentials"))
+    }
+
+    /// Determines whether Variant-1 payload padding should be enabled for a request
+    /// and constructs the `200 OK` response with NaiveProxy padding headers.
+    fn build_connect_response(&self, req_headers: &HeaderMap) -> Result<(Response<()>, bool)> {
+        let client_offered_v1 = req_headers
+            .get(PADDING_TYPE_REQUEST_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(parse_padding_type_request)
+            .unwrap_or(false);
+
+        let use_padding = self.config.padding && client_offered_v1;
+
+        let mut builder = Response::builder().status(StatusCode::OK);
+        if self.config.padding {
+            builder = builder.header(PADDING_HEADER, generate_padding_header());
+            builder = builder.header(
+                PADDING_TYPE_REPLY_HEADER,
+                if use_padding {
+                    PADDING_TYPE_VARIANT1
+                } else {
+                    PADDING_TYPE_NONE
+                },
+            );
+        }
+        for (k, v) in &self.config.extra_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                builder = builder.header(name, val);
+            }
+        }
+        let response = builder.body(()).context("build CONNECT 200 response")?;
+        Ok((response, use_padding))
+    }
+
+    /// Serves a single HTTP/2 connection (typically already wrapped in TLS with ALPN `h2`).
+    ///
+    /// For each authenticated `CONNECT` stream, invokes `handler(target, user, stream)`.
+    pub async fn accept_h2<IO, F, Fut>(&self, io: IO, handler: F) -> Result<()>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Fn(String, Option<NaiveUser>, NaivePaddedStream<H2BidiStream>) -> Fut
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let mut conn = ChromeH2Profile::server_builder()
+            .handshake(io)
+            .await
+            .context("NaiveProxy H2 server handshake")?;
+        let mut tasks = JoinSet::new();
+
+        while let Some(next) = conn.accept().await {
+            let (request, mut respond) = match next {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if e.is_io() {
+                        break;
+                    }
+                    return Err(e.into());
+                }
+            };
+
+            if request.method() != Method::CONNECT {
+                let resp = Response::builder()
+                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                    .body(())?;
+                let _ = respond.send_response(resp, true);
+                continue;
+            }
+
+            let target = match request.uri().authority() {
+                Some(auth) => auth.as_str().to_owned(),
+                None => {
+                    let resp = Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(())?;
+                    let _ = respond.send_response(resp, true);
+                    continue;
+                }
+            };
+
+            let user = match self.authenticate(request.headers()) {
+                Ok(user) => user,
+                Err(_) => {
+                    let resp = Response::builder()
+                        .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                        .header("proxy-authenticate", "Basic realm=\"naive\"")
+                        .body(())?;
+                    let _ = respond.send_response(resp, true);
+                    continue;
+                }
+            };
+
+            let (response, use_padding) = self.build_connect_response(request.headers())?;
+            let send = respond
+                .send_response(response, false)
+                .context("send NaiveProxy H2 CONNECT 200")?;
+            let recv = request.into_body();
+
+            let stream = NaivePaddedStream::new(H2BidiStream::new(recv, send), use_padding);
+            let handler = handler.clone();
+            tasks.spawn(async move {
+                let _ = handler(target, user, stream).await;
+            });
+        }
+
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    /// Serves a single HTTP/3 QUIC connection (`quinn::Connection`).
+    ///
+    /// For each authenticated `CONNECT` stream, invokes `handler(target, user, stream)`.
+    pub async fn accept_h3<F, Fut>(&self, conn: quinn::Connection, handler: F) -> Result<()>
+    where
+        F: Fn(String, Option<NaiveUser>, NaivePaddedStream<DuplexStream>) -> Fut
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
+            h3::server::builder()
+                .send_grease(false)
+                .build(h3_quinn::Connection::new(conn))
+                .await
+                .context("NaiveProxy H3 server handshake")?;
+
+        let mut tasks = JoinSet::new();
+        loop {
+            let resolver = match h3_conn.accept().await {
+                Ok(Some(resolver)) => resolver,
+                Ok(None) => break,
+                Err(e) if e.is_h3_no_error() => break,
+                Err(e) => return Err(e.into()),
+            };
+
+            let inbound = self.clone();
+            let handler = handler.clone();
+            tasks.spawn(async move {
+                let Ok((request, mut stream)) = resolver.resolve_request().await else {
+                    return;
+                };
+
+                if request.method() != Method::CONNECT {
+                    if let Ok(resp) = Response::builder()
+                        .status(StatusCode::METHOD_NOT_ALLOWED)
+                        .body(())
+                    {
+                        let _ = stream.send_response(resp).await;
+                        let _ = stream.finish().await;
+                    }
+                    return;
+                }
+
+                let target = match request.uri().authority() {
+                    Some(auth) => auth.as_str().to_owned(),
+                    None => {
+                        if let Ok(resp) = Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(())
+                        {
+                            let _ = stream.send_response(resp).await;
+                            let _ = stream.finish().await;
+                        }
+                        return;
+                    }
+                };
+
+                let user = match inbound.authenticate(request.headers()) {
+                    Ok(user) => user,
+                    Err(_) => {
+                        if let Ok(resp) = Response::builder()
+                            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                            .header("proxy-authenticate", "Basic realm=\"naive\"")
+                            .body(())
+                        {
+                            let _ = stream.send_response(resp).await;
+                            let _ = stream.finish().await;
+                        }
+                        return;
+                    }
+                };
+
+                let Ok((response, use_padding)) = inbound.build_connect_response(request.headers())
+                else {
+                    return;
+                };
+                if stream.send_response(response).await.is_err() {
+                    return;
+                }
+
+                let (send, recv) = stream.split();
+                let duplex = bridge_h3_server_stream(send, recv);
+                let padded = NaivePaddedStream::new(duplex, use_padding);
+                let _ = handler(target, user, padded).await;
+            });
+        }
+
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NaiveOutbound
+// ---------------------------------------------------------------------------
+
+/// NaiveProxy outbound client supporting HTTP/2 (`h2`) and HTTP/3 (`h3`/`quinn`).
+#[derive(Clone, Debug)]
+pub struct NaiveOutbound {
+    config: NaiveOutboundConfig,
+}
+
+impl NaiveOutbound {
+    pub fn new(config: NaiveOutboundConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &NaiveOutboundConfig {
+        &self.config
+    }
+
+    /// Builds the `CONNECT` request for `target` (e.g. `"example.com:443"`).
+    fn build_connect_request(&self, target: &str) -> Result<Request<()>> {
+        let uri: Uri = target
+            .parse()
+            .with_context(|| format!("invalid CONNECT target authority: {target}"))?;
+        ensure!(
+            uri.authority().is_some(),
+            "CONNECT target must be host:port authority: {target}"
+        );
+
+        let mut builder = Request::builder().method(Method::CONNECT).uri(uri);
+
+        if !self.config.username.is_empty() || !self.config.password.is_empty() {
+            builder = builder.header(
+                PROXY_AUTHORIZATION,
+                encode_basic_auth(&self.config.username, &self.config.password),
+            );
+        }
+
+        let has_custom_ua = self
+            .config
+            .extra_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("user-agent"));
+        if !has_custom_ua {
+            builder = builder.header(USER_AGENT, CHROME_DEFAULT_USER_AGENT);
+        }
+
+        if self.config.padding {
+            builder = builder
+                .header(PADDING_HEADER, generate_padding_header())
+                .header(PADDING_TYPE_REQUEST_HEADER, PADDING_TYPE_REQUEST_VALUE);
+        }
+
+        for (k, v) in &self.config.extra_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                builder = builder.header(name, val);
+            }
+        }
+
+        builder.body(()).context("build NaiveProxy CONNECT request")
+    }
+
+    /// Establishes a NaiveProxy tunnel over an already-connected HTTP/2 transport
+    /// (typically a TLS stream with ALPN `h2`).
+    pub async fn connect_h2<IO>(
+        &self,
+        io: IO,
+        target: &str,
+    ) -> Result<NaivePaddedStream<H2BidiStream>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut send_req, conn) = ChromeH2Profile::client_builder()
+            .handshake(io)
+            .await
+            .context("NaiveProxy H2 client handshake")?;
+
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = self.build_connect_request(target)?;
+        let (response_fut, send_stream) = send_req
+            .send_request(req, false)
+            .context("send NaiveProxy H2 CONNECT request")?;
+
+        let response = response_fut
+            .await
+            .context("await NaiveProxy H2 CONNECT response")?;
+
+        if response.status() != StatusCode::OK {
+            bail!(
+                "NaiveProxy H2 CONNECT rejected with status {}",
+                response.status()
+            );
+        }
+
+        let server_v1 = response
+            .headers()
+            .get(PADDING_TYPE_REPLY_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(parse_padding_type_reply)
+            .unwrap_or(false);
+        let use_padding = self.config.padding && server_v1;
+
+        let recv_stream = response.into_body();
+        Ok(NaivePaddedStream::new(
+            H2BidiStream::new(recv_stream, send_stream),
+            use_padding,
+        ))
+    }
+
+    /// Establishes a NaiveProxy tunnel over an already-connected QUIC connection (`h3`).
+    pub async fn connect_h3(
+        &self,
+        conn: quinn::Connection,
+        target: &str,
+    ) -> Result<NaivePaddedStream<DuplexStream>> {
+        let (mut driver, mut send_req) = h3::client::builder()
+            .send_grease(true)
+            .build(h3_quinn::Connection::new(conn))
+            .await
+            .context("NaiveProxy H3 client handshake")?;
+
+        tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+
+        let req = self.build_connect_request(target)?;
+        let mut stream = send_req
+            .send_request(req)
+            .await
+            .context("send NaiveProxy H3 CONNECT request")?;
+
+        let response = stream
+            .recv_response()
+            .await
+            .context("await NaiveProxy H3 CONNECT response")?;
+
+        if response.status() != StatusCode::OK {
+            bail!(
+                "NaiveProxy H3 CONNECT rejected with status {}",
+                response.status()
+            );
+        }
+
+        let server_v1 = response
+            .headers()
+            .get(PADDING_TYPE_REPLY_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(parse_padding_type_reply)
+            .unwrap_or(false);
+        let use_padding = self.config.padding && server_v1;
+
+        let (send, recv) = stream.split();
+        let duplex = bridge_h3_client_stream(send, recv);
+        Ok(NaivePaddedStream::new(duplex, use_padding))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_auth_encode_and_verify() {
+        let users = vec![
+            NaiveUser {
+                username: "alice".into(),
+                password: "secret-password".into(),
+                email: "alice@example.com".into(),
+            },
+            NaiveUser {
+                username: "bob".into(),
+                password: "p:w:with:colons".into(),
+                email: String::new(),
+            },
+        ];
+
+        let h1 = encode_basic_auth("alice", "secret-password");
+        assert!(h1.starts_with("Basic "));
+        let matched = verify_basic_auth(&h1, &users).expect("alice should match");
+        assert_eq!(matched.email, "alice@example.com");
+
+        let h2 = encode_basic_auth("bob", "p:w:with:colons");
+        let matched2 = verify_basic_auth(&h2, &users).expect("bob with colons should match");
+        assert_eq!(matched2.username, "bob");
+
+        // Wrong password
+        let bad_pass = encode_basic_auth("alice", "wrong-password!");
+        assert!(verify_basic_auth(&bad_pass, &users).is_none());
+
+        // Wrong username
+        let bad_user = encode_basic_auth("charlie", "secret-password");
+        assert!(verify_basic_auth(&bad_user, &users).is_none());
+
+        // Malformed headers
+        assert!(verify_basic_auth("Bearer token", &users).is_none());
+        assert!(verify_basic_auth("Basic !!!not-base64!!!", &users).is_none());
+    }
+
+    #[test]
+    fn padding_header_generation_and_validation() {
+        for _ in 0..32 {
+            let hdr = generate_padding_header();
+            assert!(
+                hdr.len() >= MIN_PADDING_HEADER_LEN && hdr.len() <= MAX_PADDING_HEADER_LEN,
+                "unexpected padding header length: {}",
+                hdr.len()
+            );
+            assert!(validate_padding_header(&hdr));
+        }
+
+        assert!(!validate_padding_header(""));
+        assert!(!validate_padding_header("abcdef")); // Huffman-indexed letters
+        assert!(!validate_padding_header(&"!".repeat(
+            MAX_ACCEPTED_PADDING_HEADER_LEN + 1
+        )));
+        assert!(parse_padding_type_request("1"));
+        assert!(parse_padding_type_request("0, 1"));
+        assert!(!parse_padding_type_request("0"));
+        assert!(parse_padding_type_reply("1"));
+        assert!(!parse_padding_type_reply("0"));
+    }
+
+    #[test]
+    fn variant1_codec_first_8_frames_then_passthrough() {
+        let mut enc = NaivePaddingCodec::new(true);
+        let mut dec = NaivePaddingCodec::new(true);
+        let mut wire = BytesMut::new();
+
+        // Encode 8 padded frames with deterministic pad lengths.
+        for i in 0..MAX_PADDED_FRAMES {
+            let payload = format!("frame-{i}");
+            let pad_len = (i as u8) * 3 + 1;
+            let before = wire.len();
+            enc.encode_frame_with_pad(payload.as_bytes(), pad_len, &mut wire);
+            assert_eq!(wire.len() - before, 3 + payload.len() + pad_len as usize);
+            // Verify wire header and trailing zeros.
+            let frame = &wire[before..];
+            assert_eq!(u16::from_be_bytes([frame[0], frame[1]]) as usize, payload.len());
+            assert_eq!(frame[2], pad_len);
+            assert_eq!(&frame[3..3 + payload.len()], payload.as_bytes());
+            assert!(frame[3 + payload.len()..].iter().all(|&b| b == 0));
+        }
+        assert_eq!(enc.frames_sent(), MAX_PADDED_FRAMES);
+        assert!(!enc.needs_send_padding());
+
+        // Frame 9+ must pass through unpadded.
+        let tail = b"raw-unpadded-tail-data";
+        let before_tail = wire.len();
+        enc.encode(tail, &mut wire);
+        assert_eq!(&wire[before_tail..], tail);
+
+        // Decode incrementally (byte-by-byte) to verify partial-frame handling.
+        let mut incremental = BytesMut::new();
+        let mut decoded = BytesMut::new();
+        for &byte in wire.iter() {
+            incremental.put_u8(byte);
+            dec.decode(&mut incremental, &mut decoded).unwrap();
+        }
+        assert_eq!(dec.frames_recv(), MAX_PADDED_FRAMES);
+        assert!(!dec.needs_recv_padding());
+
+        let mut expected = Vec::new();
+        for i in 0..MAX_PADDED_FRAMES {
+            expected.extend_from_slice(format!("frame-{i}").as_bytes());
+        }
+        expected.extend_from_slice(tail);
+        assert_eq!(decoded.as_ref(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn bidirectional_padded_stream_roundtrip_over_duplex() {
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = NaivePaddedStream::new(a, true);
+        let mut server = NaivePaddedStream::new(b, true);
+
+        let server_task = tokio::spawn(async move {
+            for i in 0..12 {
+                let msg = format!("client-to-server-{i:02}");
+                let mut buf = vec![0u8; msg.len()];
+                server.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, msg.as_bytes());
+
+                let reply = format!("server-to-client-{i:02}");
+                server.write_all(reply.as_bytes()).await.unwrap();
+                server.flush().await.unwrap();
+            }
+            assert_eq!(server.codec().frames_recv(), MAX_PADDED_FRAMES);
+            assert_eq!(server.codec().frames_sent(), MAX_PADDED_FRAMES);
+        });
+
+        for i in 0..12 {
+            let msg = format!("client-to-server-{i:02}");
+            client.write_all(msg.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+
+            let reply = format!("server-to-client-{i:02}");
+            let mut buf = vec![0u8; reply.len()];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, reply.as_bytes());
+        }
+
+        assert_eq!(client.codec().frames_sent(), MAX_PADDED_FRAMES);
+        assert_eq!(client.codec().frames_recv(), MAX_PADDED_FRAMES);
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn config_serde_camel_case() {
+        let inbound_json = r#"{
+            "tag": "naive-in",
+            "listen": "0.0.0.0",
+            "port": 443,
+            "transport": "h3",
+            "users": [{"username": "u", "password": "p"}],
+            "padding": true,
+            "extraHeaders": {"x-custom": "1"}
+        }"#;
+        let inbound: NaiveInboundConfig = serde_json::from_str(inbound_json).unwrap();
+        assert_eq!(inbound.tag, "naive-in");
+        assert_eq!(inbound.transport, NaiveTransport::H3);
+        assert_eq!(inbound.users.len(), 1);
+        assert_eq!(inbound.extra_headers.get("x-custom").map(String::as_str), Some("1"));
+
+        let outbound_json = r#"{
+            "server": "proxy.example.com",
+            "port": 8443,
+            "username": "u",
+            "password": "p",
+            "transport": "h2",
+            "padding": false,
+            "sni": "cdn.example.com",
+            "insecure": true
+        }"#;
+        let outbound: NaiveOutboundConfig = serde_json::from_str(outbound_json).unwrap();
+        assert_eq!(outbound.server, "proxy.example.com");
+        assert_eq!(outbound.port, 8443);
+        assert_eq!(outbound.transport, NaiveTransport::H2);
+        assert!(!outbound.padding);
+        assert_eq!(outbound.sni.as_deref(), Some("cdn.example.com"));
+        assert!(outbound.insecure);
+    }
+
+    #[test]
+    fn chrome_h2_profile_parameters_and_builders() {
+        assert_eq!(ChromeH2Profile::INITIAL_WINDOW_SIZE, 6_291_456);
+        assert_eq!(ChromeH2Profile::INITIAL_CONNECTION_WINDOW_SIZE, 15_663_105);
+        assert_eq!(ChromeH2Profile::MAX_HEADER_LIST_SIZE, 262_144);
+        assert!(!ChromeH2Profile::ENABLE_PUSH);
+
+        let _client_builder = ChromeH2Profile::client_builder();
+        let _server_builder = ChromeH2Profile::server_builder();
+    }
+
+    #[test]
+    fn chrome_default_connect_headers() {
+        let outbound = NaiveOutbound::new(NaiveOutboundConfig {
+            server: "proxy.example.com".into(),
+            port: 443,
+            username: "alice".into(),
+            password: "secret".into(),
+            transport: NaiveTransport::H2,
+            padding: true,
+            sni: None,
+            insecure: false,
+            extra_headers: HashMap::new(),
+        });
+
+        let req = outbound.build_connect_request("example.com:443").unwrap();
+        assert_eq!(
+            req.headers().get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some(CHROME_DEFAULT_USER_AGENT)
+        );
+        assert_eq!(
+            req.headers()
+                .get(PADDING_TYPE_REQUEST_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(PADDING_TYPE_REQUEST_VALUE)
+        );
+        let pad = req
+            .headers()
+            .get(PADDING_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("padding header present");
+        assert!(validate_padding_header(pad));
+
+        // Custom User-Agent in extra_headers overrides default Chrome UA.
+        let mut custom_headers = HashMap::new();
+        custom_headers.insert("User-Agent".into(), "CustomAgent/1.0".into());
+        let custom_outbound = NaiveOutbound::new(NaiveOutboundConfig {
+            server: "proxy.example.com".into(),
+            port: 443,
+            username: String::new(),
+            password: String::new(),
+            transport: NaiveTransport::H2,
+            padding: false,
+            sni: None,
+            insecure: false,
+            extra_headers: custom_headers,
+        });
+        let custom_req = custom_outbound
+            .build_connect_request("example.com:443")
+            .unwrap();
+        assert_eq!(
+            custom_req
+                .headers()
+                .get(USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("CustomAgent/1.0")
+        );
+        assert!(custom_req.headers().get(PADDING_HEADER).is_none());
+    }
+
+    #[test]
+    fn chrome_h3_transport_config_constructs() {
+        let cfg = chrome_h3_transport_config();
+        let debug = format!("{cfg:?}");
+        assert!(!debug.is_empty());
+        assert_eq!(
+            xcommon::quic_fingerprint::QUIC_CHROME.initial_max_data,
+            15_728_640
+        );
+        assert_eq!(
+            xcommon::quic_fingerprint::QUIC_CHROME.initial_max_stream_data_bidi_local,
+            6_291_456
+        );
+    }
+}

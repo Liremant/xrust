@@ -480,24 +480,31 @@ impl Session {
             || self.send_counter >= REKEY_AFTER_MESSAGES
     }
 
-    /// Encrypts an IP packet (or empty keepalive) into a WireGuard Type 4 message.
-    /// `reserved` is written into wire bytes 1..4.
-    /// `mtu` caps the padded size like wireguard-go `calculatePaddingSize` (0 = no cap).
-    pub fn seal(&mut self, ip_packet: &[u8], reserved: [u8; 3], mtu: usize) -> Result<Vec<u8>> {
-        let now = Instant::now();
+    /// Encrypts an IP packet (or empty keepalive) into `out` as a WireGuard Type 4 message,
+    /// reusing `out`'s allocation and avoiding an `Instant::now()` syscall.
+    pub fn seal_into(
+        &mut self,
+        ip_packet: &[u8],
+        reserved: [u8; 3],
+        mtu: usize,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         ensure!(!self.is_expired(now), "WireGuard session expired");
         let counter = self.send_counter;
         self.send_counter += 1;
 
         // WireGuard pads non-empty IP packets to a multiple of 16 bytes.
         let padded_len = padded_size(ip_packet.len(), mtu);
-        let mut out = vec![0u8; TRANSPORT_HEADER_LEN + padded_len + AEAD_TAG_LEN];
-        out[0] = MSG_TRANSPORT_DATA;
-        out[1..4].copy_from_slice(&reserved);
-        out[4..8].copy_from_slice(&self.remote_index.to_le_bytes());
-        out[8..16].copy_from_slice(&counter.to_le_bytes());
-        out[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_packet.len()]
-            .copy_from_slice(ip_packet);
+        let total_len = TRANSPORT_HEADER_LEN + padded_len + AEAD_TAG_LEN;
+        out.clear();
+        out.reserve(total_len);
+        out.push(MSG_TRANSPORT_DATA);
+        out.extend_from_slice(&reserved);
+        out.extend_from_slice(&self.remote_index.to_le_bytes());
+        out.extend_from_slice(&counter.to_le_bytes());
+        out.extend_from_slice(ip_packet);
+        out.resize(TRANSPORT_HEADER_LEN + padded_len, 0);
 
         let tag = self
             .send_key
@@ -507,14 +514,26 @@ impl Session {
                 &mut out[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + padded_len],
             )
             .map_err(|_| anyhow::anyhow!("transport AEAD seal failed"))?;
-        out[TRANSPORT_HEADER_LEN + padded_len..].copy_from_slice(tag.as_ref());
+        out.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
+    /// Encrypts an IP packet (or empty keepalive) into a WireGuard Type 4 message.
+    /// `reserved` is written into wire bytes 1..4.
+    /// `mtu` caps the padded size like wireguard-go `calculatePaddingSize` (0 = no cap).
+    pub fn seal(&mut self, ip_packet: &[u8], reserved: [u8; 3], mtu: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.seal_into(ip_packet, reserved, mtu, Instant::now(), &mut out)?;
         Ok(out)
     }
 
-    /// Decrypts a WireGuard Type 4 message and strips WireGuard padding using the IP length.
+    /// Decrypts a WireGuard Type 4 message in place and strips WireGuard padding using the IP length.
     /// Returns `Ok(None)` for a valid keepalive (empty payload).
-    pub fn open(&mut self, msg: &[u8]) -> Result<Option<Vec<u8>>> {
-        let now = Instant::now();
+    pub fn open_in_place<'a>(
+        &mut self,
+        msg: &'a mut [u8],
+        now: Instant,
+    ) -> Result<Option<&'a [u8]>> {
         ensure!(!self.is_expired(now), "WireGuard session expired");
         ensure!(
             msg.len() >= TRANSPORT_HEADER_LEN + AEAD_TAG_LEN,
@@ -526,10 +545,9 @@ impl Session {
             self.replay.would_accept(counter),
             "replayed transport packet"
         );
-        let mut buf = msg[TRANSPORT_HEADER_LEN..].to_vec();
         let plain = self
             .recv_key
-            .open_in_place(make_nonce(counter), Aad::empty(), &mut buf)
+            .open_in_place(make_nonce(counter), Aad::empty(), &mut msg[TRANSPORT_HEADER_LEN..])
             .map_err(|_| anyhow::anyhow!("transport AEAD authentication failed"))?;
         let plain_len = plain.len();
         // Check replay window ONLY after authentication succeeds (RFC 6479 / WG spec).
@@ -541,19 +559,27 @@ impl Session {
         if plain_len == 0 {
             return Ok(None);
         }
-        buf.truncate(plain_len);
         // Strip WireGuard 16-byte padding using IPv4/IPv6 header length.
-        let ip_len = match buf[0] >> 4 {
-            4 if buf.len() >= 20 => usize::from(u16::from_be_bytes([buf[2], buf[3]])),
-            6 if buf.len() >= 40 => 40 + usize::from(u16::from_be_bytes([buf[4], buf[5]])),
+        let ip_len = match plain[0] >> 4 {
+            4 if plain_len >= 20 => usize::from(u16::from_be_bytes([plain[2], plain[3]])),
+            6 if plain_len >= 40 => 40 + usize::from(u16::from_be_bytes([plain[4], plain[5]])),
             _ => bail!("invalid IP version in WireGuard transport payload"),
         };
         ensure!(
-            ip_len <= buf.len() && ip_len >= 20,
+            ip_len <= plain_len && ip_len >= 20,
             "truncated IP packet in WireGuard transport payload"
         );
-        buf.truncate(ip_len);
-        Ok(Some(buf))
+        Ok(Some(&plain[..ip_len]))
+    }
+
+    /// Decrypts a WireGuard Type 4 message and strips WireGuard padding using the IP length.
+    /// Returns `Ok(None)` for a valid keepalive (empty payload).
+    pub fn open(&mut self, msg: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut buf = msg.to_vec();
+        let Some(plain) = self.open_in_place(&mut buf, Instant::now())? else {
+            return Ok(None);
+        };
+        Ok(Some(plain.to_vec()))
     }
 }
 
@@ -692,7 +718,10 @@ impl PeerCrypto {
     }
 
     pub fn has_active_session(&self) -> bool {
-        let now = Instant::now();
+        self.has_active_session_at(Instant::now())
+    }
+
+    pub fn has_active_session_at(&self, now: Instant) -> bool {
         self.current.as_ref().is_some_and(|s| !s.is_expired(now))
     }
 
@@ -940,24 +969,39 @@ impl PeerCrypto {
         Ok((resp, local_index))
     }
 
-    /// Encrypts an IP packet (or empty keepalive) using the current session.
-    pub fn seal_transport(&mut self, ip_packet: &[u8]) -> Result<Vec<u8>> {
+    /// Encrypts an IP packet (or empty keepalive) into `out` using the current session.
+    pub fn seal_transport_into(
+        &mut self,
+        ip_packet: &[u8],
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let session = self
             .current
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("no active WireGuard session"))?;
-        let pkt = session.seal(ip_packet, self.reserved, self.mtu)?;
-        let now = Instant::now();
+        session.seal_into(ip_packet, self.reserved, self.mtu, now, out)?;
         self.last_tx = Some(now);
         if !ip_packet.is_empty() {
             self.last_data = Some(now);
         }
-        Ok(pkt)
+        Ok(())
     }
 
-    /// Decrypts a Type 4 transport packet matching `receiver_index`.
+    /// Encrypts an IP packet (or empty keepalive) using the current session.
+    pub fn seal_transport(&mut self, ip_packet: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.seal_transport_into(ip_packet, Instant::now(), &mut out)?;
+        Ok(out)
+    }
+
+    /// Decrypts a Type 4 transport packet in place, matching `receiver_index`.
     /// Promotes `next` -> `current` when the first transport packet arrives on a responder session.
-    pub fn open_transport(&mut self, raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn open_transport_in_place<'a>(
+        &mut self,
+        raw: &'a mut [u8],
+        now: Instant,
+    ) -> Result<Option<&'a [u8]>> {
         ensure!(
             raw.len() >= TRANSPORT_HEADER_LEN + AEAD_TAG_LEN && raw[0] == MSG_TRANSPORT_DATA,
             "invalid transport packet"
@@ -968,14 +1012,14 @@ impl PeerCrypto {
             .as_ref()
             .is_some_and(|s| s.local_index == receiver_index)
         {
-            self.current.as_mut().unwrap().open(raw)?
+            self.current.as_mut().unwrap().open_in_place(raw, now)?
         } else if self
             .next
             .as_ref()
             .is_some_and(|s| s.local_index == receiver_index)
         {
             let mut next = self.next.take().unwrap();
-            match next.open(raw) {
+            match next.open_in_place(raw, now) {
                 Ok(pkt) => {
                     self.previous = self.current.take();
                     self.current = Some(next);
@@ -991,18 +1035,27 @@ impl PeerCrypto {
             .as_ref()
             .is_some_and(|s| s.local_index == receiver_index)
         {
-            self.previous.as_mut().unwrap().open(raw)?
+            self.previous.as_mut().unwrap().open_in_place(raw, now)?
         } else {
             bail!("unknown WireGuard receiver_index {receiver_index}");
         };
         // Only data packets arm the passive keepalive; empty keepalives must not
         // (otherwise two idle peers ping-pong keepalives forever).
         if res.is_some() {
-            let now = Instant::now();
             self.last_rx = Some(now);
             self.last_data = Some(now);
         }
         Ok(res)
+    }
+
+    /// Decrypts a Type 4 transport packet matching `receiver_index`.
+    /// Promotes `next` -> `current` when the first transport packet arrives on a responder session.
+    pub fn open_transport(&mut self, raw: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut buf = raw.to_vec();
+        let Some(pkt) = self.open_transport_in_place(&mut buf, Instant::now())? else {
+            return Ok(None);
+        };
+        Ok(Some(pkt.to_vec()))
     }
 
     /// Checks whether a passive or persistent keepalive should be sent now.

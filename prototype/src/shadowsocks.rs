@@ -1796,21 +1796,22 @@ async fn decrypt_tcp(
 ) -> Result<()> {
     let mut length = first_length.as_slice().try_into().map(u16::from_be_bytes)?;
     let mut sequence = 1;
-    let mut data = Vec::with_capacity(MAX_CHUNK + TAG_SIZE);
+    let mut data = vec![0u8; MAX_CHUNK + TAG_SIZE];
     loop {
-        ensure!(
-            usize::from(length) <= MAX_CHUNK,
-            "oversize Shadowsocks TCP chunk"
-        );
-        data.resize(usize::from(length) + TAG_SIZE, 0);
-        reader.read_exact(&mut data).await?;
-        let size = open(&key, sequence, &mut data)?;
-        writer.write_all(&data[..size]).await?;
+        let payload_len = usize::from(length);
+        ensure!(payload_len <= MAX_CHUNK, "oversize Shadowsocks TCP chunk");
+        let frame = &mut data[..payload_len + TAG_SIZE];
+        reader.read_exact(frame).await?;
+        let size = open(&key, sequence, frame)?;
+        writer.write_all(&frame[..size]).await?;
         let mut next = [0; 2 + TAG_SIZE];
-        if reader.read(&mut next[..1]).await? == 0 {
+        let n = reader.read(&mut next).await?;
+        if n == 0 {
             break;
         }
-        reader.read_exact(&mut next[1..]).await?;
+        if n < next.len() {
+            reader.read_exact(&mut next[n..]).await?;
+        }
         open(&key, sequence + 1, &mut next)?;
         length = u16::from_be_bytes([next[0], next[1]]);
         sequence += 2;
@@ -1819,21 +1820,32 @@ async fn decrypt_tcp(
     Ok(())
 }
 
+struct PooledRelayBuf(Vec<u8>);
+
+impl Drop for PooledRelayBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        half_close::give_buffer(buf);
+    }
+}
+
 async fn encrypt_tcp(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     client: &Client,
     salts: &Mutex<Salts>,
 ) -> Result<()> {
-    let mut payload = vec![0; BATCH];
-    let mut size = reader.read(&mut payload).await?;
+    const WIRE_CAP: usize = SALT_SIZE + BATCH + 4 * (2 + 2 * TAG_SIZE);
+    let mut payload = PooledRelayBuf(half_close::take_buffer());
+    let mut size = reader.read(&mut payload.0[..BATCH]).await?;
     if size != 0 {
         let salt = response_salt(client, salts)?;
         let key = session_key(client, &salt);
         let mut sequence = 0;
-        let mut wire = salt.to_vec();
+        let mut wire = Vec::with_capacity(WIRE_CAP);
+        wire.extend_from_slice(&salt);
         while size != 0 {
-            for chunk in payload[..size].chunks(MAX_CHUNK) {
+            for chunk in payload.0[..size].chunks(MAX_CHUNK) {
                 append_sealed(
                     &key,
                     sequence,
@@ -1845,7 +1857,7 @@ async fn encrypt_tcp(
             }
             writer.write_all(&wire).await?;
             wire.clear();
-            size = reader.read(&mut payload).await?;
+            size = reader.read(&mut payload.0[..BATCH]).await?;
         }
     }
     writer.shutdown().await?;

@@ -803,6 +803,12 @@ struct Brutal {
 }
 
 impl Brutal {
+    /// Returns true when Brutal's own rate target is active and `self.bbr` is unused.
+    #[inline]
+    fn is_brutal_active(&self) -> bool {
+        self.rate.load(Relaxed) != 0 && !self.rtt.is_zero()
+    }
+
     /// Bytes sent in one round trip at the compensated rate, if Brutal is on.
     fn per_round_trip(&self) -> Option<u64> {
         let rate = self.rate.load(Relaxed);
@@ -819,24 +825,34 @@ impl Brutal {
 
 impl Controller for Brutal {
     fn on_sent(&mut self, now: Instant, bytes: u64, last: u64) {
-        self.bbr.on_sent(now, bytes, last);
+        if !self.is_brutal_active() {
+            self.bbr.on_sent(now, bytes, last);
+        }
     }
 
     fn on_packet_sent(&mut self, now: Instant, number: u64, bytes: u64, in_flight_before: u64) {
-        self.bbr
-            .on_packet_sent(now, number, bytes, in_flight_before);
+        if !self.is_brutal_active() {
+            self.bbr
+                .on_packet_sent(now, number, bytes, in_flight_before);
+        }
     }
 
     fn on_packet_acked(&mut self, number: u64, bytes: u64) {
-        self.bbr.on_packet_acked(number, bytes);
+        if !self.is_brutal_active() {
+            self.bbr.on_packet_acked(number, bytes);
+        }
     }
 
     fn on_packet_lost(&mut self, number: u64, bytes: u64) {
-        self.bbr.on_packet_lost(number, bytes);
+        if !self.is_brutal_active() {
+            self.bbr.on_packet_lost(number, bytes);
+        }
     }
 
     fn on_event_end(&mut self, now: Instant, in_flight: u64, rtt: &quinn_proto::RttEstimator) {
-        self.bbr.on_event_end(now, in_flight, rtt);
+        if !self.is_brutal_active() {
+            self.bbr.on_event_end(now, in_flight, rtt);
+        }
     }
 
     fn on_ack(
@@ -849,7 +865,9 @@ impl Controller for Brutal {
     ) {
         self.rtt = rtt.get();
         self.losses.add(now, 1, 0);
-        self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+        if !self.is_brutal_active() {
+            self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+        }
     }
 
     fn on_end_acks(
@@ -859,12 +877,16 @@ impl Controller for Brutal {
         app_limited: bool,
         largest: Option<u64>,
     ) {
-        self.bbr.on_end_acks(now, in_flight, app_limited, largest);
+        if !self.is_brutal_active() {
+            self.bbr.on_end_acks(now, in_flight, app_limited, largest);
+        }
     }
 
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
         self.losses.add(now, 0, lost.div_ceil(self.mtu.max(1)));
-        self.bbr.on_congestion_event(now, sent, persistent, lost);
+        if !self.is_brutal_active() {
+            self.bbr.on_congestion_event(now, sent, persistent, lost);
+        }
     }
 
     fn on_mtu_update(&mut self, mtu: u16) {

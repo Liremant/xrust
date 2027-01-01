@@ -1,18 +1,22 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::api_clash::{ClashApiState, ConnectionMetadata};
 use crate::egress::Egress;
 use crate::go_router::GoRouter;
-use crate::routing::{Router, Target};
+use crate::routing::{Host, Router, Target};
 use crate::sniff::{Detected, Sniffing};
 use crate::vision;
+
+static CLASH_API: RwLock<Option<Arc<ClashApiState>>> = RwLock::new(None);
 
 pub trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any> Tunnel for T {}
@@ -34,6 +38,22 @@ pub struct Flow<'a> {
 }
 
 impl Backend {
+    /// Attaches a live [`ClashApiState`] for connection tracking and dynamic proxy selection.
+    pub fn with_clash_api(self, clash_api: Arc<ClashApiState>) -> Self {
+        self.set_clash_api(Some(clash_api));
+        self
+    }
+
+    /// Sets or clears the live [`ClashApiState`] without changing the `Backend` enum layout.
+    pub fn set_clash_api(&self, clash_api: Option<Arc<ClashApiState>>) {
+        *CLASH_API.write().unwrap_or_else(|e| e.into_inner()) = clash_api;
+    }
+
+    /// Returns the currently attached [`ClashApiState`], if any.
+    pub fn clash_api(&self) -> Option<Arc<ClashApiState>> {
+        CLASH_API.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub async fn open_tcp(
         &self,
         flow: Flow<'_>,
@@ -48,12 +68,35 @@ impl Backend {
         // a blackholed server fails over quickly instead of stalling the whole 16 s budget.
         const BALANCER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
         const MAX_BALANCER_RETRIES: usize = 2;
+        let clash_api = self.clash_api();
         timeout(CONNECT, async {
             match self {
                 Self::Native(router) => {
-                    let route = router
+                    let mut route = router
                         .route(target, "tcp", flow, sniffing, detected)
                         .await?;
+                    if let Some(clash) = &clash_api {
+                        let override_tag = route
+                            .balancer
+                            .as_deref()
+                            .and_then(|b| clash.selected_proxy(b))
+                            .or_else(|| clash.selected_proxy(&route.tag));
+                        if let Some(selected) = override_tag
+                            && selected != route.tag
+                            && let Some(egress) = router.egress(&selected)
+                        {
+                            let addresses = match egress.as_ref() {
+                                Egress::Direct(direct) if direct.dialer_proxy().is_none() => {
+                                    direct.addresses(router, &route.target, true).await?
+                                }
+                                _ => Vec::new(),
+                            };
+                            route.tag = selected;
+                            route.egress = egress;
+                            route.addresses = addresses;
+                            route.balancer = None;
+                        }
+                    }
                     let mut tried = vec![route.tag.clone()];
                     let has_alt = route
                         .balancer
@@ -95,6 +138,13 @@ impl Backend {
                                 &route.tag,
                                 &route.egress,
                                 started.elapsed(),
+                            );
+                            let stream = wrap_clash_tracked(
+                                stream,
+                                clash_api.as_ref(),
+                                flow,
+                                &route.target,
+                                Some(&route.tag),
                             );
                             Ok((stream, Some(route.tag)))
                         }
@@ -153,6 +203,13 @@ impl Backend {
                                                 &alt_egress,
                                                 attempt_started.elapsed(),
                                             );
+                                            let stream = wrap_clash_tracked(
+                                                stream,
+                                                clash_api.as_ref(),
+                                                flow,
+                                                &route.target,
+                                                Some(&alt_tag),
+                                            );
                                             return Ok((stream, Some(alt_tag)));
                                         }
                                         Err(_) => {
@@ -171,7 +228,9 @@ impl Backend {
                         .await?;
                     // Xray sends its response after it receives origin data. Expose the
                     // writer immediately and strip the header in the independent reader.
-                    Ok((Box::new(RelayTcp::new(stream)) as Box<dyn Tunnel>, None))
+                    let stream: Box<dyn Tunnel> = Box::new(RelayTcp::new(stream));
+                    let stream = wrap_clash_tracked(stream, clash_api.as_ref(), flow, target, None);
+                    Ok((stream, None))
                 }
             }
         })
@@ -183,6 +242,111 @@ impl Backend {
             Self::Go(router) => Some(router),
             Self::Native(_) => None,
         }
+    }
+}
+
+fn wrap_clash_tracked(
+    inner: Box<dyn Tunnel>,
+    clash_api: Option<&Arc<ClashApiState>>,
+    flow: Flow<'_>,
+    target: &Target,
+    outbound_tag: Option<&str>,
+) -> Box<dyn Tunnel> {
+    let Some(clash) = clash_api else {
+        return inner;
+    };
+    let (host, destination_ip) = match &target.host {
+        Host::Ip(ip) => (String::new(), ip.to_string()),
+        Host::Name(name) => (name.clone(), String::new()),
+    };
+    let metadata = ConnectionMetadata {
+        network: "tcp".to_owned(),
+        kind: flow.inbound.to_owned(),
+        source_ip: flow.peer.ip().to_string(),
+        destination_ip,
+        source_port: flow.peer.port().to_string(),
+        destination_port: target.port.to_string(),
+        host,
+        dns_mode: "normal".to_owned(),
+    };
+    let chains = outbound_tag
+        .map(|t| vec![t.to_owned()])
+        .unwrap_or_default();
+    let (conn_id, cancel) = clash.track_connection(metadata, chains, "MATCH", "");
+    Box::new(ClashTrackedTunnel {
+        inner,
+        clash: clash.clone(),
+        conn_id,
+        cancel,
+    })
+}
+
+/// RAII tunnel wrapper that registers a live connection with [`ClashApiState`],
+/// untracks it on drop, and aborts I/O when cancelled via `DELETE /connections/:id`.
+struct ClashTrackedTunnel {
+    inner: Box<dyn Tunnel>,
+    clash: Arc<ClashApiState>,
+    conn_id: String,
+    cancel: CancellationToken,
+}
+
+impl Drop for ClashTrackedTunnel {
+    fn drop(&mut self) {
+        self.clash.untrack_connection(&self.conn_id);
+    }
+}
+
+impl AsyncRead for ClashTrackedTunnel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.cancel.is_cancelled() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by Clash API",
+            )));
+        }
+        let before = buf.filled().len();
+        let res = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let read = buf.filled().len().saturating_sub(before) as u64;
+            if read > 0 {
+                self.clash.record_traffic(0, read);
+            }
+        }
+        res
+    }
+}
+
+impl AsyncWrite for ClashTrackedTunnel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.cancel.is_cancelled() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by Clash API",
+            )));
+        }
+        let res = Pin::new(&mut *self.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(written)) = &res
+            && *written > 0
+        {
+            self.clash.record_traffic(*written as u64, 0);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
 
@@ -265,6 +429,17 @@ pub async fn dial_with_source(
         Egress::Shadowsocks(remote) => Box::new(remote.connect(router, target).await?),
         Egress::Hysteria(server) => Box::new(server.tcp(router, target).await?),
         Egress::WireGuard(wg) => Box::new(wg.open_tcp(router, target).await?),
+        Egress::AnyTls(proxy) => proxy.connect(target).await?,
+        Egress::Tuic(proxy) => Box::new(proxy.tcp(router, target).await?),
+        Egress::ShadowQuic(proxy) => Box::new(proxy.tcp(router, target).await?),
+        Egress::ShadowTls(proxy) => Box::new(proxy.connect().await?),
+        Egress::Mieru(proxy) => {
+            let sess = proxy.connect_tcp().await?;
+            Box::new(sess.open_stream(target).await?)
+        }
+        Egress::Naive(_proxy) => {
+            anyhow::bail!("naive outbound requires TLS transport wrapper")
+        }
         Egress::ReversePortal(portal) => {
             if portal.is_bridge_target(target) {
                 portal.accept_bridge().await?

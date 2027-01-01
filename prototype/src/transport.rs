@@ -204,17 +204,15 @@ impl Pool {
                 && entry.requests_left.load(Relaxed) > 0
                 && entry.until.is_none_or(|until| now < until)
         });
-        let open: Vec<&Arc<Pooled>> = if entries.len() < shared.connections {
-            Vec::new()
-        } else {
-            entries
-                .iter()
-                .filter(|entry| {
-                    shared.concurrency == 0 || entry.tunnels.load(Relaxed) < shared.concurrency
-                })
-                .collect()
+        let is_open = |entry: &&Arc<Pooled>| {
+            shared.concurrency == 0 || entry.tunnels.load(Relaxed) < shared.concurrency
         };
-        let entry = if open.is_empty() {
+        let open_count = if entries.len() < shared.connections {
+            0
+        } else {
+            entries.iter().filter(is_open).count()
+        };
+        let entry = if open_count == 0 {
             let drawn = |range: xhttp_config::Range| range.random() as i64;
             let reuses = drawn(shared.xmux.c_max_reuse_times);
             let requests = drawn(shared.xmux.h_max_request_times);
@@ -230,7 +228,13 @@ impl Pool {
             entries.push(entry.clone());
             entry
         } else {
-            let entry = open[pick(open.len())].clone();
+            let idx = pick(open_count);
+            let entry = entries
+                .iter()
+                .filter(is_open)
+                .nth(idx)
+                .expect("open_count > 0")
+                .clone();
             if entry.uses_left.load(Relaxed) > 0 {
                 entry.uses_left.fetch_sub(1, Relaxed);
             }

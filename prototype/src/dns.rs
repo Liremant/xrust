@@ -20,6 +20,7 @@ use tokio::time::timeout;
 use crate::geodata::Geodata;
 use crate::routing::Domains;
 use crate::tls_stream::TlsStream;
+use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 
 const CACHE_LIMIT: usize = 4096;
 const CACHE_SHARDS: usize = 16;
@@ -715,8 +716,8 @@ struct Server {
     query_strategy: Option<Strategy>,
     disable_cache: bool,
     timeout: Duration,
-    expect_ips: Vec<IpNet>,
-    unexpected_ips: Vec<IpNet>,
+    expect_ips: IpRangeSet,
+    unexpected_ips: IpRangeSet,
     /// `"*"` in expectIPs / unexpectedIPs: filter only reorders, never drops the answer.
     expect_prior: bool,
     unexpected_prior: bool,
@@ -815,24 +816,49 @@ fn parse_client_subnet(text: &str) -> Result<Option<ClientSubnet>> {
     Ok(Some(ClientSubnet::new(ip, prefix, 0)))
 }
 
-fn compile_ip_nets(items: &[String], geodata: &mut Geodata) -> Result<Vec<IpNet>> {
-    let mut nets = Vec::new();
+fn compile_ip_nets(items: &[String], geodata: &mut Geodata) -> Result<IpRangeSet> {
+    let mut builder = IpRangeSetBuilder::default();
     for item in items {
         if item == "*" {
             // Xray "priority" mode, handled by the caller.
             continue;
         }
         if let Some((group, _)) = geodata.cidrs(item)? {
-            nets.extend(group);
+            for net in group {
+                builder.add(net);
+            }
         } else if let Ok(net) = item.parse::<IpNet>() {
-            nets.push(net);
+            builder.add(net);
         } else if let Ok(ip) = item.parse::<IpAddr>() {
-            nets.push(IpNet::from(ip));
+            builder.add(IpNet::from(ip));
         } else {
             bail!("invalid DNS IP matcher: {item}");
         }
     }
-    Ok(nets)
+    Ok(builder.build())
+}
+
+fn dedup_ips(ips: &mut Vec<IpAddr>) {
+    let mut write = 0;
+    for read in 0..ips.len() {
+        let ip = ips[read];
+        if !ips[..write].contains(&ip) {
+            ips[write] = ip;
+            write += 1;
+            if write == MAX_ANSWER_IPS {
+                break;
+            }
+        }
+    }
+    ips.truncate(write);
+}
+
+fn resolve_query_name<'a>(cell: &'a std::sync::OnceLock<Name>, name: &str) -> Result<&'a Name> {
+    if let Some(q) = cell.get() {
+        return Ok(q);
+    }
+    let built = Name::from_ascii(format!("{name}."))?;
+    Ok(cell.get_or_init(|| built))
 }
 
 impl Resolver {
@@ -971,8 +997,8 @@ impl Resolver {
                 query_strategy: None,
                 disable_cache: false,
                 timeout: QUERY_TIMEOUT,
-                expect_ips: Vec::new(),
-                unexpected_ips: Vec::new(),
+                expect_ips: IpRangeSet::default(),
+                unexpected_ips: IpRangeSet::default(),
                 expect_prior: false,
                 unexpected_prior: false,
                 client_subnet: default_subnet,
@@ -1090,7 +1116,11 @@ impl Resolver {
             let mut matched_any = false;
             let mut ips: Vec<IpAddr> = Vec::new();
             let mut alias: Option<&String> = None;
-            for rule in self.hosts.iter().filter(|rule| rule.matcher.matches(&name)) {
+            for rule in self
+                .hosts
+                .iter()
+                .filter(|rule| rule.matcher.matches_normalized(&name))
+            {
                 matched_any = true;
                 match &rule.target {
                     HostTarget::Rcode(code) => {
@@ -1106,8 +1136,7 @@ impl Resolver {
                 break;
             }
             if !ips.is_empty() {
-                let mut seen = std::collections::HashSet::new();
-                ips.retain(|ip| seen.insert(*ip));
+                dedup_ips(&mut ips);
                 let matched: Vec<IpAddr> = ips
                     .into_iter()
                     .filter(|ip| (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
@@ -1138,16 +1167,14 @@ impl Resolver {
                 stale_ips = Some(answer.ips);
             }
         }
-        let query = Name::from_ascii(format!("{name}."))?;
+        let query = std::sync::OnceLock::new();
         let priority = |server: &&Server| {
-            server.domains.matches(name)
+            server.domains.matches_normalized(name)
                 || matches!(server.address, ServerAddress::System) && is_local_name(name)
         };
         let order = self.order(priority);
         let finalize = |mut ips: Vec<IpAddr>, ttl: u32, disable_cache: bool| -> Arc<[IpAddr]> {
-            let mut seen = std::collections::HashSet::new();
-            ips.retain(|ip| seen.insert(*ip));
-            ips.truncate(MAX_ANSWER_IPS);
+            dedup_ips(&mut ips);
             let ips: Arc<[IpAddr]> = ips.into();
             if let Some(cache) = cache
                 && !disable_cache
@@ -1221,7 +1248,7 @@ impl Resolver {
         &self,
         server: &Server,
         name: &str,
-        query: &Name,
+        query: &std::sync::OnceLock<Name>,
         v4: bool,
         v6: bool,
         fake: bool,
@@ -1294,9 +1321,10 @@ impl Resolver {
                     ),
                     _ => return Ok(None),
                 };
+                let query_name = resolve_query_name(query, name)?;
                 let (ips, ttl, complete) = resolve_records(
                     transport,
-                    query,
+                    query_name,
                     QueryOptions {
                         v4: sv4,
                         v6: sv6,
@@ -1315,7 +1343,7 @@ impl Resolver {
             let kept: Vec<IpAddr> = ips
                 .iter()
                 .copied()
-                .filter(|ip| server.expect_ips.iter().any(|net| net.contains(ip)))
+                .filter(|ip| server.expect_ips.contains(ip.to_canonical()))
                 .collect();
             if !server.expect_prior || !kept.is_empty() {
                 ips = kept;
@@ -1325,7 +1353,7 @@ impl Resolver {
             let kept: Vec<IpAddr> = ips
                 .iter()
                 .copied()
-                .filter(|ip| !server.unexpected_ips.iter().any(|net| net.contains(ip)))
+                .filter(|ip| !server.unexpected_ips.contains(ip.to_canonical()))
                 .collect();
             if !server.unexpected_prior || !kept.is_empty() {
                 ips = kept;
@@ -1418,14 +1446,18 @@ impl Resolver {
     /// Xray's order: the servers matching the domain, then the rest where
     /// falling back is allowed; the first server if that leaves none.
     fn order(&self, matches: impl Fn(&&Server) -> bool) -> Vec<&Server> {
-        let mut order: Vec<&Server> = self.servers.iter().filter(&matches).collect();
         let (always, after_match) = self.fallback;
+        let mut order = Vec::with_capacity(self.servers.len());
+        let mut fallback = Vec::new();
+        for server in &self.servers {
+            if matches(&server) {
+                order.push(server);
+            } else if always && !server.skip_fallback {
+                fallback.push(server);
+            }
+        }
         if always && (after_match || order.is_empty()) {
-            order.extend(
-                self.servers
-                    .iter()
-                    .filter(|server| !matches(server) && !server.skip_fallback),
-            );
+            order.extend(fallback);
         }
         if order.is_empty() {
             order.extend(self.servers.first());
@@ -3051,7 +3083,7 @@ mod doq_tests {
         assert!(resolver.servers[1].disable_cache);
         assert_eq!(resolver.servers[1].tag, "doq-local");
         assert!(resolver.servers[1].client_subnet.is_some());
-        assert_eq!(resolver.servers[1].expect_ips.len(), 1);
+        assert!(!resolver.servers[1].expect_ips.is_empty());
         Ok(())
     }
 
@@ -3705,7 +3737,7 @@ mod audit_fix_tests {
         ]}))?;
         let server = &resolver.servers[0];
         assert!(server.expect_prior && server.unexpected_prior);
-        assert_eq!(server.expect_ips.len(), 1);
+        assert!(!server.expect_ips.is_empty());
         Ok(())
     }
 

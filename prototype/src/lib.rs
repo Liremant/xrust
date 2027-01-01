@@ -1,6 +1,8 @@
 pub mod abi;
 pub mod address;
+pub mod anytls;
 mod api;
+pub mod api_clash;
 mod backend;
 mod balancer;
 mod bbr;
@@ -18,6 +20,7 @@ mod config;
 mod dns;
 mod dokodemo;
 mod domain_trie;
+pub mod ech_server;
 mod egress;
 pub mod embed;
 mod fakedns;
@@ -37,14 +40,19 @@ mod httpupgrade;
 mod hysteria;
 mod hysteria_out;
 mod inbound_pipeline;
+pub mod io_uring_copy;
 mod log;
 mod masquerade;
 pub mod metrics;
+pub mod mieru;
 mod mimic;
 mod mux;
+pub mod naive;
 mod net_monitor;
 #[cfg(test)]
 mod panel_compat_tests;
+pub mod process_match;
+pub mod proxy_groups;
 mod proxy_protocol;
 mod quic;
 #[cfg(test)]
@@ -53,18 +61,24 @@ mod reload;
 mod retired;
 mod reverse;
 mod routing;
+pub mod shadowquic;
 mod shadowsocks;
+pub mod shadowtls;
 mod shaper;
 pub mod shaper_sync;
 mod smux;
 mod sniff;
 mod splice;
+pub mod srs;
 mod ss2022;
 mod state;
 mod tblocker;
 mod tls_stream;
+pub mod tproxy;
 mod transport;
+pub mod tuic;
 mod tun;
+pub mod tun_auto_route;
 mod udp;
 mod udpmask;
 mod version;
@@ -541,25 +555,330 @@ pub async fn run_cli() -> Result<()> {
         config.state.stats.shaper.clone(),
         shutdown_rx.clone(),
     ));
-    let api_socket = remnanode_api_socket(
-        config.api_socket.take(),
-        std::env::var("XTLS_API_SOCKET_PATH").ok(),
-    );
-    if let Some(name) = api_socket {
-        services.spawn(api::serve_with_reloader(
-            name,
-            config.state.clone(),
-            config.backend.clone(),
-            Some(reloader.clone()),
+    if config.api_mode.enable_xray_grpc() {
+        let api_socket = remnanode_api_socket(
+            config.api_socket.take(),
+            std::env::var("XTLS_API_SOCKET_PATH").ok(),
+        );
+        if let Some(name) = api_socket {
+            services.spawn(api::serve_with_reloader(
+                name,
+                config.state.clone(),
+                config.backend.clone(),
+                Some(reloader.clone()),
+            ));
+        }
+        if let Some(address) = config.api_tcp {
+            services.spawn(api::serve_tcp_with_reloader(
+                address,
+                config.state.clone(),
+                config.backend.clone(),
+                Some(reloader.clone()),
+            ));
+        }
+    }
+    if config.api_mode.enable_clash_rest() {
+        let clash_cfg = config.clash_api.clone().unwrap_or_default();
+        let clash_state = Arc::new(api_clash::ClashApiState::new(Some(
+            config.state.stats.metrics.clone(),
+        )));
+        config.backend.set_clash_api(Some(clash_state.clone()));
+        services.spawn(api_clash::serve(
+            clash_cfg,
+            clash_state,
+            shutdown_rx.clone(),
         ));
     }
-    if let Some(address) = config.api_tcp {
-        services.spawn(api::serve_tcp_with_reloader(
-            address,
-            config.state.clone(),
+    let mut extra_quic_endpoints = Vec::new();
+    for inbound in std::mem::take(&mut config.tuic) {
+        let inbound = Arc::new(inbound);
+        let mut endpoints = Vec::with_capacity(inbound.addresses.len());
+        for &addr in &inbound.addresses {
+            endpoints.push(inbound.bind_endpoint(addr)?);
+        }
+        let handles = inbound.start_bound(
+            &endpoints,
             config.backend.clone(),
-            Some(reloader.clone()),
-        ));
+            config.state.stats.clone(),
+            shutdown_rx.clone(),
+        );
+        extra_quic_endpoints.extend(endpoints);
+        for handle in handles {
+            services.spawn(async move { handle.await? });
+        }
+    }
+    for inbound in std::mem::take(&mut config.shadowquic) {
+        let inbound = Arc::new(inbound);
+        let mut endpoints = Vec::with_capacity(inbound.addresses.len());
+        for &addr in &inbound.addresses {
+            endpoints.push(inbound.bind_endpoint(addr)?);
+        }
+        let handles = inbound.start_bound(
+            &endpoints,
+            config.backend.clone(),
+            config.state.stats.clone(),
+            shutdown_rx.clone(),
+        );
+        extra_quic_endpoints.extend(endpoints);
+        for handle in handles {
+            services.spawn(async move { handle.await? });
+        }
+    }
+    for inbound_cfg in std::mem::take(&mut config.anytls) {
+        let addr = parse_tcp_inbound_addr(inbound_cfg.listen.as_deref(), inbound_cfg.port)?;
+        let inbound = Arc::new(anytls::AnyTlsInbound::new(inbound_cfg)?);
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind anytls inbound on {addr}"))?;
+        let local_addr = listener.local_addr().unwrap_or(addr);
+        let backend = config.backend.clone();
+        let mut shutdown = shutdown_rx.clone();
+        services.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    accepted = listener.accept() => {
+                        let (tcp, peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                log::warn("proxy/anytls", &format!("accept failed: {err}"));
+                                continue;
+                            }
+                        };
+                        let inbound = inbound.clone();
+                        let backend = backend.clone();
+                        tokio::spawn(async move {
+                            match inbound.accept(tcp).await {
+                                Ok((user_name, session)) => {
+                                    if let Some(mut accept_rx) = session.take_accept_rx() {
+                                        while let Some((target, stream)) = accept_rx.recv().await {
+                                            let backend = backend.clone();
+                                            let user_name = user_name.clone();
+                                            tokio::spawn(async move {
+                                                if let Err(err) = forward_tcp_stream(
+                                                    backend,
+                                                    "anytls",
+                                                    &user_name,
+                                                    peer,
+                                                    local_addr,
+                                                    target,
+                                                    stream,
+                                                )
+                                                .await
+                                                {
+                                                    log::warn(
+                                                        "proxy/anytls",
+                                                        &format!("forward failed: {err}"),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    log::warn("proxy/anytls", &format!("handshake failed: {err}"));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    for inbound_cfg in std::mem::take(&mut config.shadowtls) {
+        let addr = parse_tcp_inbound_addr(inbound_cfg.listen.as_deref(), inbound_cfg.port)?;
+        let inbound = Arc::new(shadowtls::ShadowTlsInbound::new(inbound_cfg));
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind shadowtls inbound on {addr}"))?;
+        let local_addr = listener.local_addr().unwrap_or(addr);
+        let backend = config.backend.clone();
+        let mut shutdown = shutdown_rx.clone();
+        services.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    accepted = listener.accept() => {
+                        let (tcp, peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                log::warn("proxy/shadowtls", &format!("accept failed: {err}"));
+                                continue;
+                            }
+                        };
+                        let inbound = inbound.clone();
+                        let backend = backend.clone();
+                        tokio::spawn(async move {
+                            match inbound.accept(tcp).await {
+                                Ok(shadowtls::ShadowTlsAcceptResult::Authenticated {
+                                    user,
+                                    stream,
+                                }) => {
+                                    let hs = &inbound.config().handshake;
+                                    let host = match hs.server.parse::<std::net::IpAddr>() {
+                                        Ok(ip) => routing::Host::Ip(ip),
+                                        Err(_) => routing::Host::Name(hs.server.clone()),
+                                    };
+                                    let target = routing::Target {
+                                        host,
+                                        port: hs.port,
+                                    };
+                                    if let Err(err) = forward_tcp_stream(
+                                        backend,
+                                        "shadowtls",
+                                        &user.name,
+                                        peer,
+                                        local_addr,
+                                        target,
+                                        stream,
+                                    )
+                                    .await
+                                    {
+                                        log::warn(
+                                            "proxy/shadowtls",
+                                            &format!("forward failed: {err}"),
+                                        );
+                                    }
+                                }
+                                Ok(shadowtls::ShadowTlsAcceptResult::FallbackCompleted) => {}
+                                Err(err) => {
+                                    log::warn(
+                                        "proxy/shadowtls",
+                                        &format!("handshake failed: {err}"),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    for inbound_cfg in std::mem::take(&mut config.naive) {
+        let addr = parse_tcp_inbound_addr(inbound_cfg.listen.as_deref(), inbound_cfg.port)?;
+        let tag = if inbound_cfg.tag.is_empty() {
+            "naive".to_owned()
+        } else {
+            inbound_cfg.tag.clone()
+        };
+        let inbound = Arc::new(naive::NaiveInbound::new(inbound_cfg));
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind naive inbound on {addr}"))?;
+        let local_addr = listener.local_addr().unwrap_or(addr);
+        let backend = config.backend.clone();
+        let mut shutdown = shutdown_rx.clone();
+        services.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    accepted = listener.accept() => {
+                        let (tcp, peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                log::warn("proxy/naive", &format!("accept failed: {err}"));
+                                continue;
+                            }
+                        };
+                        let inbound = inbound.clone();
+                        let backend = backend.clone();
+                        let tag = tag.clone();
+                        tokio::spawn(async move {
+                            let res = inbound
+                                .accept_h2(tcp, move |target_str, user, stream| {
+                                    let backend = backend.clone();
+                                    let tag = tag.clone();
+                                    async move {
+                                        let target = parse_target_authority(&target_str)?;
+                                        let email = user
+                                            .as_ref()
+                                            .map(|u| u.username.as_str())
+                                            .unwrap_or("");
+                                        forward_tcp_stream(
+                                            backend,
+                                            &tag,
+                                            email,
+                                            peer,
+                                            local_addr,
+                                            target,
+                                            stream,
+                                        )
+                                        .await
+                                    }
+                                })
+                                .await;
+                            if let Err(err) = res {
+                                log::warn("proxy/naive", &format!("connection failed: {err}"));
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    for inbound_cfg in std::mem::take(&mut config.mieru) {
+        let addr = parse_tcp_inbound_addr(inbound_cfg.listen.as_deref(), inbound_cfg.port)?;
+        let inbound = Arc::new(mieru::MieruInbound::new(inbound_cfg));
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind mieru inbound on {addr}"))?;
+        let local_addr = listener.local_addr().unwrap_or(addr);
+        let backend = config.backend.clone();
+        let mut shutdown = shutdown_rx.clone();
+        services.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    accepted = listener.accept() => {
+                        let (tcp, peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                log::warn("proxy/mieru", &format!("accept failed: {err}"));
+                                continue;
+                            }
+                        };
+                        let inbound = inbound.clone();
+                        let backend = backend.clone();
+                        tokio::spawn(async move {
+                            match inbound.accept(tcp).await {
+                                Ok((user, session)) => {
+                                    while let Some((target, stream)) = session.accept_stream().await
+                                    {
+                                        let backend = backend.clone();
+                                        let user_name = user.name.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(err) = forward_tcp_stream(
+                                                backend,
+                                                "mieru",
+                                                &user_name,
+                                                peer,
+                                                local_addr,
+                                                target,
+                                                stream,
+                                            )
+                                            .await
+                                            {
+                                                log::warn(
+                                                    "proxy/mieru",
+                                                    &format!("forward failed: {err}"),
+                                                );
+                                            }
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    log::warn("proxy/mieru", &format!("handshake failed: {err}"));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
+        });
     }
     if let Some(metrics_addr) = config.metrics_listen {
         let listener = TcpListener::bind(metrics_addr).await?;
@@ -620,7 +939,7 @@ pub async fn run_cli() -> Result<()> {
                 );
             }
         }
-        for endpoint in quic_endpoints {
+        for endpoint in quic_endpoints.into_iter().chain(extra_quic_endpoints) {
             endpoint.close(0u32.into(), b"shutdown");
         }
         services.abort_all();
@@ -646,6 +965,71 @@ async fn shutdown_signal() -> Result<()> {
     {
         tokio::signal::ctrl_c().await?;
     }
+    Ok(())
+}
+
+fn parse_tcp_inbound_addr(listen: Option<&str>, port: u16) -> Result<SocketAddr> {
+    let ip = config::listen_ip(
+        listen,
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+    )?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+fn parse_target_authority(authority: &str) -> Result<routing::Target> {
+    let authority = authority.trim();
+    let (host_str, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let (ip_part, after) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("invalid IPv6 authority: {authority:?}"))?;
+        let port_part = after
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow::anyhow!("missing port in authority: {authority:?}"))?;
+        (ip_part, port_part)
+    } else {
+        authority
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow::anyhow!("missing port in authority: {authority:?}"))?
+    };
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid port in authority {authority:?}"))?;
+    let host = match host_str.parse::<std::net::IpAddr>() {
+        Ok(ip) => routing::Host::Ip(ip),
+        Err(_) => routing::Host::Name(host_str.to_owned()),
+    };
+    Ok(routing::Target { host, port })
+}
+
+async fn forward_tcp_stream<S>(
+    backend: Arc<Backend>,
+    inbound_tag: &str,
+    email: &str,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    target: routing::Target,
+    mut stream: S,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let flow = Flow {
+        inbound: inbound_tag,
+        email,
+        id: Uuid::nil(),
+        route: 0,
+        peer,
+        listener,
+    };
+    let (mut tunnel, _) = backend
+        .open_tcp(
+            flow,
+            &target,
+            &sniff::Sniffing::default(),
+            &sniff::Detected::default(),
+        )
+        .await?;
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tunnel).await;
     Ok(())
 }
 
@@ -1602,8 +1986,24 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// Go enables TCP_NODELAY on every connection it dials.
+/// On Linux/Android we also enable TCP_QUICKACK (best-effort) to avoid 40 ms
+/// delayed-ACK stalls on handshake and request/response bursts.
 pub(crate) fn nodelay(socket: TcpStream) -> std::io::Result<TcpStream> {
     socket.set_nodelay(true)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let one: libc::c_int = 1;
+        unsafe {
+            let _ = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of_val(&one) as libc::socklen_t,
+            );
+        }
+    }
     Ok(socket)
 }
 
@@ -2219,7 +2619,14 @@ async fn vless_session_inner(
     // One deadline for the whole request, the target included.
     let deadline =
         request_timeout(&inbound.transport, &traffic.policy).map(|limit| Instant::now() + limit);
-    let (id, vision, command, hint_cap) = before(deadline, request_header(&mut stream)).await??;
+    let ParsedVlessRequest {
+        id,
+        vision,
+        command,
+        hint_cap,
+        target,
+        pending,
+    } = before(deadline, request_header(&mut stream)).await??;
     let server_hint = if hint_cap >= crate::hints::CAP_V1 {
         traffic.load_sampler.current_hint()
     } else {
@@ -2236,24 +2643,38 @@ async fn vless_session_inner(
     // first poll, so a kick between lookup and the final select would be missed.
     let mut revoked = Box::pin(user.revoked());
     poll_once(revoked.as_mut());
-    let user_limit_key = if user.email.is_empty() {
-        id.to_string()
+    let need_user_limit = traffic.user_limiter.max_per_user() != 0;
+    let need_shaper = traffic.shaper.is_enabled() || user.speed_limit.is_some() || user.level != 0;
+    let _user_conn_guard = if need_user_limit || need_shaper {
+        let user_limit_key: std::borrow::Cow<'_, str> = if user.email.is_empty() {
+            std::borrow::Cow::Owned(id.to_string())
+        } else {
+            std::borrow::Cow::Borrowed(user.email.as_str())
+        };
+        let guard = if need_user_limit {
+            let Some(guard) = traffic.user_limiter.acquire(&user_limit_key) else {
+                log::warn(
+                    "proxy/vless/inbound",
+                    &format!(
+                        "connection rejected: user {user_limit_key} exceeded maxConnectionsPerUser ({})",
+                        traffic.user_limiter.max_per_user()
+                    ),
+                );
+                bail!("user connection limit exceeded");
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        if need_shaper {
+            traffic
+                .shaper
+                .configure_user(&user_limit_key, user.level, user.speed_limit);
+        }
+        guard
     } else {
-        user.email.clone()
+        None
     };
-    let Some(_user_conn_guard) = traffic.user_limiter.acquire(&user_limit_key) else {
-        log::warn(
-            "proxy/vless/inbound",
-            &format!(
-                "connection rejected: user {user_limit_key} exceeded maxConnectionsPerUser ({})",
-                traffic.user_limiter.max_per_user()
-            ),
-        );
-        bail!("user connection limit exceeded");
-    };
-    traffic
-        .shaper
-        .configure_user(&user_limit_key, user.level, user.speed_limit);
     if !matches!(inbound.transport, Transport::Reality { fallback: None, .. }) {
         ensure!(
             (!vision || user.vision) && (command != 1 || user.vision == vision),
@@ -2267,7 +2688,7 @@ async fn vless_session_inner(
     ensure!(!vision || command != 2, "Vision UDP requires XUDP");
     let target = match command {
         1 | 2 => {
-            let target = before(deadline, read_target_allow_zero_port(&mut stream)).await??;
+            let target = target.context("missing VLESS target")?;
             if target.port == 0 {
                 let allow_zero = command == 1
                     && matches!(target.host, routing::Host::Name(_))
@@ -2295,7 +2716,7 @@ async fn vless_session_inner(
             }
             .with_context(|| format!("VLESS reverse portal {reverse_tag:?} not found"))?;
             reply(&mut stream, server_hint).await?;
-            let bridge = Metered::new(
+            let mut bridge = Metered::new(
                 portal.accept_bridge().await?,
                 Meter::new_with_id_level(
                     traffic.clone(),
@@ -2308,16 +2729,31 @@ async fn vless_session_inner(
                 ),
             );
             return if vision {
-                Box::pin(relay_vision_tcp(
-                    stream,
-                    bridge,
-                    id,
-                    direct.as_deref(),
-                    None,
-                    None,
-                ))
-                .await
+                if pending.is_empty() {
+                    Box::pin(relay_vision_tcp(
+                        stream,
+                        bridge,
+                        id,
+                        direct.as_deref(),
+                        None,
+                        None,
+                    ))
+                    .await
+                } else {
+                    Box::pin(relay_vision_tcp(
+                        PrefixedStream::new(pending, stream),
+                        bridge,
+                        id,
+                        direct.as_deref(),
+                        None,
+                        None,
+                    ))
+                    .await
+                }
             } else {
+                if !pending.is_empty() {
+                    bridge.write_all(&pending).await?;
+                }
                 Box::pin(relay_plain_tcp(stream, bridge)).await
             };
         }
@@ -2350,8 +2786,23 @@ async fn vless_session_inner(
                 .flatten();
             if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
                 reply(&mut stream, server_hint).await?;
+                if pending.is_empty() {
+                    return Box::pin(relay_sniffed_tcp_level(
+                        stream,
+                        backend,
+                        &target,
+                        &inbound.sniffing,
+                        flow,
+                        traffic,
+                        direct.filter(|_| vision),
+                        raw_reader,
+                        direct_write,
+                        user.level,
+                    ))
+                    .await;
+                }
                 return Box::pin(relay_sniffed_tcp_level(
-                    stream,
+                    PrefixedStream::new(pending, stream),
                     backend,
                     &target,
                     &inbound.sniffing,
@@ -2364,7 +2815,7 @@ async fn vless_session_inner(
                 ))
                 .await;
             }
-            let origin = open_metered_tcp_level(
+            let mut origin = open_metered_tcp_level(
                 backend,
                 &target,
                 &inbound.sniffing,
@@ -2376,16 +2827,31 @@ async fn vless_session_inner(
             .await?;
             reply(&mut stream, server_hint).await?;
             if vision {
-                Box::pin(relay_vision_tcp(
-                    stream,
-                    origin,
-                    id,
-                    direct.as_deref(),
-                    raw_reader,
-                    direct_write,
-                ))
-                .await
+                if pending.is_empty() {
+                    Box::pin(relay_vision_tcp(
+                        stream,
+                        origin,
+                        id,
+                        direct.as_deref(),
+                        raw_reader,
+                        direct_write,
+                    ))
+                    .await
+                } else {
+                    Box::pin(relay_vision_tcp(
+                        PrefixedStream::new(pending, stream),
+                        origin,
+                        id,
+                        direct.as_deref(),
+                        raw_reader,
+                        direct_write,
+                    ))
+                    .await
+                }
             } else {
+                if !pending.is_empty() {
+                    origin.write_all(&pending).await?;
+                }
                 Box::pin(relay_plain_tcp(stream, origin)).await
             }
         } else if command == 2 {
@@ -2397,6 +2863,14 @@ async fn vless_session_inner(
                 sniffing: &inbound.sniffing,
             };
             let (read, write) = split_stream(stream);
+            let read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
+                read
+            } else {
+                Box::new(tokio::io::AsyncReadExt::chain(
+                    std::io::Cursor::new(pending),
+                    read,
+                ))
+            };
             Box::pin(udp::USER_LEVEL.scope(user.level, udp::relay(read, write, target, ctx, None)))
                 .await
         } else {
@@ -2410,7 +2884,15 @@ async fn vless_session_inner(
                 peer,
                 listener,
             };
-            let (mut read, write) = split_stream(stream);
+            let (read, write) = split_stream(stream);
+            let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
+                read
+            } else {
+                Box::new(tokio::io::AsyncReadExt::chain(
+                    std::io::Cursor::new(pending),
+                    read,
+                ))
+            };
             Box::pin(async move {
                 let relay = |input: Box<dyn AsyncRead + Unpin + Send>| async move {
                     let first = vision.then_some(id);
@@ -2551,32 +3033,160 @@ async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Result<F::Ou
     })
 }
 
-async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<(Uuid, bool, u8, u8)> {
-    let version = reader.read_u8().await?;
+struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.pos += to_copy;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct ParsedVlessRequest {
+    id: Uuid,
+    vision: bool,
+    command: u8,
+    hint_cap: u8,
+    target: Option<routing::Target>,
+    pending: Vec<u8>,
+}
+
+async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<ParsedVlessRequest> {
+    let mut buf = [0u8; 512];
+    let mut n = reader.read(&mut buf).await?;
+    if n == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    let version = buf[0];
     if version.is_ascii_hexdigit() {
         // Possibly a Trojan client: say so in the log if the rest agrees.
-        let mut head = [version; 58];
-        if reader.read_exact(&mut head[1..]).await.is_ok() && retired::opens_as_trojan(&head) {
+        if n < 58 && reader.read_exact(&mut buf[n..58]).await.is_ok() {
+            n = 58;
+        }
+        if n >= 58 && retired::opens_as_trojan(&buf[..58]) {
             anyhow::bail!("{}", retired::short_message("Trojan"));
         }
     }
     ensure!(version == 0, "unsupported VLESS version");
-    let mut id = [0; 16];
-    reader.read_exact(&mut id).await?;
-    let mut addons = vec![0; usize::from(reader.read_u8().await?)];
-    reader.read_exact(&mut addons).await?;
-    let parsed = crate::hints::decode_request_addons(&addons)
+    if n < 18 {
+        reader.read_exact(&mut buf[n..18]).await?;
+        n = 18;
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&buf[1..17]);
+    let addons_len = usize::from(buf[17]);
+    let cmd_end = 18 + addons_len + 1;
+    if n < cmd_end {
+        reader.read_exact(&mut buf[n..cmd_end]).await?;
+        n = cmd_end;
+    }
+    let parsed = crate::hints::decode_request_addons(&buf[18..18 + addons_len])
         .map_err(|err| anyhow::anyhow!("unsupported VLESS add-ons: {err}"))?;
     ensure!(
         matches!(parsed.flow, "" | state::VISION),
         "unsupported VLESS add-ons"
     );
-    Ok((
-        Uuid::from_bytes(id),
-        parsed.flow == state::VISION,
-        reader.read_u8().await?,
-        parsed.hint_cap,
-    ))
+    let vision = parsed.flow == state::VISION;
+    let hint_cap = parsed.hint_cap;
+    let command = buf[18 + addons_len];
+    let (target, consumed) = if command == 1 || command == 2 {
+        let pos = cmd_end;
+        if n < pos + 3 {
+            reader.read_exact(&mut buf[n..pos + 3]).await?;
+            n = pos + 3;
+        }
+        let target_len = match buf[pos + 2] {
+            1 => 7,
+            2 => {
+                if n < pos + 4 {
+                    reader.read_exact(&mut buf[n..pos + 4]).await?;
+                    n = pos + 4;
+                }
+                4 + usize::from(buf[pos + 3])
+            }
+            3 => 19,
+            t => bail!("invalid VLESS address type: {t}"),
+        };
+        let total = pos + target_len;
+        if total <= buf.len() {
+            if n < total {
+                reader.read_exact(&mut buf[n..total]).await?;
+                n = total;
+            }
+            let (target, _) = vless::parse_target_allow_zero_port(&buf[pos..total])?;
+            (Some(target), total)
+        } else {
+            let mut target_buf = vec![0u8; target_len];
+            let have = n - pos;
+            target_buf[..have].copy_from_slice(&buf[pos..n]);
+            reader.read_exact(&mut target_buf[have..]).await?;
+            let (target, _) = vless::parse_target_allow_zero_port(&target_buf)?;
+            (Some(target), n)
+        }
+    } else {
+        (None, cmd_end)
+    };
+    let pending = if n > consumed {
+        buf[consumed..n].to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(ParsedVlessRequest {
+        id: Uuid::from_bytes(id),
+        vision,
+        command,
+        hint_cap,
+        target,
+        pending,
+    })
 }
 
 async fn reply(
