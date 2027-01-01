@@ -824,7 +824,7 @@ async fn smux_and_h2mux_concurrent_tcp_udp_stalled_reader_and_forced_reset_retur
     });
 
     for proto in ["smux", "h2mux"] {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
         let (sr, sw) = tokio::io::split(server_io);
         let mut ctx =
             crate::mux::tests::test_mux_context_addrs(vec![tcp_addr, flood_addr, udp_addr]);
@@ -890,12 +890,18 @@ async fn smux_and_h2mux_concurrent_tcp_udp_stalled_reader_and_forced_reset_retur
 
             let mut buf1 = [0u8; 13];
             let mut buf2 = [0u8; 13];
-            tcp1.read_exact(&mut buf1).await?;
-            tcp2.read_exact(&mut buf2).await?;
+            tcp1.read_exact(&mut buf1)
+                .await
+                .with_context(|| format!("{proto}: tcp1 read_exact"))?;
+            tcp2.read_exact(&mut buf2)
+                .await
+                .with_context(|| format!("{proto}: tcp2 read_exact"))?;
             assert_eq!(&buf1, b"healthy-tcp-1");
             assert_eq!(&buf2, b"healthy-tcp-2");
 
-            let got = packet(&mut udp1, None).await?;
+            let got = packet(&mut udp1, None)
+                .await
+                .with_context(|| format!("{proto}: udp1 packet"))?;
             assert_eq!(got.data, b"healthy-udp");
 
             // 3. Forced reset tears down both stalled and healthy streams promptly.
