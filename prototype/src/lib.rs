@@ -11,6 +11,7 @@ mod cert_reload;
 mod cli;
 mod cli_api;
 mod cli_tls;
+mod doctor;
 mod client;
 #[cfg(test)]
 mod client_profile_tests;
@@ -342,6 +343,8 @@ enum CliAction {
     VlessEnc,
     Base64(Vec<String>),
     Convert(Vec<String>),
+    Doctor(Vec<String>),
+    Probe(Vec<String>),
     Strict {
         paths: Vec<String>,
         json: bool,
@@ -416,6 +419,14 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         "convert" => {
             args.next();
             return Ok(CliAction::Convert(args.collect()));
+        }
+        "doctor" => {
+            args.next();
+            return Ok(CliAction::Doctor(args.collect()));
+        }
+        "probe" => {
+            args.next();
+            return Ok(CliAction::Probe(args.collect()));
         }
         "run" => {
             args.next();
@@ -550,6 +561,8 @@ pub async fn run_cli() -> Result<()> {
         CliAction::VlessEnc => return cli::run_vlessenc(),
         CliAction::Base64(args) => return cli::run_base64(&args),
         CliAction::Convert(args) => return cli::run_convert(&args),
+        CliAction::Doctor(args) => return doctor::run_doctor(&args).await,
+        CliAction::Probe(args) => return doctor::run_probe(&args).await,
         CliAction::Run {
             paths,
             test_only,
