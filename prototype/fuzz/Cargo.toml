@@ -1,0 +1,73 @@
+[package]
+name = "xrust-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+hickory-proto = { version = "0.26.2", default-features = false, features = ["std"] }
+http = "1"
+libfuzzer-sys = "0.4"
+serde_json = "1"
+xrust = { path = ".." }
+
+[patch.crates-io]
+h2 = { path = "../../vendor/h2" }
+h3 = { path = "../../vendor/h3" }
+quinn = { path = "../../vendor/quinn" }
+quinn-proto = { path = "../../vendor/quinn-proto" }
+
+[[bin]]
+name = "vless_parse"
+path = "fuzz_targets/vless_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reality_handshake"
+path = "fuzz_targets/reality_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xhttp_parse"
+path = "fuzz_targets/xhttp_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shadowtls_parse"
+path = "fuzz_targets/shadowtls_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ss2022_parse"
+path = "fuzz_targets/ss2022_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "srs_parse"
+path = "fuzz_targets/srs_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_parse"
+path = "fuzz_targets/dns_parse.rs"
+test = false
+doc = false
+bench = false
