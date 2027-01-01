@@ -226,11 +226,7 @@ impl ProxyNode {
         }
     }
 
-    pub fn selector(
-        name: impl Into<String>,
-        all: Vec<String>,
-        now: impl Into<String>,
-    ) -> Self {
+    pub fn selector(name: impl Into<String>, all: Vec<String>, now: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             kind: "Selector".to_owned(),
@@ -316,8 +312,14 @@ impl ClashApiState {
     pub fn new(metrics: Option<Arc<MetricsRegistry>>) -> Self {
         let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
         let mut proxies = BTreeMap::new();
-        proxies.insert("DIRECT".to_owned(), ProxyNode::outbound("DIRECT", "Direct", true));
-        proxies.insert("REJECT".to_owned(), ProxyNode::outbound("REJECT", "Reject", true));
+        proxies.insert(
+            "DIRECT".to_owned(),
+            ProxyNode::outbound("DIRECT", "Direct", true),
+        );
+        proxies.insert(
+            "REJECT".to_owned(),
+            ProxyNode::outbound("REJECT", "Reject", true),
+        );
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             runtime_config: RwLock::new(ClashRuntimeConfig::default()),
@@ -463,7 +465,8 @@ impl ClashApiState {
     pub fn traffic_totals(&self) -> (u64, u64) {
         let up = self.upload_total.load(Ordering::Relaxed);
         let down = self.download_total.load(Ordering::Relaxed);
-        if up == 0 && down == 0
+        if up == 0
+            && down == 0
             && let Some(metrics) = &self.metrics
         {
             // MetricsRegistry exposes combined total_bytes(); split evenly only if
@@ -506,7 +509,10 @@ pub async fn serve_listener(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
-    crate::log::info("app/clash-api", &format!("Clash REST/WS API listening on {addr}"));
+    crate::log::info(
+        "app/clash-api",
+        &format!("Clash REST/WS API listening on {addr}"),
+    );
 
     let config = Arc::new(config);
     loop {
@@ -683,10 +689,7 @@ async fn handle_request(
     resp
 }
 
-async fn handle_patch_configs(
-    req: Request<Incoming>,
-    state: &ClashApiState,
-) -> Response<ApiBody> {
+async fn handle_patch_configs(req: Request<Incoming>, state: &ClashApiState) -> Response<ApiBody> {
     let body = match read_body(req.into_body()).await {
         Ok(b) => b,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
@@ -908,8 +911,8 @@ where
     let accept = websocket_accept_key(&key);
     tokio::spawn(async move {
         if let Ok(upgraded) = hyper::upgrade::on(req).await {
-            let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
-                .await;
+            let ws =
+                WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
             handler(ws).await;
         }
     });
@@ -1064,7 +1067,11 @@ mod tests {
     async fn spawn_test_server(
         config: ClashApiConfig,
         state: Arc<ClashApiState>,
-    ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<Result<()>>) {
+    ) -> (
+        SocketAddr,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1189,7 +1196,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        assert!(head.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("access-control-allow-origin: *")
+        );
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(v["meta"], true);
@@ -1273,7 +1283,11 @@ mod tests {
     #[test]
     fn populate_from_tags_populates_proxies_selector_and_rules() {
         let state = ClashApiState::new(None);
-        let tags = vec!["vless-us".to_owned(), "vless-eu".to_owned(), "DIRECT".to_owned()];
+        let tags = vec![
+            "vless-us".to_owned(),
+            "vless-eu".to_owned(),
+            "DIRECT".to_owned(),
+        ];
         let rules = vec![
             ClashRule {
                 kind: "DOMAIN-SUFFIX".to_owned(),
@@ -1307,13 +1321,11 @@ mod tests {
     #[tokio::test]
     async fn selected_proxy_updates_after_put_proxies_request() {
         let state = Arc::new(ClashApiState::new(None));
-        state.populate_from_tags(
-            &["node-a".to_owned(), "node-b".to_owned()],
-            Vec::new(),
-        );
+        state.populate_from_tags(&["node-a".to_owned(), "node-b".to_owned()], Vec::new());
         assert_eq!(state.selected_proxy("PROXY").as_deref(), Some("node-a"));
 
-        let (addr, stop_tx, handle) = spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+        let (addr, stop_tx, handle) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
 
         let put_body = r#"{"name":"node-b"}"#;
         let (status, _, _) = send_raw_http(

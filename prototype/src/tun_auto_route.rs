@@ -183,7 +183,10 @@ pub fn plan_linux(cfg: &AutoRouteConfig) -> AutoRoutePlan {
             "up",
         ],
     ));
-    teardown.push(RouteCommand::new("ip", ["link", "set", "dev", iface, "down"]));
+    teardown.push(RouteCommand::new(
+        "ip",
+        ["link", "set", "dev", iface, "down"],
+    ));
 
     // Exclude CIDRs bypass the TUN policy table by looking up `main` first.
     for cidr in &cfg.exclude_cidrs {
@@ -262,29 +265,13 @@ pub fn plan_linux(cfg: &AutoRouteConfig) -> AutoRoutePlan {
         setup.push(RouteCommand::new(
             "ip",
             [
-                "-4",
-                "rule",
-                "add",
-                "from",
-                "all",
-                "lookup",
-                &table,
-                "pref",
-                &tun_pref,
+                "-4", "rule", "add", "from", "all", "lookup", &table, "pref", &tun_pref,
             ],
         ));
         teardown.push(RouteCommand::new(
             "ip",
             [
-                "-4",
-                "rule",
-                "del",
-                "from",
-                "all",
-                "lookup",
-                &table,
-                "pref",
-                &tun_pref,
+                "-4", "rule", "del", "from", "all", "lookup", &table, "pref", &tun_pref,
             ],
         ));
     }
@@ -328,29 +315,13 @@ pub fn plan_linux(cfg: &AutoRouteConfig) -> AutoRoutePlan {
         setup.push(RouteCommand::new(
             "ip",
             [
-                "-6",
-                "rule",
-                "add",
-                "from",
-                "all",
-                "lookup",
-                &table,
-                "pref",
-                &tun_pref,
+                "-6", "rule", "add", "from", "all", "lookup", &table, "pref", &tun_pref,
             ],
         ));
         teardown.push(RouteCommand::new(
             "ip",
             [
-                "-6",
-                "rule",
-                "del",
-                "from",
-                "all",
-                "lookup",
-                &table,
-                "pref",
-                &tun_pref,
+                "-6", "rule", "del", "from", "all", "lookup", &table, "pref", &tun_pref,
             ],
         ));
     }
@@ -397,10 +368,7 @@ pub fn plan_macos(cfg: &AutoRouteConfig) -> AutoRoutePlan {
                     "route",
                     ["-n", "add", "-net", &net_s, "default"],
                 ));
-                teardown.push(RouteCommand::new(
-                    "route",
-                    ["-n", "delete", "-net", &net_s],
-                ));
+                teardown.push(RouteCommand::new("route", ["-n", "delete", "-net", &net_s]));
             }
             IpNet::V6(net) if cfg.inet6_address.is_some() => {
                 let net_s = net.to_string();
@@ -590,10 +558,7 @@ pub fn plan_windows(cfg: &AutoRouteConfig) -> AutoRoutePlan {
 
         if v4_includes.is_empty() {
             for (dest, mask) in [("0.0.0.0", "128.0.0.0"), ("128.0.0.0", "128.0.0.0")] {
-                setup.push(RouteCommand::new(
-                    "route",
-                    ["add", dest, "mask", mask, &gw],
-                ));
+                setup.push(RouteCommand::new("route", ["add", dest, "mask", mask, &gw]));
                 teardown.push(RouteCommand::new(
                     "route",
                     ["delete", dest, "mask", mask, &gw],
@@ -825,14 +790,7 @@ mod tests {
         assert!(plan.setup.contains(&RouteCommand::new(
             "ip",
             [
-                "-4",
-                "route",
-                "add",
-                "default",
-                "dev",
-                "xrust0",
-                "table",
-                "2022"
+                "-4", "route", "add", "default", "dev", "xrust0", "table", "2022"
             ],
         )));
         assert!(plan.setup.contains(&RouteCommand::new(

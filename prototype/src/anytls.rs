@@ -395,7 +395,11 @@ impl PaddingScheme {
 
     /// Generates concrete padding actions for packet `pkt_index` using `rng`.
     /// Returns `None` once `pkt_index >= self.stop` or no rule exists for `pkt_index`.
-    pub fn generate_actions(&self, pkt_index: usize, rng: &mut FastRng) -> Option<Vec<PaddingAction>> {
+    pub fn generate_actions(
+        &self,
+        pkt_index: usize,
+        rng: &mut FastRng,
+    ) -> Option<Vec<PaddingAction>> {
         if pkt_index >= self.stop {
             return None;
         }
@@ -404,7 +408,9 @@ impl PaddingScheme {
             .iter()
             .map(|el| match *el {
                 PaddingElement::CheckMark => PaddingAction::CheckMark,
-                PaddingElement::Range(lo, hi) => PaddingAction::TargetSize(rng.range_inclusive(lo, hi)),
+                PaddingElement::Range(lo, hi) => {
+                    PaddingAction::TargetSize(rng.range_inclusive(lo, hi))
+                }
             })
             .collect();
         Some(actions)
@@ -442,7 +448,8 @@ pub fn apply_padding(data: &[u8], actions: &[PaddingAction]) -> Vec<(bool, Vec<u
                     }
                     let pad_needed = target - remaining;
                     if pad_needed >= FRAME_HEADER_LEN {
-                        let waste_payload_len = (pad_needed - FRAME_HEADER_LEN).min(MAX_FRAME_PAYLOAD);
+                        let waste_payload_len =
+                            (pad_needed - FRAME_HEADER_LEN).min(MAX_FRAME_PAYLOAD);
                         let waste_frame = Frame::waste(waste_payload_len);
                         out.push((true, waste_frame.encode()));
                     } else if pad_needed > 0 {
@@ -471,7 +478,11 @@ pub struct FastRng {
 impl FastRng {
     pub fn from_seed(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
+            state: if seed == 0 {
+                0x9e37_79b9_7f4a_7c15
+            } else {
+                seed
+            },
         }
     }
 
@@ -607,7 +618,11 @@ impl Frame {
     }
 
     pub fn alert(message: &str) -> Self {
-        Self::new(FrameCommand::Alert, 0, Bytes::copy_from_slice(message.as_bytes()))
+        Self::new(
+            FrameCommand::Alert,
+            0,
+            Bytes::copy_from_slice(message.as_bytes()),
+        )
     }
 
     pub fn update_padding_scheme(scheme: &PaddingScheme) -> Self {
@@ -720,7 +735,10 @@ pub fn encode_socks_addr(target: &Target) -> Result<Vec<u8>> {
         }
         Host::Name(domain) => {
             let domain = validate_domain(domain)?;
-            ensure!(domain.len() <= 255, "domain name too long for SOCKS5 address");
+            ensure!(
+                domain.len() <= 255,
+                "domain name too long for SOCKS5 address"
+            );
             buf.push(ATYP_DOMAIN);
             buf.push(domain.len() as u8);
             buf.extend_from_slice(domain.as_bytes());
@@ -768,8 +786,8 @@ pub fn decode_socks_addr(buf: &[u8]) -> Result<(Target, usize)> {
                 buf.len() >= 2 + len + 2,
                 "truncated domain address in CMD_SYN"
             );
-            let raw_domain = std::str::from_utf8(&buf[2..2 + len])
-                .context("non-UTF8 domain in CMD_SYN")?;
+            let raw_domain =
+                std::str::from_utf8(&buf[2..2 + len]).context("non-UTF8 domain in CMD_SYN")?;
             let domain = validate_domain(raw_domain)?.to_owned();
             let port = u16::from_be_bytes([buf[2 + len], buf[2 + len + 1]]);
             Ok((
@@ -868,10 +886,7 @@ impl AsyncWrite for AnyTlsStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if !self.closed {
             self.closed = true;
             let _ = self.write_tx.try_send(Frame::fin(self.stream_id));
@@ -1088,9 +1103,8 @@ impl AnyTlsSession {
                                 };
 
                                 if reader_shared.peer_version.load(Ordering::Relaxed) >= 2 {
-                                    let _ = strong_tx
-                                        .send(Frame::syn_ack(frame.stream_id, None))
-                                        .await;
+                                    let _ =
+                                        strong_tx.send(Frame::syn_ack(frame.stream_id, None)).await;
                                 }
 
                                 if let Some(ref atx) = accept_tx {
@@ -1133,12 +1147,20 @@ impl AnyTlsSession {
                             .cloned();
                         if let Some(tx) = tx {
                             if tx.send(frame.payload).await.is_err() {
-                                reader_shared.streams.lock().unwrap().remove(&frame.stream_id);
+                                reader_shared
+                                    .streams
+                                    .lock()
+                                    .unwrap()
+                                    .remove(&frame.stream_id);
                             }
                         }
                     }
                     FrameCommand::Fin => {
-                        reader_shared.streams.lock().unwrap().remove(&frame.stream_id);
+                        reader_shared
+                            .streams
+                            .lock()
+                            .unwrap()
+                            .remove(&frame.stream_id);
                     }
                     FrameCommand::Settings => {
                         let settings = parse_settings_map(&frame.payload);
@@ -1207,11 +1229,7 @@ impl AnyTlsSession {
     pub async fn send_client_settings(&self) -> Result<()> {
         let md5 = self.shared.padding.read().unwrap().md5_hex();
         let v_str = PROTOCOL_VERSION.to_string();
-        let frame = Frame::settings(&[
-            ("v", &v_str),
-            ("client", "xrust"),
-            ("padding-md5", &md5),
-        ]);
+        let frame = Frame::settings(&[("v", &v_str), ("client", "xrust"), ("padding-md5", &md5)]);
         self.write_tx
             .send(frame)
             .await
@@ -1228,7 +1246,10 @@ impl AnyTlsSession {
 
     /// Opens a new outbound multiplexed stream to `target` (client-side).
     pub async fn open_stream(&self, target: &Target) -> Result<AnyTlsStream> {
-        ensure!(self.is_client, "open_stream is only valid on client sessions");
+        ensure!(
+            self.is_client,
+            "open_stream is only valid on client sessions"
+        );
         ensure!(!self.is_closed(), "AnyTLS session is closed");
 
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
@@ -1238,7 +1259,11 @@ impl AnyTlsSession {
         self.shared.streams.lock().unwrap().insert(stream_id, tx);
 
         let (ack_tx, ack_rx) = oneshot::channel();
-        self.shared.syn_acks.lock().unwrap().insert(stream_id, ack_tx);
+        self.shared
+            .syn_acks
+            .lock()
+            .unwrap()
+            .insert(stream_id, ack_tx);
 
         if self
             .write_tx
@@ -1504,10 +1529,7 @@ mod tests {
         assert_eq!(scheme.stop, 8);
         assert_eq!(scheme.md5_hex().len(), 32);
 
-        let custom = PaddingScheme::parse_str(
-            "stop=2\n0=30-30\n1=100-100,c,200-200\n",
-        )
-        .unwrap();
+        let custom = PaddingScheme::parse_str("stop=2\n0=30-30\n1=100-100,c,200-200\n").unwrap();
         assert_eq!(custom.stop, 2);
         assert_eq!(custom.rules.len(), 2);
 

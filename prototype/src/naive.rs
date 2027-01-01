@@ -52,8 +52,7 @@ pub const PADDING_TYPE_NONE: &str = "0";
 pub const PADDING_TYPE_REQUEST_VALUE: &str = "1, 0";
 
 /// Chrome-accurate default `User-Agent` header for NaiveProxy `CONNECT` requests.
-pub const CHROME_DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+pub const CHROME_DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
 /// Chrome/Chromium HTTP/2 wire SETTINGS profile for NaiveProxy tunnels.
 pub struct ChromeH2Profile;
@@ -107,9 +106,7 @@ pub fn chrome_h3_transport_config() -> quinn::TransportConfig {
     cfg.max_concurrent_bidi_streams(quinn::VarInt::from_u32(
         spec.initial_max_streams_bidi as u32,
     ));
-    cfg.max_concurrent_uni_streams(quinn::VarInt::from_u32(
-        spec.initial_max_streams_uni as u32,
-    ));
+    cfg.max_concurrent_uni_streams(quinn::VarInt::from_u32(spec.initial_max_streams_uni as u32));
     cfg.datagram_receive_buffer_size(spec.max_datagram_frame_size.map(|v| v as usize));
     let _ = spec.grease_quic_bit;
     cfg.initial_mtu(spec.initial_padding_len);
@@ -293,9 +290,7 @@ pub fn validate_padding_header(value: &str) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_ACCEPTED_PADDING_HEADER_LEN {
         return false;
     }
-    bytes
-        .iter()
-        .all(|b| NON_INDEXED_HUFFMAN_CHARS.contains(b))
+    bytes.iter().all(|b| NON_INDEXED_HUFFMAN_CHARS.contains(b))
 }
 
 /// Parses a `padding-type-request` header (e.g. `"1"` or `"1, 0"`) and returns
@@ -1003,9 +998,8 @@ impl NaiveInbound {
                 let target = match request.uri().authority() {
                     Some(auth) => auth.as_str().to_owned(),
                     None => {
-                        if let Ok(resp) = Response::builder()
-                            .status(StatusCode::BAD_REQUEST)
-                            .body(())
+                        if let Ok(resp) =
+                            Response::builder().status(StatusCode::BAD_REQUEST).body(())
                         {
                             let _ = stream.send_response(resp).await;
                             let _ = stream.finish().await;
@@ -1271,9 +1265,9 @@ mod tests {
 
         assert!(!validate_padding_header(""));
         assert!(!validate_padding_header("abcdef")); // Huffman-indexed letters
-        assert!(!validate_padding_header(&"!".repeat(
-            MAX_ACCEPTED_PADDING_HEADER_LEN + 1
-        )));
+        assert!(!validate_padding_header(
+            &"!".repeat(MAX_ACCEPTED_PADDING_HEADER_LEN + 1)
+        ));
         assert!(parse_padding_type_request("1"));
         assert!(parse_padding_type_request("0, 1"));
         assert!(!parse_padding_type_request("0"));
@@ -1296,7 +1290,10 @@ mod tests {
             assert_eq!(wire.len() - before, 3 + payload.len() + pad_len as usize);
             // Verify wire header and trailing zeros.
             let frame = &wire[before..];
-            assert_eq!(u16::from_be_bytes([frame[0], frame[1]]) as usize, payload.len());
+            assert_eq!(
+                u16::from_be_bytes([frame[0], frame[1]]) as usize,
+                payload.len()
+            );
             assert_eq!(frame[2], pad_len);
             assert_eq!(&frame[3..3 + payload.len()], payload.as_bytes());
             assert!(frame[3 + payload.len()..].iter().all(|&b| b == 0));
@@ -1380,7 +1377,10 @@ mod tests {
         assert_eq!(inbound.tag, "naive-in");
         assert_eq!(inbound.transport, NaiveTransport::H3);
         assert_eq!(inbound.users.len(), 1);
-        assert_eq!(inbound.extra_headers.get("x-custom").map(String::as_str), Some("1"));
+        assert_eq!(
+            inbound.extra_headers.get("x-custom").map(String::as_str),
+            Some("1")
+        );
 
         let outbound_json = r#"{
             "server": "proxy.example.com",

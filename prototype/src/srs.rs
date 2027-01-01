@@ -179,8 +179,8 @@ impl RuleSet {
         let decompressed = zlib_decompress(&bytes[4..], MAX_DECOMPRESSED_BYTES)
             .context("failed to decompress SRS zlib stream")?;
         let mut reader = BinReader::new(&decompressed);
-        let rule_count = usize::try_from(reader.read_uvarint()?)
-            .context("SRS rule count overflow")?;
+        let rule_count =
+            usize::try_from(reader.read_uvarint()?).context("SRS rule count overflow")?;
         let mut rules = Vec::with_capacity(rule_count.min(4096));
         for _ in 0..rule_count {
             rules.push(parse_headless_rule(&mut reader, version)?);
@@ -335,11 +335,7 @@ impl DefaultRule {
             return false;
         }
         if self.has_source_port_cond
-            && !match_port(
-                query.src_port,
-                &self.source_ports,
-                &self.source_port_ranges,
-            )
+            && !match_port(query.src_port, &self.source_ports, &self.source_port_ranges)
         {
             return false;
         }
@@ -1193,7 +1189,10 @@ impl RuleSetManager {
 
 enum HttpFetchResult {
     NotModified,
-    Body { bytes: Vec<u8>, etag: Option<String> },
+    Body {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
 }
 
 fn srs_tls_config() -> Result<Arc<ClientConfig>> {
@@ -1276,10 +1275,7 @@ async fn fetch_http_bytes(url: &str, if_none_match: Option<&str>) -> Result<Http
         .context("SRS HTTP download timed out")?
 }
 
-async fn fetch_http_bytes_inner(
-    url: &str,
-    if_none_match: Option<&str>,
-) -> Result<HttpFetchResult> {
+async fn fetch_http_bytes_inner(url: &str, if_none_match: Option<&str>) -> Result<HttpFetchResult> {
     let (https, host, port, host_header, path) = parse_http_url(url)?;
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: xrust-srs/1.0\r\nConnection: close\r\n"
@@ -1623,7 +1619,10 @@ fn inflate_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
                 loop {
                     let sym = lit_tree.decode(&mut reader)?;
                     if sym < 256 {
-                        ensure!(out.len() < max_output, "SRS decompressed size exceeds limit");
+                        ensure!(
+                            out.len() < max_output,
+                            "SRS decompressed size exceeds limit"
+                        );
                         out.push(sym as u8);
                     } else if sym == 256 {
                         break;
@@ -1633,7 +1632,10 @@ fn inflate_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
                         let length = usize::from(LEN_BASE[len_idx])
                             + reader.read_bits(LEN_EXTRA[len_idx])? as usize;
                         let dist_sym = dist_tree.decode(&mut reader)? as usize;
-                        ensure!(dist_sym < DIST_BASE.len(), "invalid DEFLATE distance symbol");
+                        ensure!(
+                            dist_sym < DIST_BASE.len(),
+                            "invalid DEFLATE distance symbol"
+                        );
                         let distance = usize::from(DIST_BASE[dist_sym])
                             + reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
                         ensure!(distance <= out.len(), "DEFLATE distance exceeds output");

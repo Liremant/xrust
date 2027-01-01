@@ -234,13 +234,12 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
         let first_line_bytes = first_line_bytes
             .strip_suffix(b"\r")
             .unwrap_or(first_line_bytes);
-        let protocol = if std::str::from_utf8(first_line_bytes)
-            .is_ok_and(is_http_bittorrent_tracker)
-        {
-            "bittorrent"
-        } else {
-            "http"
-        };
+        let protocol =
+            if std::str::from_utf8(first_line_bytes).is_ok_and(is_http_bittorrent_tracker) {
+                "bittorrent"
+            } else {
+                "http"
+            };
         return Some(Detected { protocol, domain });
     }
     if BT_HANDSHAKE_PREFIX.starts_with(bytes)

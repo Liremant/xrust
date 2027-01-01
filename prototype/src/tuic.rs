@@ -984,11 +984,7 @@ fn build_client_config(config: &TuicOutboundConfig) -> Result<quinn::ClientConfi
             .first()
             .map(Vec::as_slice)
             .unwrap_or(DEFAULT_ALPN.as_bytes());
-        quic::client_crypto(
-            config.pinned_sha256.clone(),
-            || Ok(Vec::new()),
-            alpn_first,
-        )?
+        quic::client_crypto(config.pinned_sha256.clone(), || Ok(Vec::new()), alpn_first)?
     };
 
     let transport = build_transport_config(config.congestion_control, config.max_idle_time_secs)?;
@@ -1030,7 +1026,10 @@ pub struct TuicInbound {
 impl TuicInbound {
     /// Creates a new `TuicInbound` from a parsed `TuicInboundConfig`.
     pub fn new(config: TuicInboundConfig) -> Result<Self> {
-        ensure!(!config.addresses.is_empty(), "TUIC inbound without listen addresses");
+        ensure!(
+            !config.addresses.is_empty(),
+            "TUIC inbound without listen addresses"
+        );
         ensure!(!config.users.is_empty(), "TUIC inbound without users");
         let certificates = Certificates::new(config.certificates, config.reject_unknown_sni)?;
         let mut users = HashMap::with_capacity(config.users.len());
@@ -1317,7 +1316,8 @@ async fn handle_inbound_connection(
                         udp_sessions.lock().unwrap().remove(&assoc_id);
                         defrag.lock().unwrap().remove_assoc(assoc_id);
                     }
-                    Command::Heartbeat | Command::Authenticate { .. } | Command::Connect { .. } => {}
+                    Command::Heartbeat | Command::Authenticate { .. } | Command::Connect { .. } => {
+                    }
                 }
             }
             #[allow(unreachable_code)]
@@ -1683,10 +1683,7 @@ impl TuicOutbound {
     }
 
     /// Opens a proxied UDP association, returning a sender handle and a reply receiver.
-    pub async fn udp(
-        &self,
-        router: &Router,
-    ) -> Result<(TuicUdpSession, mpsc::Receiver<UdpReply>)> {
+    pub async fn udp(&self, router: &Router) -> Result<(TuicUdpSession, mpsc::Receiver<UdpReply>)> {
         let conn = self.connection(router).await?;
         let assoc_id = conn.next_assoc.fetch_add(1, Relaxed);
         let (tx, rx) = mpsc::channel(64);
@@ -1903,7 +1900,11 @@ impl TuicUdpSession {
 
     /// Sends a `Dissociate` command and removes the local association entry.
     pub async fn dissociate(&self) -> Result<()> {
-        self.connection.sessions.lock().unwrap().remove(&self.assoc_id);
+        self.connection
+            .sessions
+            .lock()
+            .unwrap()
+            .remove(&self.assoc_id);
         let encoded = Command::Dissociate {
             assoc_id: self.assoc_id,
         }
@@ -1917,7 +1918,11 @@ impl TuicUdpSession {
 
 impl Drop for TuicUdpSession {
     fn drop(&mut self) {
-        self.connection.sessions.lock().unwrap().remove(&self.assoc_id);
+        self.connection
+            .sessions
+            .lock()
+            .unwrap()
+            .remove(&self.assoc_id);
     }
 }
 

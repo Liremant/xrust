@@ -229,11 +229,7 @@ impl ShadowQuicOutboundConfig {
 
 /// Derives the 32-byte JLS-style identity key binding `username`, `password`,
 /// and camouflage `server_name` via HMAC-SHA256.
-pub fn derive_jls_key(
-    username: &str,
-    password: &str,
-    server_name: &str,
-) -> [u8; AUTH_TOKEN_LEN] {
+pub fn derive_jls_key(username: &str, password: &str, server_name: &str) -> [u8; AUTH_TOKEN_LEN] {
     let key = hmac::Key::new(hmac::HMAC_SHA256, password.as_bytes());
     let mut ctx = hmac::Context::with_key(&key);
     ctx.update(JLS_KEY_DOMAIN_SEP);
@@ -332,8 +328,7 @@ impl SQAuth {
         ensure!(ulen > 0, "empty ShadowQUIC username");
         let mut ubuf = vec![0u8; ulen];
         reader.read_exact(&mut ubuf).await?;
-        let username =
-            String::from_utf8(ubuf).context("invalid UTF-8 in ShadowQUIC username")?;
+        let username = String::from_utf8(ubuf).context("invalid UTF-8 in ShadowQUIC username")?;
         let mut token = [0u8; AUTH_TOKEN_LEN];
         reader.read_exact(&mut token).await?;
         Ok(Self { username, token })
@@ -776,11 +771,7 @@ fn build_client_config(config: &ShadowQuicOutboundConfig) -> Result<quinn::Clien
             .first()
             .map(Vec::as_slice)
             .unwrap_or(DEFAULT_ALPN.as_bytes());
-        quic::client_crypto(
-            config.pinned_sha256.clone(),
-            || Ok(Vec::new()),
-            alpn_first,
-        )?
+        quic::client_crypto(config.pinned_sha256.clone(), || Ok(Vec::new()), alpn_first)?
     };
 
     let transport = build_transport_config(config.congestion_control, config.max_idle_time_secs)?;
@@ -833,7 +824,10 @@ impl ShadowQuicInbound {
         let certificates = Certificates::new(config.certificates, config.reject_unknown_sni)?;
         let mut users = HashMap::with_capacity(config.users.len());
         for u in config.users {
-            ensure!(!u.username.is_empty(), "ShadowQUIC username must not be empty");
+            ensure!(
+                !u.username.is_empty(),
+                "ShadowQUIC username must not be empty"
+            );
             let email = if u.email.is_empty() {
                 u.username.clone()
             } else {
@@ -985,9 +979,13 @@ impl ShadowQuicInbound {
         auth: &SQAuth,
     ) -> Option<RegisteredUser> {
         let user = self.users.read().ok()?.get(&auth.username)?.clone();
-        let expected =
-            export_session_token(connection, &user.username, &user.password, &self.server_name)
-                .ok()?;
+        let expected = export_session_token(
+            connection,
+            &user.username,
+            &user.password,
+            &self.server_name,
+        )
+        .ok()?;
         verify_session_token(&expected, &auth.token).then_some(user)
     }
 }
@@ -1524,15 +1522,9 @@ async fn dial_outbound(
     let mask = UdpMask::default();
     let sni = config.sni();
 
-    let (quic, endpoint) = quic::connect_with_endpoint(
-        address,
-        sni,
-        client_cfg,
-        &mask,
-        config.mark,
-        &config.device,
-    )
-    .await?;
+    let (quic, endpoint) =
+        quic::connect_with_endpoint(address, sni, client_cfg, &mask, config.mark, &config.device)
+            .await?;
 
     // Send JLS-style session authentication frame on a unidirectional stream.
     let token = export_session_token(&quic, &config.username, &config.password, sni)?;
@@ -1690,7 +1682,11 @@ impl ShadowQuicUdpSession {
 
 impl Drop for ShadowQuicUdpSession {
     fn drop(&mut self) {
-        self.connection.sessions.lock().unwrap().remove(&self.assoc_id);
+        self.connection
+            .sessions
+            .lock()
+            .unwrap()
+            .remove(&self.assoc_id);
     }
 }
 
