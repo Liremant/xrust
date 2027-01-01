@@ -611,14 +611,6 @@ pub async fn run_cli() -> Result<()> {
         shutdown_rx.clone(),
     );
     let mut services = JoinSet::new();
-    if matches!(config.backend.as_ref(), Backend::Native(_)) {
-        services.spawn(balancer::observe_supervise(
-            config.backend.clone(),
-            None,
-            None,
-            shutdown_rx.clone(),
-        ));
-    }
     // Expired tblocker bans are otherwise only swept when a table fills up.
     services.spawn(sweep_bans_periodically(Duration::from_secs(60)));
     services.spawn(shaper_sync::run_sync_loop(
@@ -979,14 +971,6 @@ pub async fn run_cli() -> Result<()> {
             }
             Ok(())
         });
-    }
-    if let Some(metrics_addr) = config.metrics_listen {
-        let listener = TcpListener::bind(metrics_addr).await?;
-        services.spawn(metrics::serve(
-            listener,
-            config.state.stats.metrics.clone(),
-            shutdown_rx.clone(),
-        ));
     }
     let monitor = async {
         match config.companion.as_mut() {

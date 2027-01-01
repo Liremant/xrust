@@ -1466,6 +1466,10 @@ impl Router {
         self.policy.read().unwrap().dns.clone()
     }
 
+    pub fn rule_sets(&self) -> Arc<crate::srs::RuleSetManager> {
+        self.policy.read().unwrap().rule_sets.clone()
+    }
+
     pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
         self.policy.write().unwrap().set_fakedns(fakedns);
     }
