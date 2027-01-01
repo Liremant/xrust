@@ -169,6 +169,8 @@ jobs:
           cd "$RUNNER_TEMP"
           apt-get download redis-server
           dpkg-deb -x redis-server_*.deb redis
+          # Ubuntu 24.04 ships redis-server as a relative link into redis-tools.
+          ln -s "$(command -v redis-check-rdb)" redis/usr/bin/redis-check-rdb
           "$RUNNER_TEMP/redis/usr/bin/redis-server" --version
           echo "REDIS_SERVER=$RUNNER_TEMP/redis/usr/bin/redis-server" >> "$GITHUB_ENV"
       - name: Xray → XRUST, матрица реального трафика
