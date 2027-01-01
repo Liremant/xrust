@@ -251,7 +251,7 @@ struct RawPeer {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawSettings {
+pub(crate) struct RawSettings {
     secret_key: String,
     #[serde(default)]
     address: Option<Vec<String>>,
@@ -1230,7 +1230,7 @@ async fn handle_outbound_wire_packet(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawInboundProfile {
+pub(crate) struct RawInboundProfile {
     #[serde(default)]
     tag: String,
     #[serde(default)]

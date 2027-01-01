@@ -183,7 +183,7 @@ fn handle<'a>(
     context: &'a mux::Context,
     first: &'a Semaphore,
     brutal: Option<BrutalConfig>,
-    fd: Option<i32>,
+    fd: Option<super::CarrierSocket>,
     brutal_done: &'a AtomicBool,
     carrier_close: &'a CancellationToken,
 ) -> BoxFuture<'a, ()> {
@@ -457,7 +457,7 @@ impl Session {
         mut frames: Frames<impl AsyncRead + Unpin>,
         server: Option<&mux::Context>,
         brutal: Option<BrutalConfig>,
-        fd: Option<i32>,
+        fd: Option<super::CarrierSocket>,
     ) -> Result<()> {
         let first = Semaphore::new(1);
         let brutal_done = AtomicBool::new(false);
@@ -501,7 +501,7 @@ impl Session {
                             context,
                             &first,
                             brutal,
-                            fd,
+                            fd.clone(),
                             &brutal_done,
                             &self.closed,
                         ));
@@ -540,7 +540,7 @@ impl Session {
         server: Option<&mux::Context>,
         mut vision: Option<Uuid>,
         brutal: Option<BrutalConfig>,
-        fd: Option<i32>,
+        fd: Option<super::CarrierSocket>,
     ) -> Result<()> {
         let write = async {
             const MAX_BATCH: usize = 64 * 1024;

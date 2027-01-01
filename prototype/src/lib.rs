@@ -303,6 +303,10 @@ enum CliAction {
     VlessEnc,
     Base64(Vec<String>),
     Convert(Vec<String>),
+    Strict {
+        paths: Vec<String>,
+        json: bool,
+    },
     Run {
         paths: Vec<String>,
         test_only: bool,
@@ -316,6 +320,8 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     let Some(first) = args.peek() else {
         bail!("supply a config file");
     };
+    let checking = first == "check";
+    let (mut strict, mut json) = (false, false);
     let mut test_only = false;
     match first.as_str() {
         "version" | "-version" | "--version" | "-v" => return Ok(CliAction::Version),
@@ -385,7 +391,11 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     let mut watch_secs: Option<u64> = None;
     let mut paths: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
-        if matches!(arg.as_str(), "-test" | "--test") {
+        if checking && arg == "--strict" {
+            strict = true;
+        } else if checking && arg == "--json" {
+            json = true;
+        } else if matches!(arg.as_str(), "-test" | "--test") {
             test_only = true;
         } else if matches!(arg.as_str(), "-dump" | "--dump") {
             dump = true;
@@ -444,6 +454,13 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         }
     }
     ensure!(!paths.is_empty(), "supply a config file");
+    if strict || json {
+        ensure!(
+            strict && !dump && watch_secs.is_none(),
+            "use check --strict [--json] without dump/watch"
+        );
+        return Ok(CliAction::Strict { paths, json });
+    }
     Ok(CliAction::Run {
         paths,
         test_only,
@@ -469,6 +486,12 @@ pub async fn run_cli() -> Result<()> {
         cli::allow_sigpipe();
     }
     let (paths, test_only, dump, watch_secs) = match action {
+        CliAction::Strict { paths, json } => {
+            if !config::strict::check(&paths, json).await {
+                std::process::exit(23);
+            }
+            return Ok(());
+        }
         CliAction::Version => {
             println!("{}", version::banner());
             println!("A native Rust implementation of Xray-core.");
@@ -2686,6 +2709,10 @@ async fn vless_session_inner(
         "Vision requires a TLS or REALITY TCP inbound"
     );
     ensure!(!vision || command != 2, "Vision UDP requires XUDP");
+    ensure!(
+        (command == 4) == user.reverse_tag.is_some(),
+        "VLESS reverse account/command mismatch"
+    );
     let target = match command {
         1 | 2 => {
             let target = target.context("missing VLESS target")?;
@@ -2697,7 +2724,7 @@ async fn vless_session_inner(
             }
             Some(target)
         }
-        3 => None,
+        3 | 4 => None,
         _ => bail!("unsupported VLESS command"),
     };
     let flow = Flow {
@@ -2711,7 +2738,9 @@ async fn vless_session_inner(
     let proxy = async {
         if let Some(ref reverse_tag) = user.reverse_tag {
             let portal = match backend.as_ref() {
-                Backend::Native(router) => router.reverse_portal(reverse_tag),
+                Backend::Native(router) => {
+                    router.reverse_portal(reverse_tag).filter(|p| p.is_vless())
+                }
                 Backend::Go(_) => None,
             }
             .with_context(|| format!("VLESS reverse portal {reverse_tag:?} not found"))?;
@@ -2884,6 +2913,16 @@ async fn vless_session_inner(
                 peer,
                 listener,
             };
+            let socket = if sing && context.inbound.smux.and_then(|cfg| cfg.brutal).is_some() {
+                let io = &stream as &dyn std::any::Any;
+                io.downcast_ref::<TcpStream>()
+                    .or_else(|| io.downcast_ref::<TlsStream>().map(TlsStream::tcp_socket))
+                    .map(splice::dup_socket)
+                    .transpose()?
+                    .map(Arc::new)
+            } else {
+                None
+            };
             let (read, write) = split_stream(stream);
             let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
                 read
@@ -2898,7 +2937,8 @@ async fn vless_session_inner(
                     let first = vision.then_some(id);
                     if sing {
                         let smux_cfg = context.inbound.smux;
-                        smux::relay_with_config(input, write, context, first, smux_cfg, None).await
+                        smux::relay_with_config(input, write, context, first, smux_cfg, socket)
+                            .await
                     } else {
                         mux::relay(input, write, context, first).await
                     }

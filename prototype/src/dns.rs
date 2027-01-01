@@ -303,7 +303,9 @@ struct ServerObject {
     #[serde(default)]
     tag: String,
     #[serde(default)]
-    query_strategy: Option<Strategy>,
+    query_strategy: Option<String>,
+    #[serde(default, rename = "expectedIPs")]
+    expected_ips: Vec<String>,
     #[serde(default)]
     disable_cache: bool,
     #[serde(default)]
@@ -708,6 +710,7 @@ fn system_doq_client_config() -> Result<quinn::ClientConfig> {
 }
 
 struct Server {
+    policy: usize,
     address: ServerAddress,
     domains: Domains,
     skip_fallback: bool,
@@ -902,6 +905,15 @@ impl Resolver {
             load_system_hosts(&mut hosts, geodata);
         }
         let default_subnet = parse_client_subnet(&config.client_ip)?;
+        // Match infra/conf/dns.go buildPolicyID. Endpoints, TTL/cache, timeout
+        // and finalQuery aren't policy boundaries. Rule list order doesn't matter.
+        let mut policies = HashMap::new();
+        let normalized = |s: &str| s.trim().to_lowercase();
+        let rules = |items: &[String]| {
+            let mut list: Vec<_> = items.iter().map(|s| normalized(s)).collect();
+            list.sort_unstable();
+            list
+        };
         let mut servers = config
             .servers
             .into_iter()
@@ -967,21 +979,41 @@ impl Resolver {
                         ),
                     );
                 }
+                let expected = if obj.expected_ips.is_empty() {
+                    &obj.expect_ips
+                } else {
+                    &obj.expected_ips
+                };
+                let key = (
+                    obj.client_ip.clone(),
+                    obj.skip_fallback,
+                    normalized(obj.query_strategy.as_deref().unwrap_or_default()),
+                    normalized(&obj.tag),
+                    rules(&obj.domains),
+                    rules(expected),
+                    rules(&obj.expect_ips),
+                    rules(&obj.unexpected_ips),
+                );
+                let id = policies.len();
                 Ok(Server {
+                    policy: *policies.entry(key).or_insert(id),
                     address,
                     domains: Domains::compile(obj.domains, geodata)?,
                     skip_fallback: obj.skip_fallback,
                     tag: obj.tag,
-                    query_strategy: obj.query_strategy,
+                    query_strategy: obj
+                        .query_strategy
+                        .map(|s| serde_json::from_value(serde_json::Value::String(s)))
+                        .transpose()?,
                     disable_cache: obj.disable_cache,
                     timeout: if obj.timeout_ms > 0 {
                         Duration::from_millis(obj.timeout_ms)
                     } else {
                         QUERY_TIMEOUT
                     },
-                    expect_ips: compile_ip_nets(&obj.expect_ips, geodata)?,
+                    expect_ips: compile_ip_nets(expected, geodata)?,
                     unexpected_ips: compile_ip_nets(&obj.unexpected_ips, geodata)?,
-                    expect_prior: obj.expect_ips.iter().any(|item| item == "*"),
+                    expect_prior: expected.iter().any(|item| item == "*"),
                     unexpected_prior: obj.unexpected_ips.iter().any(|item| item == "*"),
                     client_subnet,
                     final_query: obj.final_query,
@@ -990,6 +1022,7 @@ impl Resolver {
             .collect::<Result<Vec<_>>>()?;
         if servers.is_empty() {
             servers.push(Server {
+                policy: 0,
                 address: ServerAddress::System,
                 domains: Domains::default(),
                 skip_fallback: false,
@@ -1204,20 +1237,39 @@ impl Resolver {
                 0
             };
             let mut pending = FuturesUnordered::new();
-            for &server in &order[start..] {
-                let query = &query;
-                let allow_udp = &allow_udp;
-                let allow_tcp = &allow_tcp;
-                pending.push(async move {
-                    let result = self
-                        .query_server(server, name, query, v4, v6, fake, allow_udp, allow_tcp)
-                        .await;
-                    (server.disable_cache, result)
-                });
+            // Start every request, but only commit the first successful result
+            // of the highest eligible group. A/B/A must not collapse to A/B.
+            let mut groups = Vec::new();
+            for group in order[start..].chunk_by(|a, b| a.policy == b.policy) {
+                let index = groups.len();
+                groups.push((group.len(), None));
+                for &server in group {
+                    let query = &query;
+                    let allow_udp = &allow_udp;
+                    let allow_tcp = &allow_tcp;
+                    pending.push(async move {
+                        let result = self
+                            .query_server(server, name, query, v4, v6, fake, allow_udp, allow_tcp)
+                            .await;
+                        (index, server.disable_cache, result)
+                    });
+                }
             }
-            while let Some((disable_cache, result)) = pending.next().await {
+            let mut first = 0;
+            while let Some((index, disable_cache, result)) = pending.next().await {
+                let (remaining, winner) = &mut groups[index];
+                *remaining -= 1;
                 if let Ok(Some((ips, ttl))) = result {
-                    return Ok(finalize(ips, ttl, disable_cache));
+                    winner.get_or_insert((ips, ttl, disable_cache));
+                }
+                while let Some((remaining, answer)) = groups.get_mut(first) {
+                    if let Some((ips, ttl, disable_cache)) = answer.take() {
+                        return Ok(finalize(ips, ttl, disable_cache));
+                    }
+                    if *remaining != 0 {
+                        break;
+                    }
+                    first += 1;
                 }
             }
         } else {
@@ -2359,6 +2411,53 @@ mod tests {
         reply.metadata.message_type = MessageType::Response;
         reply.add_answer(answer);
         socket.send_to(&reply.to_vec()?, peer).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_priority_waits_for_the_first_group_and_only_caches_the_winner() -> Result<()>
+    {
+        for fail_first in [false, true] {
+            let mut servers = Vec::new();
+            let mut sockets = Vec::new();
+            for tag in ["A", "B", "a"] {
+                let socket = UdpSocket::bind("127.0.0.1:0").await?;
+                servers.push(
+                    serde_json::json!({"address":"127.0.0.1", "port":socket.local_addr()?.port(),
+                    "tag":tag, "timeoutMs":300}),
+                );
+                sockets.push(socket);
+            }
+            let resolver = Resolver::compile(
+                serde_json::from_value(serde_json::json!({
+                    "queryStrategy":"UseIPv4","enableParallelQuery":true,"servers":servers
+                }))?,
+                &mut Geodata::default(),
+            )?;
+            let a = sockets.remove(0);
+            let b = sockets.remove(0);
+            let last = sockets.remove(0);
+            let first_ip = Ipv4Addr::new(192, 0, 2, 1);
+            let second_ip = Ipv4Addr::new(192, 0, 2, 2);
+            let serve = async {
+                // All requests must already be in flight, not serial fallback.
+                reply_once(last, Ipv4Addr::new(192, 0, 2, 3)).await?;
+                reply_once(b, second_ip).await?;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                if !fail_first {
+                    reply_once(a, first_ip).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let lookup = || resolver.lookup("priority.test", false, |_, _| true, |_, _| true);
+            let (ips, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::try_join!(lookup(), serve)
+            })
+            .await??;
+            let expected = [IpAddr::V4(if fail_first { second_ip } else { first_ip })];
+            assert_eq!(ips, expected);
+            assert_eq!(lookup().await?, expected);
+        }
         Ok(())
     }
 

@@ -354,6 +354,19 @@ class ReleaseTests(unittest.TestCase):
         subprocess.run(['sh', updater, 'selftest'], env=env, check=True, timeout=45)
         self.check_wrapper(data, env, pending, url, (public / 'releases/latest').read_bytes())
 
+        # XRUST_ONCE reports readiness, not acceptance. Check state and the
+        # rejection reason, including a release for which no pin is supplied.
+        sig = asset.with_name(asset.name + '.sha256.sig')
+        sig.unlink()
+        for reason in ('нет подписи', 'недействительна'):
+            result = subprocess.run(['sh', updater], env=env, check=True, timeout=30,
+                                    capture_output=True, text=True)
+            self.assertIn(reason, result.stderr + result.stdout)
+            self.assertEqual((data / 'state/good').read_text().strip(), pending)
+            self.assertFalse((data / 'state/pending').exists())
+            self.assertEqual(install.sha256(data / 'bin' / pending), self.digest)
+            sig.write_bytes(b'wrong signature')
+
     def check_wrapper(self, data, env, pending, url, expected):
         # Exercise the production wrapper, not just its markers. No Docker or live node.
         wrapper = Path(install.__file__).parent / 'deploy/xrust-auto/xray-wrapper.sh'

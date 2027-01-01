@@ -269,9 +269,7 @@ fn wrap_clash_tracked(
         host,
         dns_mode: "normal".to_owned(),
     };
-    let chains = outbound_tag
-        .map(|t| vec![t.to_owned()])
-        .unwrap_or_default();
+    let chains = outbound_tag.map(|t| vec![t.to_owned()]).unwrap_or_default();
     let (conn_id, cancel) = clash.track_connection(metadata, chains, "MATCH", "");
     Box::new(ClashTrackedTunnel {
         inner,
@@ -410,9 +408,7 @@ pub async fn dial_with_source(
         Egress::Vless(proxy) => {
             if let Some(client) = &proxy.smux {
                 return client
-                    .open(target, false, || async {
-                        Ok((proxy.open_smux_transport(router, source).await?, None))
-                    })
+                    .open(target, false, || proxy.open_smux_transport(router, source))
                     .await;
             }
             if let Some(mux) = proxy.mux() {

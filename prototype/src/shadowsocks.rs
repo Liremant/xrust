@@ -335,7 +335,7 @@ pub struct ModernAccount {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
+pub(crate) struct Profile {
     protocol: String,
     #[serde(default)]
     tag: String,
@@ -2439,7 +2439,7 @@ pub struct Remote {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RemoteSettings {
+pub(crate) struct RemoteSettings {
     address: String,
     port: u16,
     method: String,

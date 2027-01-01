@@ -88,7 +88,7 @@ fn parse_port_map_value(value: &str) -> Result<(Option<Host>, Option<u16>)> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Profile {
+pub(crate) struct Profile {
     #[serde(default)]
     tag: String,
     #[serde(default)]

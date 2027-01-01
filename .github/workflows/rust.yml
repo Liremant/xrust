@@ -149,7 +149,7 @@ jobs:
   runtime:
     needs: [musl, xray-compat]
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -162,8 +162,17 @@ jobs:
         with:
           name: unverified-musl
           path: ${{ runner.temp }}
+      - name: Подготовить локальный Redis без системной службы
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends redis-tools
+          cd "$RUNNER_TEMP"
+          apt-get download redis-server
+          dpkg-deb -x redis-server_*.deb redis
+          "$RUNNER_TEMP/redis/usr/bin/redis-server" --version
+          echo "REDIS_SERVER=$RUNNER_TEMP/redis/usr/bin/redis-server" >> "$GITHUB_ENV"
       - name: Xray → XRUST, матрица реального трафика
-        timeout-minutes: 5
+        timeout-minutes: 6
         env:
           XRUST: ${{ runner.temp }}/xrust
           XRAY: ${{ runner.temp }}/xray-go
@@ -176,6 +185,7 @@ jobs:
           args=()
           if [[ $PROFILE == release ]]; then args+=(--release); fi
           python3 -u prototype/test_interop.py "${args[@]}"
+          python3 -u prototype/test_stability.py -v
           if [[ $PROFILE == release ]]; then
             python3 -u prototype/test_online.py xrust
             XRUST_TEST_CANDIDATE="$XRUST" python3 -m unittest discover -s tests -k ReleaseTests -v

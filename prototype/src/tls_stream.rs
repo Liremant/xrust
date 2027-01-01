@@ -516,6 +516,10 @@ impl<Side: SideData, Io> TlsStream<Side, Io> {
 }
 
 impl<Side: SideData> TlsStream<Side, TcpStream> {
+    pub(crate) fn tcp_socket(&self) -> &TcpStream {
+        &self.socket
+    }
+
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
     /// `shared` is the descriptor a [`SpliceReader`] already has, if any.
     pub fn direct_write(&self, shared: Option<Arc<std::net::TcpStream>>) -> Option<DirectWrite> {

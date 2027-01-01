@@ -551,6 +551,7 @@ impl ConfigReloader {
         // ── Phase 1: Validate & prepare everything without mutating live state ──
         let backend = self.backend.clone();
         let allowed_internal = dynamic_tags.clone();
+        let state = self.state.clone();
         let (parsed, prepared_log, prepared_router, new_prints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut parsed: ReloadConfig =
@@ -573,6 +574,22 @@ impl ConfigReloader {
                 let fakedns_cfg = parsed.fakedns.take();
                 let observatory_cfg = parsed.observatory.take();
                 let burst_observatory_cfg = parsed.burst_observatory.take();
+                // The user merge below keeps API accounts not shadowed by a new
+                // static account. Prepare the same set of portals before routing
+                // validation so their rules remain valid across reload.
+                for inbound in &parsed.inbounds {
+                    if let Some(users) = state.inbounds.read().unwrap().get(&inbound.tag) {
+                        let next = inbound.users.read().unwrap();
+                        for (id, user) in users.read().unwrap().iter() {
+                            if user.is_dynamic()
+                                && !next.contains_key(id)
+                                && let Some(tag) = &user.reverse_tag
+                            {
+                                config::register_vless_portal(tag, &mut parsed.reverse_portals)?;
+                            }
+                        }
+                    }
+                }
                 let reverse_portals_cfg = std::mem::take(&mut parsed.reverse_portals);
 
                 let prepared_router = match backend.as_ref() {
@@ -1117,7 +1134,7 @@ fn carry_users(old: &RunningKind, new: &RunningKind, stats: &crate::state::Traff
         ) => {
             let mut next = next.write().unwrap();
             for (id, user) in users.read().unwrap().iter() {
-                if !config_users.contains(id) && !next.contains_key(id) {
+                if (user.is_dynamic() || !config_users.contains(id)) && !next.contains_key(id) {
                     next.insert(*id, user.clone());
                 }
             }
@@ -1201,7 +1218,7 @@ fn sync_vless_users(
     let next_guard = next.read().unwrap();
     let mut old_guard = existing.write().unwrap();
     old_guard.retain(|key, user| {
-        if next_guard.contains_key(key) || !config_users.contains(key) {
+        if next_guard.contains_key(key) || user.is_dynamic() || !config_users.contains(key) {
             true
         } else {
             user.cancel();
@@ -1216,9 +1233,11 @@ fn sync_vless_users(
     });
     for (key, new_user) in next_guard.iter() {
         if let Some(old_user) = old_guard.get(key)
+            && !old_user.is_dynamic()
             && old_user.id == new_user.id
             && old_user.email == new_user.email
             && old_user.vision == new_user.vision
+            && old_user.reverse_tag == new_user.reverse_tag
         {
             if old_user.level != new_user.level || old_user.speed_limit != new_user.speed_limit {
                 old_guard.update(key, |old_user| {

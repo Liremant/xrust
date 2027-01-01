@@ -115,7 +115,7 @@ def main():
             "docker", "run", "-d", "--name", name, "--network", "none",
             "--cpus", "2", "--memory", "768m", "--env-file", str(path / "node.env"),
             "--mount", f"type=bind,src={core},dst=/usr/local/bin/xray,readonly",
-            *extra, *(["--cap-add", "NET_ADMIN"] if torrent else []), "remnawave/node:3.4.3", stdout=subprocess.DEVNULL,
+            *extra, *(["--cap-add", "NET_ADMIN"] if torrent else []), os.environ.get("XRUST_NODE_IMAGE", "remnawave/node:3.4.3"), stdout=subprocess.DEVNULL,
         )
         try:
             run(
@@ -130,6 +130,8 @@ def main():
                 *(["--native"] if native else []),
                 *[flag for flag in ("--shadowsocks", "--shadowsocks22") if flag in sys.argv],
                 *(["--xhttp"] if "--xhttp" in sys.argv else []),
+                *(["--expect-core-version", os.environ["XRUST_EXPECT_CORE_VERSION"]]
+                  if "XRUST_EXPECT_CORE_VERSION" in os.environ else []),
             )
             processes = run("docker", "top", name, "-eo", "pid,comm",
                             stdout=subprocess.PIPE, text=True).stdout.splitlines()

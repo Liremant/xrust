@@ -47,10 +47,22 @@ jobs:
       - name: Собрать закреплённый эталонный клиент
         working-directory: prototype/abi_tests
         run: go build -mod=readonly -o "$RUNNER_TEMP/xray-go" github.com/xtls/xray-core/main
+      - name: Подготовить локальный Redis без системной службы
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends redis-tools
+          cd "$RUNNER_TEMP"
+          apt-get download redis-server
+          dpkg-deb -x redis-server_*.deb redis
+          "$RUNNER_TEMP/redis/usr/bin/redis-server" --version
+          echo "REDIS_SERVER=$RUNNER_TEMP/redis/usr/bin/redis-server" >> "$GITHUB_ENV"
       - name: Проверить трафик через подписанное ядро
-        timeout-minutes: 5
+        timeout-minutes: 6
         run: |
           export XRUST="$RUNNER_TEMP/xrust-$TAG-linux-x86_64" XRAY="$RUNNER_TEMP/xray-go"
           "$XRUST" version
           python3 -u prototype/test_interop.py --release
+          python3 -u prototype/test_stability.py -v
           XRUST_TEST_CANDIDATE="$XRUST" python3 -m unittest discover -s tests -k ReleaseTests -v
+          cd "$RUNNER_TEMP"
+          sha256sum --strict -c "xrust-$TAG-linux-x86_64.sha256"

@@ -608,6 +608,8 @@ fn no_outbounds() -> serde_json::Value {
     serde_json::Value::Array(Vec::new())
 }
 
+pub(crate) mod strict;
+
 const PROFILE_FIELDS: &[&str] = &[
     "version",
     "log",
@@ -2178,9 +2180,16 @@ pub async fn dump_merged(arguments: &[String]) -> Result<String> {
 }
 
 pub(crate) async fn read_and_merge(arguments: &[String]) -> Result<serde_json::Value> {
+    read_inspected(arguments, |_, _, _| {}).await
+}
+
+async fn read_inspected(
+    arguments: &[String],
+    mut inspect: impl FnMut(usize, &str, &serde_json::Value),
+) -> Result<serde_json::Value> {
     ensure!(!arguments.is_empty(), "supply a config file");
     let mut merged: Option<serde_json::Value> = None;
-    for argument in arguments {
+    for (index, argument) in arguments.iter().enumerate() {
         let bytes = if argument == "stdin:" || argument == "-" {
             use std::io::Read;
             let mut buf = Vec::new();
@@ -2196,8 +2205,10 @@ pub(crate) async fn read_and_merge(arguments: &[String]) -> Result<serde_json::V
         };
         // Xray reads JSONC (comments, trailing commas) from every config file.
         let text = String::from_utf8(bytes).context("config is not valid UTF-8")?;
+        let clean = crate::cli::strip_jsonc(&text);
         let value: serde_json::Value =
-            serde_json::from_str(&crate::cli::strip_jsonc(&text)).context("decode config JSON")?;
+            serde_json::from_str(&clean).context("decode config JSON")?;
+        inspect(index, &clean, &value);
         if let Some(base) = merged.as_mut() {
             crate::cli::merge_json_named(base, value, argument);
         } else {
@@ -2893,7 +2904,12 @@ pub(crate) fn parse_reload_parts_allowing(
     } else {
         (Vec::new(), Vec::new())
     };
-    register_vless_reverse_portals(&inbounds, &mut reverse_portals)?;
+    let reverse_bridges = register_vless_reverse(
+        &inbounds,
+        &profile.outbounds,
+        reverse_bridges,
+        &mut reverse_portals,
+    )?;
     // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = name_inbounds(
         inbounds
@@ -3204,23 +3220,53 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
     })
 }
 
-fn register_vless_reverse_portals(
-    inbounds: &[Inbound],
-    reverse_portals: &mut Vec<Arc<crate::reverse::Portal>>,
+pub(crate) fn register_vless_portal(
+    tag: &str,
+    portals: &mut Vec<Arc<crate::reverse::Portal>>,
 ) -> Result<()> {
+    if let Some(p) = portals.iter().find(|p| p.tag() == tag) {
+        ensure!(
+            p.is_vless(),
+            "VLESS reverse tag conflicts with legacy portal"
+        );
+    } else {
+        portals.push(crate::reverse::Portal::vless(tag.to_owned()));
+    }
+    Ok(())
+}
+
+fn register_vless_reverse(
+    inbounds: &[Inbound],
+    outbounds: &serde_json::Value,
+    mut bridges: Vec<crate::reverse::Bridge>,
+    portals: &mut Vec<Arc<crate::reverse::Portal>>,
+) -> Result<Vec<crate::reverse::Bridge>> {
     for inbound in inbounds {
         for user in inbound.users.read().unwrap().values() {
-            if let Some(tag) = &user.reverse_tag
-                && !reverse_portals.iter().any(|portal| portal.tag() == tag)
-            {
-                reverse_portals.push(crate::reverse::Portal::new(crate::reverse::PortalConfig {
-                    tag: tag.clone(),
-                    domain: format!("{tag}.vless-reverse.internal"),
-                })?);
+            if let Some(tag) = &user.reverse_tag {
+                register_vless_portal(tag, portals)?;
             }
         }
     }
-    Ok(())
+    for outbound in outbounds.as_array().into_iter().flatten() {
+        if outbound["protocol"] != "vless" {
+            continue;
+        }
+        let settings = &outbound["settings"];
+        let account = settings.pointer("/vnext/0/users/0").unwrap_or(settings);
+        if let Some(tag) = account.pointer("/reverse/tag").and_then(|v| v.as_str()) {
+            let outbound = outbound["tag"].as_str().unwrap_or_default();
+            ensure!(
+                !tag.trim().is_empty() && tag == tag.trim(),
+                "invalid reverse.tag"
+            );
+            bridges.push(crate::reverse::Bridge::vless(
+                tag.to_owned(),
+                outbound.to_owned(),
+            ));
+        }
+    }
+    Ok(bridges)
 }
 
 async fn from_profile(value: serde_json::Value) -> Result<Config> {
@@ -3252,11 +3298,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut raw_kinds = Vec::new();
     let mut api = None;
     let mut api_tcp: Option<SocketAddr> = None;
-    let api_mode = profile
-        .api
-        .as_ref()
-        .map(|a| a.api_type)
-        .unwrap_or_default();
+    let api_mode = profile.api.as_ref().map(|a| a.api_type).unwrap_or_default();
     let clash_api = profile.api.as_ref().and_then(|a| a.clash.clone());
     let api_tag = profile
         .api
@@ -3381,7 +3423,12 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     } else {
         (Vec::new(), Vec::new())
     };
-    register_vless_reverse_portals(&inbounds, &mut reverse_portals)?;
+    let reverse_bridges = register_vless_reverse(
+        &inbounds,
+        &profile.outbounds,
+        reverse_bridges,
+        &mut reverse_portals,
+    )?;
     // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = name_inbounds(
         inbounds
@@ -4310,13 +4357,13 @@ fn parse_mieru_inbound(value: serde_json::Value) -> Result<crate::mieru::MieruIn
 fn parse_shadowquic_inbound(
     value: serde_json::Value,
 ) -> Result<crate::shadowquic::ShadowQuicInbound> {
-    let cfg: crate::shadowquic::ShadowQuicInboundConfig =
-        if let Some(settings) = value.get("settings") {
-            serde_json::from_value(settings.clone())
-                .context("invalid shadowquic inbound settings")?
-        } else {
-            serde_json::from_value(value).context("invalid shadowquic inbound configuration")?
-        };
+    let cfg: crate::shadowquic::ShadowQuicInboundConfig = if let Some(settings) =
+        value.get("settings")
+    {
+        serde_json::from_value(settings.clone()).context("invalid shadowquic inbound settings")?
+    } else {
+        serde_json::from_value(value).context("invalid shadowquic inbound configuration")?
+    };
     crate::shadowquic::ShadowQuicInbound::new(cfg)
 }
 
@@ -5386,7 +5433,9 @@ mod sockopt_null_tests {
             }"#,
         )
         .unwrap();
-        let ar = profile.auto_redirect.expect("autoRedirect should deserialize");
+        let ar = profile
+            .auto_redirect
+            .expect("autoRedirect should deserialize");
         assert!(ar.enabled);
         assert_eq!(ar.mode, crate::tproxy::RedirectMode::Tproxy);
         assert_eq!(ar.tproxy_port, 12345);

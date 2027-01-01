@@ -3,7 +3,8 @@ package xray.app.proxyman.command;
 
 message TypedMessage { string type = 1; bytes value = 2; }
 message User { uint32 level = 1; string email = 2; TypedMessage account = 3; }
-message Account { string id = 1; string flow = 2; string encryption = 3; bytes reverse = 7; }
+message Reverse { string tag = 1; bytes sniffing = 2; }
+message Account { string id = 1; string flow = 2; string encryption = 3; Reverse reverse = 7; }
 message AddUserOperation { User user = 1; }
 message RemoveUserOperation { string email = 1; }
 

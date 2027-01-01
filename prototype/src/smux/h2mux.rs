@@ -278,9 +278,13 @@ where
         .handshake(io)
         .await
         .context("h2mux server handshake")?;
-    let on_stream = Arc::new(on_stream);
-
-    while let Some(res) = conn.accept().await {
+    // Scope handlers (and any duplicated carrier socket) to the server connection.
+    let mut handlers = tokio::task::JoinSet::new();
+    loop {
+        let res = tokio::select! {
+            result = conn.accept() => match result { Some(res) => res, None => break },
+            _ = handlers.join_next(), if !handlers.is_empty() => continue,
+        };
         let (req, mut respond) = res.context("h2mux accept stream")?;
         if req.method() != http::Method::CONNECT {
             let resp = http::Response::builder()
@@ -299,10 +303,7 @@ where
             .send_response(resp, false)
             .context("h2mux send 200 OK")?;
         let stream = H2ServerStream::new(req.into_body(), send);
-        let handler = Arc::clone(&on_stream);
-        tokio::spawn(async move {
-            handler(stream).await;
-        });
+        handlers.spawn(on_stream(stream));
     }
 
     Ok(())
@@ -329,9 +330,12 @@ impl H2Carrier {
 
         let closed = CancellationToken::new();
         let closed_bg = closed.clone();
+        let pending = closed.clone().drop_guard();
         tokio::spawn(async move {
-            let _ = conn.await;
-            closed_bg.cancel();
+            tokio::select! {
+                _ = closed_bg.cancelled() => (),
+                _ = conn => closed_bg.cancel(),
+            }
         });
 
         timeout(super::HANDSHAKE, ping_pong.ping(h2::Ping::opaque()))
@@ -339,11 +343,16 @@ impl H2Carrier {
             .context("h2mux ping timed out")?
             .context("h2mux ping failed")?;
 
+        pending.disarm();
         Ok(Arc::new(Self {
             send_request,
             closed,
             active: Arc::new(AtomicUsize::new(0)),
         }))
+    }
+
+    pub(super) fn cancel_on_drop(&self) -> tokio_util::sync::DropGuard {
+        self.closed.clone().drop_guard()
     }
 
     pub(super) fn close(&self) {

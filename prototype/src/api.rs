@@ -420,6 +420,9 @@ impl Api {
             // starts it again; until then ListInbounds must hide it.
             self.state.removed_inbounds.write().unwrap().insert(tag);
         }
+        if let Backend::Native(router) = self.backend.as_ref() {
+            router.prune_vless_portals(&self.state);
+        }
         Ok(Response::new(RemoveInboundResponse {}))
     }
 }
@@ -2686,10 +2689,20 @@ impl HandlerService for Api {
                     return Err(Status::unimplemented("only VLESS accounts are supported"));
                 }
                 let mut account = decode::<Account>(&typed.value)?;
-                if !account.reverse.is_empty()
-                    || !matches!(account.encryption.as_str(), "" | "none")
-                    || user.level != 0
-                {
+                let reverse_tag = if let Some(reverse) = &account.reverse {
+                    if reverse.tag.trim().is_empty() || !reverse.sniffing.is_empty() {
+                        return Err(Status::invalid_argument(
+                            "expected nonempty reverse.tag only",
+                        ));
+                    }
+                    if !matches!(self.backend.as_ref(), Backend::Native(_)) {
+                        return Err(Status::unimplemented("reverse requires native routing"));
+                    }
+                    Some(reverse.tag.trim().to_owned())
+                } else {
+                    None
+                };
+                if !matches!(account.encryption.as_str(), "" | "none") || user.level != 0 {
                     return Err(Status::unimplemented("unsupported VLESS account settings"));
                 }
                 let id = uuid::Uuid::parse_str(&account.id)
@@ -2697,12 +2710,15 @@ impl HandlerService for Api {
                 let client = Client::new(user.email.clone(), &account.flow)
                     .map_err(|_| Status::invalid_argument("invalid account"))?
                     .with_id(id)
+                    .with_reverse_tag(reverse_tag)
                     .with_dynamic();
                 let key = user_key(id);
                 {
                     let users = users.read().unwrap();
                     if users.get(&key).is_some_and(|old| {
-                        old.email.eq_ignore_ascii_case(&client.email) && old.vision == client.vision
+                        old.email.eq_ignore_ascii_case(&client.email)
+                            && old.vision == client.vision
+                            && old.reverse_tag == client.reverse_tag
                     }) {
                         return Ok(Response::new(AlterInboundResponse {}));
                     }
@@ -2721,6 +2737,13 @@ impl HandlerService for Api {
                     AddUserOperation { user: Some(user) }.encode_to_vec(),
                 )
                 .await?;
+                if let Some(tag) = &client.reverse_tag
+                    && let Backend::Native(router) = self.backend.as_ref()
+                {
+                    router.add_vless_portal(tag).map_err(|_| {
+                        Status::already_exists("reverse tag conflicts with outbound")
+                    })?;
+                }
                 users.write().unwrap().insert(key, client);
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
@@ -2735,8 +2758,14 @@ impl HandlerService for Api {
                 };
                 if let Some((id, email)) = id {
                     self.forward(&request.tag, &op.r#type, op.value).await?;
-                    if let Some(user) = users.write().unwrap().remove(&id) {
+                    let removed = users.write().unwrap().remove(&id);
+                    if let Some(user) = removed {
                         user.cancel();
+                        if user.reverse_tag.is_some()
+                            && let Backend::Native(router) = self.backend.as_ref()
+                        {
+                            router.prune_vless_portals(&self.state);
+                        }
                     }
                     self.state.stats.remove_user(&email);
                 }
@@ -2819,6 +2848,10 @@ impl HandlerService for Api {
             .map(|(_, user)| {
                 let account = Account {
                     id: user.id.to_string(),
+                    reverse: user.reverse_tag.clone().map(|tag| handler::Reverse {
+                        tag,
+                        ..Default::default()
+                    }),
                     flow: if user.vision {
                         VISION.into()
                     } else {
@@ -4560,7 +4593,7 @@ mod tests {
                         id: id.to_string(),
                         flow: flow.to_owned(),
                         encryption: "none".into(),
-                        reverse: Vec::new(),
+                        reverse: None,
                     }
                     .encode_to_vec(),
                 }),
