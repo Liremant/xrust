@@ -1509,6 +1509,13 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut conn = h2::server::handshake(server_io).await.unwrap();
             let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let drive = tokio::spawn(async move {
+                while let Some(res) = conn.accept().await {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            });
             assert_eq!(req.method(), http::Method::POST);
             assert_eq!(req.uri().path(), "/myservice/Tun");
             assert_eq!(
@@ -1545,6 +1552,7 @@ mod tests {
             let mut trailers = http::HeaderMap::new();
             trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
             send.send_trailers(trailers).unwrap();
+            let _ = drive.await;
         });
 
         let (sender, arrived) = connect_grpc(client_io, None, None).await.unwrap();
