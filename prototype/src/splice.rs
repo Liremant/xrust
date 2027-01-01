@@ -331,6 +331,15 @@ mod imp {
         b: &mut TcpStream,
         idle: std::time::Duration,
     ) -> io::Result<()> {
+        copy_tcp_with_half_close(a, b, idle, crate::half_close::IDLE_AFTER_FIN).await
+    }
+
+    pub async fn copy_tcp_with_half_close(
+        a: &mut TcpStream,
+        b: &mut TcpStream,
+        idle: std::time::Duration,
+        half_close_timeout: std::time::Duration,
+    ) -> io::Result<()> {
         if crate::io_uring_copy::enabled() {
             let _ = Box::pin(crate::io_uring_copy::copy_tcp(a, b, idle)).await?;
             return Ok(());
@@ -356,10 +365,13 @@ mod imp {
         let up = relay(a_read, b_write, progress.clone());
         let down = relay(b_read, a_write, progress.clone());
         crate::half_close::until_idle(
-            async move {
-                tokio::try_join!(up, down)?;
-                Ok(())
-            },
+            crate::half_close::join_with_timeouts(
+                up,
+                down,
+                progress.clone(),
+                half_close_timeout,
+                half_close_timeout,
+            ),
             progress,
             idle,
         )
@@ -644,7 +656,10 @@ mod imp {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use imp::{Transfer, copy_shaped, copy_tcp, dup_socket, enabled, register_shared};
+pub use imp::{
+    Transfer, copy_shaped, copy_tcp, copy_tcp_with_half_close, dup_socket, enabled,
+    register_shared,
+};
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod imp {
@@ -694,6 +709,15 @@ mod imp {
         b: &mut TcpStream,
         idle: std::time::Duration,
     ) -> io::Result<()> {
+        copy_tcp_with_half_close(a, b, idle, crate::half_close::IDLE_AFTER_FIN).await
+    }
+
+    pub async fn copy_tcp_with_half_close(
+        a: &mut TcpStream,
+        b: &mut TcpStream,
+        idle: std::time::Duration,
+        half_close_timeout: std::time::Duration,
+    ) -> io::Result<()> {
         if crate::io_uring_copy::enabled() {
             let _ = Box::pin(crate::io_uring_copy::copy_tcp(a, b, idle)).await?;
             return Ok(());
@@ -717,7 +741,13 @@ mod imp {
             Ok::<_, io::Error>(())
         };
         crate::half_close::until_idle(
-            crate::half_close::join(up, down, progress.clone()),
+            crate::half_close::join_with_timeouts(
+                up,
+                down,
+                progress.clone(),
+                half_close_timeout,
+                half_close_timeout,
+            ),
             progress,
             idle,
         )
@@ -726,4 +756,7 @@ mod imp {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub use imp::{Transfer, copy_shaped, copy_tcp, dup_socket, enabled, register_shared};
+pub use imp::{
+    Transfer, copy_shaped, copy_tcp, copy_tcp_with_half_close, dup_socket, enabled,
+    register_shared,
+};

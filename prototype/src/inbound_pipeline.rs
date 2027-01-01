@@ -17,7 +17,7 @@ use xcommon::finalmask::proxy_protocol::HeaderParser;
 use crate::log::{self, Level};
 use crate::metrics::{ActiveConnGuard, InboundCounters};
 use crate::state::Traffic;
-use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, accept_tcp, canonical_address};
+use crate::{CONNECT_TIMEOUT, accept_tcp, canonical_address, max_inbound_connections};
 
 /// Lightweight cancellation token backed by `tokio::sync::watch<bool>`,
 /// providing uniform graceful drain and shutdown across all inbounds.
@@ -103,7 +103,7 @@ impl TcpAcceptor {
             protocol,
             traffic,
             shutdown,
-            MAX_INBOUND_CONNECTIONS,
+            max_inbound_connections(),
         )
     }
 
