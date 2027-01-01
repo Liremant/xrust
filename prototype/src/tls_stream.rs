@@ -388,9 +388,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
         ech: Option<&crate::ech_server::EchServerConfig>,
     ) -> io::Result<Self> {
         if let Some(ech_cfg) = ech
-            && let Ok(crate::ech_server::EchDecryptOutcome::Decrypted {
-                inner_tls_record, ..
-            }) = ech_cfg.process_client_hello(&preface)
+            && let Ok(Some(inner_tls_record)) = ech_cfg.process_client_hello_for_tls_record(&preface)
         {
             let outer_record_len = if preface.len() >= HEADER_SIZE && preface[0] == 0x16 {
                 let len = HEADER_SIZE + usize::from(u16::from_be_bytes([preface[3], preface[4]]));

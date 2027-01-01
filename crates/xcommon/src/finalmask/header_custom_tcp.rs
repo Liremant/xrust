@@ -127,7 +127,7 @@ impl TcpHeaderEngine {
             server,
             crypto,
             key: state_key(local, remote),
-            ctx: EvalCtx::with_addrs(local, remote),
+            ctx: EvalCtx::with_addrs_fast(local, remote),
             phases,
             pos: 0,
             item: 0,

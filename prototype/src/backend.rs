@@ -7,10 +7,9 @@ use anyhow::{Context as _, Result};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::api_clash::{ClashApiState, ConnectionMetadata};
+use crate::api_clash::{ClashApiState, ClashConnectionHandle};
 use crate::egress::Egress;
 use crate::go_router::GoRouter;
 use crate::routing::{Host, Router, Target};
@@ -68,6 +67,34 @@ impl Backend {
         sniffing: &Sniffing,
         detected: &Detected,
     ) -> Result<(Box<dyn Tunnel>, Option<String>)> {
+        let (stream, tag, clash_handle) = self
+            .open_tcp_metered(flow, target, sniffing, detected)
+            .await?;
+        let stream = match clash_handle {
+            Some(handle) => Box::new(ClashTrackedTunnel {
+                inner: stream,
+                handle,
+            }) as Box<dyn Tunnel>,
+            None => stream,
+        };
+        Ok((stream, tag))
+    }
+
+    /// Opens an outbound TCP tunnel and returns any [`ClashConnectionHandle`] separately
+    /// so callers using [`crate::state::Metered`] can attach Clash tracking/cancellation
+    /// directly to `Meter` without wrapping `Box<dyn Tunnel>` (preserving `splice(2)` and
+    /// lock-free `TcpStream::into_split()`).
+    pub async fn open_tcp_metered(
+        &self,
+        flow: Flow<'_>,
+        target: &Target,
+        sniffing: &Sniffing,
+        detected: &Detected,
+    ) -> Result<(
+        Box<dyn Tunnel>,
+        Option<String>,
+        Option<ClashConnectionHandle>,
+    )> {
         // Xray's dialer gives TCP alone 16 s; this covers the whole way out, so a
         // lost SYN or DNS packet is retried instead of failing the session.
         const CONNECT: Duration = Duration::from_secs(16);
@@ -144,14 +171,13 @@ impl Backend {
                                 &route.egress,
                                 started.elapsed(),
                             );
-                            let stream = wrap_clash_tracked(
-                                stream,
+                            let handle = create_clash_handle(
                                 clash_api.as_ref(),
                                 flow,
                                 &route.target,
                                 Some(&route.tag),
                             );
-                            Ok((stream, Some(route.tag)))
+                            Ok((stream, Some(route.tag), handle))
                         }
                         Err(first_err) => {
                             router.report_dial_failure(&route.tag, &route.egress);
@@ -210,14 +236,13 @@ impl Backend {
                                                 &alt_egress,
                                                 attempt_started.elapsed(),
                                             );
-                                            let stream = wrap_clash_tracked(
-                                                stream,
+                                            let handle = create_clash_handle(
                                                 clash_api.as_ref(),
                                                 flow,
                                                 &route.target,
                                                 Some(&alt_tag),
                                             );
-                                            return Ok((stream, Some(alt_tag)));
+                                            return Ok((stream, Some(alt_tag), handle));
                                         }
                                         Err(_) => {
                                             router.report_dial_failure(&alt_tag, &alt_egress);
@@ -236,8 +261,8 @@ impl Backend {
                     // Xray sends its response after it receives origin data. Expose the
                     // writer immediately and strip the header in the independent reader.
                     let stream: Box<dyn Tunnel> = Box::new(RelayTcp::new(stream));
-                    let stream = wrap_clash_tracked(stream, clash_api.as_ref(), flow, target, None);
-                    Ok((stream, None))
+                    let handle = create_clash_handle(clash_api.as_ref(), flow, target, None);
+                    Ok((stream, None, handle))
                 }
             }
         })
@@ -252,53 +277,35 @@ impl Backend {
     }
 }
 
-fn wrap_clash_tracked(
-    inner: Box<dyn Tunnel>,
+fn create_clash_handle(
     clash_api: Option<&Arc<ClashApiState>>,
     flow: Flow<'_>,
     target: &Target,
     outbound_tag: Option<&str>,
-) -> Box<dyn Tunnel> {
-    let Some(clash) = clash_api else {
-        return inner;
+) -> Option<ClashConnectionHandle> {
+    let clash = clash_api?;
+    let (host, dest_ip): (Arc<str>, Option<std::net::IpAddr>) = match &target.host {
+        Host::Ip(ip) => (Arc::from(""), Some(*ip)),
+        Host::Name(name) => (Arc::from(name.as_str()), None),
     };
-    let (host, destination_ip) = match &target.host {
-        Host::Ip(ip) => (String::new(), ip.to_string()),
-        Host::Name(name) => (name.clone(), String::new()),
-    };
-    let metadata = ConnectionMetadata {
-        network: "tcp".to_owned(),
-        kind: flow.inbound.to_owned(),
-        source_ip: flow.peer.ip().to_string(),
-        destination_ip,
-        source_port: flow.peer.port().to_string(),
-        destination_port: target.port.to_string(),
+    let chains = outbound_tag.map(|t| vec![Arc::from(t)]).unwrap_or_default();
+    Some(clash.track_connection_handle(
+        "tcp",
+        flow.inbound,
+        flow.peer,
+        dest_ip,
+        target.port,
         host,
-        dns_mode: "normal".to_owned(),
-    };
-    let chains = outbound_tag.map(|t| vec![t.to_owned()]).unwrap_or_default();
-    let (conn_id, cancel) = clash.track_connection(metadata, chains, "MATCH", "");
-    Box::new(ClashTrackedTunnel {
-        inner,
-        clash: clash.clone(),
-        conn_id,
-        cancel,
-    })
+        chains,
+        "MATCH",
+        "",
+    ))
 }
 
-/// RAII tunnel wrapper that registers a live connection with [`ClashApiState`],
-/// untracks it on drop, and aborts I/O when cancelled via `DELETE /connections/:id`.
+/// RAII tunnel wrapper for callers of `Backend::open_tcp` that do not attach a [`crate::state::Meter`].
 struct ClashTrackedTunnel {
     inner: Box<dyn Tunnel>,
-    clash: Arc<ClashApiState>,
-    conn_id: String,
-    cancel: CancellationToken,
-}
-
-impl Drop for ClashTrackedTunnel {
-    fn drop(&mut self) {
-        self.clash.untrack_connection(&self.conn_id);
-    }
+    handle: ClashConnectionHandle,
 }
 
 impl AsyncRead for ClashTrackedTunnel {
@@ -307,7 +314,7 @@ impl AsyncRead for ClashTrackedTunnel {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.cancel.is_cancelled() {
+        if self.handle.is_cancelled() {
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "connection closed by Clash API",
@@ -318,7 +325,7 @@ impl AsyncRead for ClashTrackedTunnel {
         if let Poll::Ready(Ok(())) = &res {
             let read = buf.filled().len().saturating_sub(before) as u64;
             if read > 0 {
-                self.clash.record_traffic(0, read);
+                self.handle.record_traffic(0, read);
             }
         }
         res
@@ -331,7 +338,7 @@ impl AsyncWrite for ClashTrackedTunnel {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.cancel.is_cancelled() {
+        if self.handle.is_cancelled() {
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "connection closed by Clash API",
@@ -341,7 +348,7 @@ impl AsyncWrite for ClashTrackedTunnel {
         if let Poll::Ready(Ok(written)) = &res
             && *written > 0
         {
-            self.clash.record_traffic(*written as u64, 0);
+            self.handle.record_traffic(*written as u64, 0);
         }
         res
     }

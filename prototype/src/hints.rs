@@ -12,8 +12,8 @@ use serde::Deserialize;
 pub use xcommon::hints::{
     CAP_V1, DEFAULT_TTL_SECS, FLAG_BANDWIDTH_KNOWN, FLAG_DRAINING, FLAG_OVERLOADED, NodeHint,
     RequestAddons, decode_request_addons, decode_response_addons, effective_delay,
-    effective_delay_ms, encode_request_addons, encode_response_addons, hint_decay,
-    parse_bandwidth_bps,
+    effective_delay_ms, encode_request_addons, encode_request_addons_into, encode_response_addons,
+    hint_decay, parse_bandwidth_bps,
 };
 
 use crate::metrics::MetricsRegistry;

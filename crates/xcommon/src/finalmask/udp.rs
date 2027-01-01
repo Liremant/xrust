@@ -1244,7 +1244,7 @@ impl HeaderCustomUdp {
 
     fn eval_ctx(&self, peer: SocketAddr, uses_metadata: bool) -> EvalCtx {
         if uses_metadata {
-            EvalCtx::with_addrs(self.local, Some(peer))
+            EvalCtx::with_addrs_fast(self.local, Some(peer))
         } else {
             EvalCtx::new()
         }

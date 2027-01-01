@@ -2663,7 +2663,7 @@ impl Router {
     ) -> Result<Route> {
         let bans = crate::tblocker::registry();
         ensure!(
-            !bans.is_ip_banned(flow.peer.ip()) && !bans.is_user_banned(flow.email, flow.id),
+            !bans.is_banned(flow.peer.ip(), flow.email, flow.id),
             "client is temporarily banned"
         );
         // Single lock-free policy snapshot shared across fakedns, pass 1, and DNS extraction.
@@ -2673,7 +2673,7 @@ impl Router {
             Host::Name(_) => None,
         };
         let faked_name = if sniffing.wants_fakedns() {
-            target_ip.and_then(|ip| policy.fakedns.as_ref()?.lookup(ip))
+            target_ip.and_then(|ip| policy.fakedns.as_ref()?.lookup_arc(ip))
         } else {
             None
         };
@@ -2892,7 +2892,7 @@ impl Router {
         let connect_target: Cow<'_, Target> = if has_override && !route_only {
             let name = match sniffed_name {
                 Some(s) => s.to_owned(),
-                None => faked_name.unwrap_or_default(),
+                None => faked_name.as_deref().unwrap_or_default().to_owned(),
             };
             Cow::Owned(Target {
                 host: Host::Name(name),

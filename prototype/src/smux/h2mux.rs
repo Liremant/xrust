@@ -21,7 +21,7 @@ const MAX_CONCURRENT_STREAMS: u32 = 250;
 const H2_CLIENT_INITIAL_WINDOW: u32 = 4 << 20;
 // Keep server initial stream window below 512 KiB so slow/stalled readers
 // still exert flow-control backpressure while 4x above RFC 7540's 64 KiB default.
-const H2_SERVER_INITIAL_WINDOW: u32 = 256 * 1024;
+const H2_SERVER_INITIAL_WINDOW: u32 = 4 << 20;
 const H2_CONNECTION_WINDOW: u32 = 16 << 20;
 const H2_CLIENT_MAX_FRAME_SIZE: u32 = 64 * 1024;
 

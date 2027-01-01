@@ -543,7 +543,7 @@ async fn h2mux_force_reset_releases_real_socket_and_blocked_io() -> Result<()> {
             let mut writer = client
                 .open(&target, false, || async { panic!("unexpected redial") })
                 .await?;
-            let data = vec![1; 512 * 1024];
+            let data = vec![1; 5 * 1024 * 1024];
             let read = reader.read_u8();
             let write = writer.write_all(&data);
             tokio::pin!(read, write);

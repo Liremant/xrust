@@ -3076,9 +3076,10 @@ impl VlessProxy {
         } else {
             0
         };
-        let addons = crate::hints::encode_request_addons(flow, hint_cap);
-        request.push(addons.len() as u8);
-        request.extend_from_slice(&addons);
+        let addons_len_pos = request.len();
+        request.push(0);
+        crate::hints::encode_request_addons_into(&mut request, flow, hint_cap);
+        request[addons_len_pos] = (request.len() - addons_len_pos - 1) as u8;
         request.push(command);
         if !matches!(command, 3 | 4) {
             put_target(&mut request, target);

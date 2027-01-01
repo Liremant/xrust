@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use regex::RegexSet;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
@@ -1123,65 +1123,19 @@ fn read_ip_addr(reader: &mut BinReader<'_>) -> Result<IpAddr> {
     }
 }
 
-/// Decompose an inclusive `[from, to]` IP range into CIDR blocks and add to `builder`.
+/// Add an inclusive `[from, to]` IP range directly to `builder` without CIDR decomposition.
 fn add_ip_range(builder: &mut IpRangeSetBuilder, from: IpAddr, to: IpAddr) -> Result<()> {
     match (from, to) {
         (IpAddr::V4(start), IpAddr::V4(end)) => {
-            let mut cur = u32::from(start);
-            let end_u = u32::from(end);
-            ensure!(cur <= end_u, "invalid IPv4 range in SRS IPSet");
-            loop {
-                let trailing = cur.trailing_zeros();
-                let max_span = end_u - cur;
-                let mut prefix = 32 - trailing;
-                while prefix < 32 {
-                    let span = (1u32 << (32 - prefix)) - 1;
-                    if span <= max_span {
-                        break;
-                    }
-                    prefix += 1;
-                }
-                let net = Ipv4Net::new(Ipv4Addr::from(cur), prefix as u8)?;
-                builder.add_v4(net);
-                let step = if prefix == 0 {
-                    u32::MAX
-                } else {
-                    (1u32 << (32 - prefix)) - 1
-                };
-                if cur.saturating_add(step) >= end_u {
-                    break;
-                }
-                cur = cur + step + 1;
-            }
+            let (start_u, end_u) = (u32::from(start), u32::from(end));
+            ensure!(start_u <= end_u, "invalid IPv4 range in SRS IPSet");
+            builder.add_v4_range(start_u, end_u);
             Ok(())
         }
         (IpAddr::V6(start), IpAddr::V6(end)) => {
-            let mut cur = u128::from(start);
-            let end_u = u128::from(end);
-            ensure!(cur <= end_u, "invalid IPv6 range in SRS IPSet");
-            loop {
-                let trailing = cur.trailing_zeros();
-                let max_span = end_u - cur;
-                let mut prefix = 128 - trailing;
-                while prefix < 128 {
-                    let span = (1u128 << (128 - prefix)) - 1;
-                    if span <= max_span {
-                        break;
-                    }
-                    prefix += 1;
-                }
-                let net = Ipv6Net::new(Ipv6Addr::from(cur), prefix as u8)?;
-                builder.add_v6(net);
-                let step = if prefix == 0 {
-                    u128::MAX
-                } else {
-                    (1u128 << (128 - prefix)) - 1
-                };
-                if cur.saturating_add(step) >= end_u {
-                    break;
-                }
-                cur = cur + step + 1;
-            }
+            let (start_u, end_u) = (u128::from(start), u128::from(end));
+            ensure!(start_u <= end_u, "invalid IPv6 range in SRS IPSet");
+            builder.add_v6_range(start_u, end_u);
             Ok(())
         }
         _ => bail!("mismatched IP address families in SRS IPSet"),

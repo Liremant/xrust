@@ -3110,7 +3110,7 @@ async fn vless_session_inner(
         if sing {
             let bans = tblocker::registry();
             ensure!(
-                !bans.is_ip_banned(peer.ip()) && !bans.is_user_banned(&user.email, id),
+                !bans.is_banned(peer.ip(), &user.email, id),
                 "client is temporarily banned"
             );
         }
@@ -3279,19 +3279,21 @@ async fn open_metered_tcp_level(
     detected: &sniff::Detected,
     level: u32,
 ) -> Result<Metered<Box<dyn Tunnel>>> {
-    let (origin, tag) = Box::pin(backend.open_tcp(flow, target, sniffing, detected)).await?;
-    Ok(Metered::new(
-        origin,
-        Meter::new_with_id_level(
-            traffic,
-            flow.inbound,
-            tag.as_deref(),
-            flow.email,
-            flow.id,
-            flow.peer.ip(),
-            level,
-        ),
-    ))
+    let (origin, tag, clash_handle) =
+        Box::pin(backend.open_tcp_metered(flow, target, sniffing, detected)).await?;
+    let mut meter = Meter::new_with_id_level(
+        traffic,
+        flow.inbound,
+        tag.as_deref(),
+        flow.email,
+        flow.id,
+        flow.peer.ip(),
+        level,
+    );
+    if let Some(handle) = clash_handle {
+        meter = meter.with_clash_tracker(handle);
+    }
+    Ok(Metered::new(origin, meter))
 }
 
 async fn open_sniffed_tcp(
@@ -3789,7 +3791,7 @@ async fn read_vision_prefix(
             direct
                 .context("direct Vision is only supported for TCP")?
                 .store(true, Ordering::Relaxed);
-            crate::log::debug("proxy/proxy", "Vision uplink switched to direct");
+            crate::log_debug!("proxy/proxy", "Vision uplink switched to direct");
         }
         if command != 0 {
             batch.flush(writer).await?;
@@ -4300,7 +4302,7 @@ async fn relay_vision_padded(
             write.flush().await?;
             dirty = false;
             direct.switch.store(true, Ordering::Relaxed);
-            crate::log::debug("proxy/proxy", "Vision padded stream switched to direct");
+            crate::log_debug!("proxy/proxy", "Vision padded stream switched to direct");
             if res.raw_tail_start < length {
                 write.write_all(&buffer[res.raw_tail_start..length]).await?;
             }
@@ -4490,7 +4492,7 @@ impl<R> VisionStreamReader<R> {
                 ));
             };
             direct.store(true, Ordering::Relaxed);
-            crate::log::debug("proxy/proxy", "Vision uplink switched to direct");
+            crate::log_debug!("proxy/proxy", "Vision uplink switched to direct");
             self.switched_direct = true;
             self.state = if self.stop_on_direct {
                 VisionReadState::Stopped
