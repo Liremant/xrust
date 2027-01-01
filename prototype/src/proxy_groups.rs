@@ -11,9 +11,9 @@
 //!   live `select()` switching for Clash API `PUT /proxies/:name`, latency tracking,
 //!   and `list_groups()` for `GET /proxies`.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
@@ -302,10 +302,24 @@ pub struct ProxyGroupStatus {
     pub all: Vec<String>,
 }
 
+struct UrlTestState {
+    sticky: Option<Arc<str>>,
+    cached_version: u64,
+    cached_pick: Option<Arc<str>>,
+}
+
 struct GroupState {
     config: ProxyGroupConfig,
-    /// Selected member for `Select`, or sticky best member for `UrlTest`.
-    selected: RwLock<Option<String>>,
+    /// Prebuilt expanded candidate members (`config.proxies` + `use_providers`).
+    candidates: RwLock<Arc<[Arc<str>]>>,
+    /// Selected member for `Select`.
+    selected: RwLock<Option<Arc<str>>>,
+    /// Cached `UrlTest` sticky winner and versioned pick.
+    url_test: RwLock<UrlTestState>,
+    /// Cached `Fallback` versioned pick.
+    fallback_cache: RwLock<(u64, Option<Arc<str>>)>,
+    /// Cached `LoadBalance` versioned alive/untested pool.
+    lb_pool: RwLock<(u64, Arc<[Arc<str>]>)>,
     /// Round-robin cursor for `LoadBalance`.
     rr_cursor: AtomicUsize,
 }
@@ -313,52 +327,90 @@ struct GroupState {
 /// Manages proxy groups, subscription providers, latency measurements, and
 /// recursive target resolution.
 pub struct ProxyGroupManager {
-    /// Preserves insertion order for `list_groups()`.
-    group_order: Vec<String>,
-    groups: HashMap<String, GroupState>,
+    /// Dense group storage preserving insertion order for `list_groups()`.
+    groups: Vec<GroupState>,
+    /// Lookup table from group name to dense index in `groups`.
+    group_index: HashMap<Box<str>, usize>,
     providers: HashMap<String, ProxyProviderConfig>,
     /// Parsed subscription nodes keyed by provider name.
     provider_nodes: RwLock<HashMap<String, Vec<SubscriptionNode>>>,
     /// Recorded probe delays: `Some(ms)` = alive, `None` = dead/timeout.
     delays: RwLock<HashMap<String, Option<u32>>>,
+    /// Monotonic version bumped whenever delays or provider nodes change.
+    version: AtomicU64,
 }
 
 impl ProxyGroupManager {
     /// Create a new manager from configured proxy groups and providers.
     pub fn new(groups: Vec<ProxyGroupConfig>, providers: Vec<ProxyProviderConfig>) -> Self {
-        let mut group_order = Vec::with_capacity(groups.len());
-        let mut group_map = HashMap::with_capacity(groups.len());
+        let mut dense_groups = Vec::with_capacity(groups.len());
+        let mut group_index: HashMap<Box<str>, usize> = HashMap::with_capacity(groups.len());
 
         for cfg in groups {
+            let candidates: Arc<[Arc<str>]> =
+                cfg.proxies.iter().map(|s| Arc::from(s.as_str())).collect();
             let initial = if cfg.kind == ProxyGroupType::Select {
-                cfg.proxies.first().cloned()
+                candidates.first().cloned()
             } else {
                 None
             };
-            let name = cfg.name.clone();
-            if !group_map.contains_key(&name) {
-                group_order.push(name.clone());
+            let state = GroupState {
+                config: cfg,
+                candidates: RwLock::new(candidates),
+                selected: RwLock::new(initial),
+                url_test: RwLock::new(UrlTestState {
+                    sticky: None,
+                    cached_version: 0,
+                    cached_pick: None,
+                }),
+                fallback_cache: RwLock::new((0, None)),
+                lb_pool: RwLock::new((0, Arc::from([] as [Arc<str>; 0]))),
+                rr_cursor: AtomicUsize::new(0),
+            };
+            if let Some(&idx) = group_index.get(state.config.name.as_str()) {
+                dense_groups[idx] = state;
+            } else {
+                let idx = dense_groups.len();
+                group_index.insert(state.config.name.clone().into_boxed_str(), idx);
+                dense_groups.push(state);
             }
-            group_map.insert(
-                name,
-                GroupState {
-                    config: cfg,
-                    selected: RwLock::new(initial),
-                    rr_cursor: AtomicUsize::new(0),
-                },
-            );
         }
 
         let provider_map: HashMap<String, ProxyProviderConfig> =
             providers.into_iter().map(|p| (p.name.clone(), p)).collect();
 
         Self {
-            group_order,
-            groups: group_map,
+            groups: dense_groups,
+            group_index,
             providers: provider_map,
             provider_nodes: RwLock::new(HashMap::new()),
             delays: RwLock::new(HashMap::new()),
+            version: AtomicU64::new(1),
         }
+    }
+
+    fn build_candidates(
+        config: &ProxyGroupConfig,
+        pnodes: &HashMap<String, Vec<SubscriptionNode>>,
+    ) -> Arc<[Arc<str>]> {
+        let mut total = config.proxies.len();
+        for prov in &config.use_providers {
+            if let Some(nodes) = pnodes.get(prov) {
+                total += nodes.len();
+            }
+        }
+        let mut out: Vec<Arc<str>> = Vec::with_capacity(total);
+        for p in &config.proxies {
+            out.push(Arc::from(p.as_str()));
+        }
+        for prov in &config.use_providers {
+            if let Some(nodes) = pnodes.get(prov) {
+                for node in nodes {
+                    out.push(Arc::from(node.tag.as_str()));
+                }
+            }
+        }
+        Arc::from(out)
     }
 
     /// Replace the parsed nodes for a registered `proxy-provider`.
@@ -371,19 +423,30 @@ impl ProxyGroupManager {
             self.providers.contains_key(provider),
             "unknown proxy-provider: {provider}"
         );
-        self.provider_nodes
-            .write()
-            .expect("provider_nodes lock poisoned")
-            .insert(provider.to_owned(), nodes);
+        {
+            let mut pnodes = self
+                .provider_nodes
+                .write()
+                .expect("provider_nodes lock poisoned");
+            pnodes.insert(provider.to_owned(), nodes);
+            for state in &self.groups {
+                if state.config.use_providers.iter().any(|p| p == provider) {
+                    let rebuilt = Self::build_candidates(&state.config, &pnodes);
+                    *state.candidates.write().expect("candidates lock poisoned") = rebuilt;
+                }
+            }
+        }
+        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     /// Live-switch the active proxy for a `select` group (Clash API `PUT /proxies/:name`).
     pub fn select(&self, group: &str, proxy: &str) -> Result<()> {
-        let state = self
-            .groups
+        let &idx = self
+            .group_index
             .get(group)
             .with_context(|| format!("unknown proxy group: {group}"))?;
+        let state = &self.groups[idx];
 
         if state.config.kind != ProxyGroupType::Select {
             bail!(
@@ -392,13 +455,14 @@ impl ProxyGroupManager {
             );
         }
 
-        let candidates = self.candidates_for(state);
-        ensure!(
-            candidates.iter().any(|c| c == proxy),
-            "proxy '{proxy}' is not a member of group '{group}'"
-        );
+        let candidates = self.candidates_arc(state);
+        let chosen = candidates
+            .iter()
+            .find(|c| c.as_ref() == proxy)
+            .cloned()
+            .with_context(|| format!("proxy '{proxy}' is not a member of group '{group}'"))?;
 
-        *state.selected.write().expect("selected lock poisoned") = Some(proxy.to_owned());
+        *state.selected.write().expect("selected lock poisoned") = Some(chosen);
         Ok(())
     }
 
@@ -406,10 +470,59 @@ impl ProxyGroupManager {
     ///
     /// Pass `Some(delay_ms)` when alive, or `None` when unreachable / timed out.
     pub fn record_delay(&self, proxy: &str, delay_ms: Option<u32>) {
-        self.delays
-            .write()
-            .expect("delays lock poisoned")
-            .insert(proxy.to_owned(), delay_ms);
+        let changed = {
+            let mut map = self.delays.write().expect("delays lock poisoned");
+            if let Some(slot) = map.get_mut(proxy) {
+                if *slot == delay_ms {
+                    false
+                } else {
+                    *slot = delay_ms;
+                    true
+                }
+            } else {
+                map.insert(proxy.to_owned(), delay_ms);
+                true
+            }
+        };
+        if changed {
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Recursively resolve `tag` to a leaf outbound tag as `Arc<str>`, with cycle protection.
+    ///
+    /// - If `tag` is not a known group, returns `Some(Arc::from(tag))`.
+    /// - If a cycle is encountered or a group has no viable candidate, returns `None`.
+    pub fn resolve_arc(&self, tag: &str) -> Option<Arc<str>> {
+        let Some(&first_idx) = self.group_index.get(tag) else {
+            return Some(Arc::from(tag));
+        };
+
+        let use_mask = self.groups.len() <= 64;
+        let mut visited_mask: u64 = 0;
+        let mut visited_vec: Vec<usize> = Vec::new();
+        let mut idx = first_idx;
+
+        loop {
+            if use_mask {
+                let bit = 1u64 << idx;
+                if visited_mask & bit != 0 {
+                    return None;
+                }
+                visited_mask |= bit;
+            } else {
+                if visited_vec.contains(&idx) {
+                    return None;
+                }
+                visited_vec.push(idx);
+            }
+
+            let next = self.pick_member(&self.groups[idx])?;
+            match self.group_index.get(next.as_ref()) {
+                Some(&next_idx) => idx = next_idx,
+                None => return Some(next),
+            }
+        }
     }
 
     /// Recursively resolve `tag` to a leaf outbound tag, with cycle protection.
@@ -417,31 +530,22 @@ impl ProxyGroupManager {
     /// - If `tag` is not a known group, returns `Some(tag.to_owned())`.
     /// - If a cycle is encountered or a group has no viable candidate, returns `None`.
     pub fn resolve(&self, tag: &str) -> Option<String> {
-        let mut visited = HashSet::new();
-        self.resolve_inner(tag, &mut visited)
-    }
-
-    fn resolve_inner(&self, tag: &str, visited: &mut HashSet<String>) -> Option<String> {
-        let Some(state) = self.groups.get(tag) else {
+        if !self.group_index.contains_key(tag) {
             return Some(tag.to_owned());
-        };
-
-        if !visited.insert(tag.to_owned()) {
-            return None;
         }
-
-        let next = self.pick_member(state)?;
-        self.resolve_inner(&next, visited)
+        self.resolve_arc(tag).map(|s| s.to_string())
     }
 
     /// Return status snapshots for all configured groups (for Clash API `GET /proxies`).
     pub fn list_groups(&self) -> Vec<ProxyGroupStatus> {
-        self.group_order
+        self.groups
             .iter()
-            .filter_map(|name| self.groups.get(name))
             .map(|state| {
-                let all = self.candidates_for(state);
-                let now = self.peek_current_member(state, &all);
+                let candidates = self.candidates_arc(state);
+                let now = self
+                    .peek_current_member(state, &candidates)
+                    .map(|s| s.to_string());
+                let all = candidates.iter().map(|s| s.to_string()).collect();
                 ProxyGroupStatus {
                     name: state.config.name.clone(),
                     kind: state.config.kind,
@@ -452,84 +556,119 @@ impl ProxyGroupManager {
             .collect()
     }
 
-    fn candidates_for(&self, state: &GroupState) -> Vec<String> {
-        let mut out = state.config.proxies.clone();
-        if !state.config.use_providers.is_empty() {
-            let pnodes = self
-                .provider_nodes
-                .read()
-                .expect("provider_nodes lock poisoned");
-            for prov in &state.config.use_providers {
-                if let Some(nodes) = pnodes.get(prov) {
-                    for node in nodes {
-                        out.push(node.tag.clone());
+    #[inline]
+    fn candidates_arc(&self, state: &GroupState) -> Arc<[Arc<str>]> {
+        Arc::clone(&state.candidates.read().expect("candidates lock poisoned"))
+    }
+
+    fn pick_member(&self, state: &GroupState) -> Option<Arc<str>> {
+        match state.config.kind {
+            ProxyGroupType::Select => {
+                let candidates = self.candidates_arc(state);
+                if candidates.is_empty() {
+                    return None;
+                }
+                let sel = state
+                    .selected
+                    .read()
+                    .expect("selected lock poisoned")
+                    .clone();
+                match sel {
+                    Some(ref s) if candidates.iter().any(|c| c.as_ref() == s.as_ref()) => {
+                        Some(Arc::clone(s))
                     }
-                }
-            }
-        }
-        out
-    }
-
-    fn pick_member(&self, state: &GroupState) -> Option<String> {
-        let candidates = self.candidates_for(state);
-        if candidates.is_empty() {
-            return None;
-        }
-
-        match state.config.kind {
-            ProxyGroupType::Select => {
-                let sel = state
-                    .selected
-                    .read()
-                    .expect("selected lock poisoned")
-                    .clone();
-                match sel {
-                    Some(ref s) if candidates.iter().any(|c| c == s) => Some(s.clone()),
-                    _ => candidates.into_iter().next(),
-                }
-            }
-            ProxyGroupType::UrlTest => self.pick_url_test(state, &candidates),
-            ProxyGroupType::Fallback => self.pick_fallback(&candidates),
-            ProxyGroupType::LoadBalance => self.pick_load_balance(state, &candidates),
-        }
-    }
-
-    fn peek_current_member(&self, state: &GroupState, candidates: &[String]) -> Option<String> {
-        if candidates.is_empty() {
-            return None;
-        }
-        match state.config.kind {
-            ProxyGroupType::Select => {
-                let sel = state
-                    .selected
-                    .read()
-                    .expect("selected lock poisoned")
-                    .clone();
-                match sel {
-                    Some(ref s) if candidates.iter().any(|c| c == s) => Some(s.clone()),
                     _ => candidates.first().cloned(),
                 }
             }
-            ProxyGroupType::UrlTest => self.pick_url_test(state, candidates),
-            ProxyGroupType::Fallback => self.pick_fallback(candidates),
+            ProxyGroupType::UrlTest => self.pick_url_test(state),
+            ProxyGroupType::Fallback => self.pick_fallback(state),
+            ProxyGroupType::LoadBalance => self.pick_load_balance(state),
+        }
+    }
+
+    fn peek_current_member(&self, state: &GroupState, candidates: &[Arc<str>]) -> Option<Arc<str>> {
+        if candidates.is_empty() {
+            return None;
+        }
+        match state.config.kind {
+            ProxyGroupType::Select => {
+                let sel = state
+                    .selected
+                    .read()
+                    .expect("selected lock poisoned")
+                    .clone();
+                match sel {
+                    Some(ref s) if candidates.iter().any(|c| c.as_ref() == s.as_ref()) => {
+                        Some(Arc::clone(s))
+                    }
+                    _ => candidates.first().cloned(),
+                }
+            }
+            ProxyGroupType::UrlTest => {
+                let cur_ver = self.version.load(Ordering::Acquire);
+                let sticky = {
+                    let ut = state.url_test.read().expect("url_test lock poisoned");
+                    if ut.cached_version == cur_ver {
+                        return ut.cached_pick.clone();
+                    }
+                    ut.sticky.clone()
+                };
+                let delays = self.delays.read().expect("delays lock poisoned");
+                let (_, pick) = Self::compute_url_test(
+                    candidates,
+                    &delays,
+                    state.config.tolerance_ms,
+                    sticky.as_ref(),
+                );
+                pick
+            }
+            ProxyGroupType::Fallback => {
+                let cur_ver = self.version.load(Ordering::Acquire);
+                {
+                    let fb = state
+                        .fallback_cache
+                        .read()
+                        .expect("fallback_cache lock poisoned");
+                    if fb.0 == cur_ver {
+                        return fb.1.clone();
+                    }
+                }
+                let delays = self.delays.read().expect("delays lock poisoned");
+                Self::compute_fallback(candidates, &delays)
+            }
             ProxyGroupType::LoadBalance => {
-                let pool = self.alive_or_untested(candidates);
+                let cur_ver = self.version.load(Ordering::Acquire);
+                {
+                    let lb = state.lb_pool.read().expect("lb_pool lock poisoned");
+                    if lb.0 == cur_ver {
+                        return if lb.1.is_empty() {
+                            None
+                        } else {
+                            let idx = state.rr_cursor.load(Ordering::Relaxed) % lb.1.len();
+                            Some(Arc::clone(&lb.1[idx]))
+                        };
+                    }
+                }
+                let pool = self.compute_alive_or_untested(candidates);
                 if pool.is_empty() {
                     None
                 } else {
                     let idx = state.rr_cursor.load(Ordering::Relaxed) % pool.len();
-                    Some(pool[idx].clone())
+                    Some(Arc::clone(&pool[idx]))
                 }
             }
         }
     }
 
-    fn pick_url_test(&self, state: &GroupState, candidates: &[String]) -> Option<String> {
-        let delays = self.delays.read().expect("delays lock poisoned");
-
-        let mut best: Option<(&String, u32)> = None;
+    fn compute_url_test(
+        candidates: &[Arc<str>],
+        delays: &HashMap<String, Option<u32>>,
+        tolerance_ms: u32,
+        current_sticky: Option<&Arc<str>>,
+    ) -> (Option<Arc<str>>, Option<Arc<str>>) {
+        let mut best: Option<(&Arc<str>, u32)> = None;
         for c in candidates {
-            if let Some(Some(ms)) = delays.get(c) {
+            if let Some(Some(ms)) = delays.get(c.as_ref()) {
                 if best.is_none_or(|(_, best_ms)| *ms < best_ms) {
                     best = Some((c, *ms));
                 }
@@ -537,60 +676,155 @@ impl ProxyGroupManager {
         }
 
         if let Some((best_tag, best_ms)) = best {
-            let tolerance = state.config.tolerance_ms;
-            let mut sel = state.selected.write().expect("selected lock poisoned");
-            if let Some(ref current) = *sel {
-                if candidates.iter().any(|c| c == current) {
-                    if let Some(Some(cur_ms)) = delays.get(current) {
-                        if *cur_ms <= best_ms.saturating_add(tolerance) {
-                            return Some(current.clone());
+            if let Some(current) = current_sticky {
+                if candidates.iter().any(|c| c.as_ref() == current.as_ref()) {
+                    if let Some(Some(cur_ms)) = delays.get(current.as_ref()) {
+                        if *cur_ms <= best_ms.saturating_add(tolerance_ms) {
+                            return (Some(Arc::clone(current)), Some(Arc::clone(current)));
                         }
                     }
                 }
             }
-            *sel = Some(best_tag.clone());
-            return Some(best_tag.clone());
+            return (Some(Arc::clone(best_tag)), Some(Arc::clone(best_tag)));
         }
 
-        // No candidate has an alive measurement yet: fall back to first untested candidate.
-        candidates
+        // No candidate has an alive measurement yet: fall back to first untested candidate,
+        // preserving any existing sticky member.
+        let pick = candidates
             .iter()
-            .find(|c| !delays.contains_key(*c))
-            .cloned()
+            .find(|c| !delays.contains_key(c.as_ref()))
+            .cloned();
+        (current_sticky.cloned(), pick)
     }
 
-    fn pick_fallback(&self, candidates: &[String]) -> Option<String> {
-        let delays = self.delays.read().expect("delays lock poisoned");
+    fn pick_url_test(&self, state: &GroupState) -> Option<Arc<str>> {
+        let cur_ver = self.version.load(Ordering::Acquire);
+        let prev_sticky = {
+            let ut = state.url_test.read().expect("url_test lock poisoned");
+            if ut.cached_version == cur_ver {
+                return ut.cached_pick.clone();
+            }
+            ut.sticky.clone()
+        };
 
+        let candidates = self.candidates_arc(state);
+        if candidates.is_empty() {
+            let mut ut = state.url_test.write().expect("url_test lock poisoned");
+            if ut.cached_version < cur_ver {
+                ut.cached_version = cur_ver;
+                ut.cached_pick = None;
+            }
+            return ut.cached_pick.clone();
+        }
+
+        let (new_sticky, pick) = {
+            let delays = self.delays.read().expect("delays lock poisoned");
+            Self::compute_url_test(
+                &candidates,
+                &delays,
+                state.config.tolerance_ms,
+                prev_sticky.as_ref(),
+            )
+        };
+
+        let mut ut = state.url_test.write().expect("url_test lock poisoned");
+        if ut.cached_version >= cur_ver {
+            return ut.cached_pick.clone();
+        }
+        ut.sticky = new_sticky;
+        ut.cached_version = cur_ver;
+        ut.cached_pick = pick.clone();
+        pick
+    }
+
+    fn compute_fallback(
+        candidates: &[Arc<str>],
+        delays: &HashMap<String, Option<u32>>,
+    ) -> Option<Arc<str>> {
         // First explicitly alive candidate in configured order.
         if let Some(alive) = candidates
             .iter()
-            .find(|c| matches!(delays.get(*c), Some(Some(_))))
+            .find(|c| matches!(delays.get(c.as_ref()), Some(Some(_))))
         {
-            return Some(alive.clone());
+            return Some(Arc::clone(alive));
         }
 
         // Otherwise, first untested candidate (if any).
         candidates
             .iter()
-            .find(|c| !delays.contains_key(*c))
+            .find(|c| !delays.contains_key(c.as_ref()))
             .cloned()
     }
 
-    fn pick_load_balance(&self, state: &GroupState, candidates: &[String]) -> Option<String> {
-        let pool = self.alive_or_untested(candidates);
-        if pool.is_empty() {
-            return None;
+    fn pick_fallback(&self, state: &GroupState) -> Option<Arc<str>> {
+        let cur_ver = self.version.load(Ordering::Acquire);
+        {
+            let fb = state
+                .fallback_cache
+                .read()
+                .expect("fallback_cache lock poisoned");
+            if fb.0 == cur_ver {
+                return fb.1.clone();
+            }
         }
-        let idx = state.rr_cursor.fetch_add(1, Ordering::Relaxed) % pool.len();
-        Some(pool[idx].clone())
+
+        let candidates = self.candidates_arc(state);
+        let pick = if candidates.is_empty() {
+            None
+        } else {
+            let delays = self.delays.read().expect("delays lock poisoned");
+            Self::compute_fallback(&candidates, &delays)
+        };
+
+        let mut fb = state
+            .fallback_cache
+            .write()
+            .expect("fallback_cache lock poisoned");
+        if fb.0 < cur_ver {
+            *fb = (cur_ver, pick);
+        }
+        fb.1.clone()
     }
 
-    fn alive_or_untested(&self, candidates: &[String]) -> Vec<String> {
+    fn pick_load_balance(&self, state: &GroupState) -> Option<Arc<str>> {
+        let cur_ver = self.version.load(Ordering::Acquire);
+        {
+            let lb = state.lb_pool.read().expect("lb_pool lock poisoned");
+            if lb.0 == cur_ver {
+                if lb.1.is_empty() {
+                    return None;
+                }
+                let idx = state.rr_cursor.fetch_add(1, Ordering::Relaxed) % lb.1.len();
+                return Some(Arc::clone(&lb.1[idx]));
+            }
+        }
+
+        let candidates = self.candidates_arc(state);
+        let pool: Arc<[Arc<str>]> = if candidates.is_empty() {
+            Arc::from([] as [Arc<str>; 0])
+        } else {
+            Arc::from(self.compute_alive_or_untested(&candidates))
+        };
+
+        let active = {
+            let mut lb = state.lb_pool.write().expect("lb_pool lock poisoned");
+            if lb.0 < cur_ver {
+                *lb = (cur_ver, pool);
+            }
+            Arc::clone(&lb.1)
+        };
+        if active.is_empty() {
+            return None;
+        }
+        let idx = state.rr_cursor.fetch_add(1, Ordering::Relaxed) % active.len();
+        Some(Arc::clone(&active[idx]))
+    }
+
+    fn compute_alive_or_untested(&self, candidates: &[Arc<str>]) -> Vec<Arc<str>> {
         let delays = self.delays.read().expect("delays lock poisoned");
-        let alive: Vec<String> = candidates
+        let alive: Vec<Arc<str>> = candidates
             .iter()
-            .filter(|c| matches!(delays.get(*c), Some(Some(_))))
+            .filter(|c| matches!(delays.get(c.as_ref()), Some(Some(_))))
             .cloned()
             .collect();
         if !alive.is_empty() {
@@ -598,7 +832,7 @@ impl ProxyGroupManager {
         }
         candidates
             .iter()
-            .filter(|c| !delays.contains_key(*c))
+            .filter(|c| !delays.contains_key(c.as_ref()))
             .cloned()
             .collect()
     }
@@ -835,5 +1069,59 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
         assert_eq!(listed[0].name, "SUB_SELECT");
         assert_eq!(listed[0].now.as_deref(), Some("Sub2"));
         assert_eq!(listed[0].all, vec!["manual", "Sub1", "Sub2"]);
+    }
+
+    #[test]
+    fn resolve_arc_and_noop_record_delay_versioning() {
+        let mgr = ProxyGroupManager::new(
+            vec![
+                make_group("AUTO", ProxyGroupType::UrlTest, &["n1", "n2"], 50),
+                make_group("ROOT", ProxyGroupType::Select, &["AUTO"], 0),
+            ],
+            vec![],
+        );
+
+        let v0 = mgr.version.load(Ordering::Acquire);
+        mgr.record_delay("n1", Some(100));
+        let v1 = mgr.version.load(Ordering::Acquire);
+        assert_eq!(v1, v0 + 1);
+
+        // Recording the identical delay must not bump version.
+        mgr.record_delay("n1", Some(100));
+        assert_eq!(mgr.version.load(Ordering::Acquire), v1);
+
+        // Read-only list_groups must not mutate cached url_test state.
+        let listed = mgr.list_groups();
+        assert_eq!(listed[0].now.as_deref(), Some("n1"));
+        assert_eq!(mgr.groups[0].url_test.read().unwrap().cached_version, 0);
+
+        // resolve_arc populates cache and resolves nested groups without String alloc.
+        assert_eq!(mgr.resolve_arc("ROOT").as_deref(), Some("n1"));
+        assert_eq!(mgr.resolve_arc("direct").as_deref(), Some("direct"));
+        assert_eq!(mgr.groups[0].url_test.read().unwrap().cached_version, v1);
+
+        // Updating delay bumps version and refreshes cached winner.
+        mgr.record_delay("n2", Some(20));
+        assert_eq!(mgr.version.load(Ordering::Acquire), v1 + 1);
+        assert_eq!(mgr.resolve_arc("ROOT").as_deref(), Some("n2"));
+    }
+
+    #[test]
+    fn cycle_protection_works_above_64_groups() {
+        let mut groups = Vec::with_capacity(66);
+        for i in 0..64 {
+            groups.push(make_group(
+                &format!("G{i}"),
+                ProxyGroupType::Select,
+                &["leaf"],
+                0,
+            ));
+        }
+        groups.push(make_group("C1", ProxyGroupType::Select, &["C2"], 0));
+        groups.push(make_group("C2", ProxyGroupType::Select, &["C1"], 0));
+
+        let mgr = ProxyGroupManager::new(groups, vec![]);
+        assert_eq!(mgr.resolve_arc("G0").as_deref(), Some("leaf"));
+        assert_eq!(mgr.resolve_arc("C1"), None);
     }
 }
