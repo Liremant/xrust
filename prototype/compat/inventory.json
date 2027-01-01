@@ -170,6 +170,7 @@
         "test_stability.py"
       ],
       "gaps": [
+        "Legacy settings.vnext is still accepted; Xray 26.12.31 requires flat outbound settings.",
         "1-30 byte client ids (UUIDv5 mapping) are refused (divergence vless-uuidv5-ids)"
       ]
     },
@@ -374,6 +375,7 @@
         "profile-shadowsocks-unknown-method"
       ],
       "gaps": [
+        "Legacy settings.servers is still accepted; Xray 26.12.31 requires flat outbound settings.",
         "xchacha20-poly1305 and none ciphers are refused"
       ]
     },

@@ -354,15 +354,15 @@ async fn brief_reader_pause_does_not_truncate_a_full_window() -> Result<()> {
     let (session, queue) = Session::new();
     let mut stream = session.open(3, &[0, 0])?;
     b.write_all(&encode(DATA, 3, &[0])).await?;
-    // One frame beyond the 256 KiB window is ready before the reader runs.
-    for i in 0..17 {
+    // Several frames beyond the 256 KiB window arrive before the reader runs.
+    for i in 0..24 {
         b.write_all(&encode(DATA, 3, &[i; 16384])).await?;
     }
     let (r, w) = tokio::io::split(a);
     let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut buf = vec![0; 16384];
-    for i in 0..17 {
+    for i in 0..24 {
         timeout(Duration::from_secs(1), stream.read_exact(&mut buf)).await??;
         assert!(buf.iter().all(|&b| b == i));
     }

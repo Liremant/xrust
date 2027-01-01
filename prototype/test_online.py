@@ -116,8 +116,7 @@ def client_config(socks, server, user, ip, mux):
         xhttp["headers"] = {"X-Forwarded-For": ip}
     outbound = {
         "protocol": "vless",
-        "settings": {"vnext": [{"address": "127.0.0.1", "port": server,
-                                "users": [{"id": USERS[user], "encryption": "none"}]}]},
+        "settings": {"address": "127.0.0.1", "port": server, "id": USERS[user], "encryption": "none"},
         "streamSettings": {"network": "xhttp", "xhttpSettings": xhttp},
     }
     if mux:

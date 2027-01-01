@@ -309,13 +309,22 @@ impl Session {
             while let Some(item) = ov_rx.recv().await {
                 match item {
                     OverflowItem::Data(data) => {
-                        let window = window.clone();
+                        let credit_window = window.clone();
                         let enqueue = async {
-                            let credit = window.acquire_many_owned(data.len() as u32).await.ok()?;
+                            let credit = credit_window
+                                .acquire_many_owned(data.len() as u32)
+                                .await
+                                .ok()?;
                             sender.send((io::Cursor::new(data), credit)).await.ok()
                         };
                         if !matches!(timeout(CREDIT_TIMEOUT, enqueue).await, Ok(Some(()))) {
-                            if let Some(stream) = session.streams.lock().unwrap().get_mut(&id) {
+                            if let Some(stream) = session
+                                .streams
+                                .lock()
+                                .unwrap()
+                                .get_mut(&id)
+                                .filter(|s| Arc::ptr_eq(&s.window, &window))
+                            {
                                 stream.abort.cancel();
                                 stream.sender = None;
                                 stream.overflow = None;
@@ -324,7 +333,13 @@ impl Session {
                         }
                     }
                     OverflowItem::Fin => {
-                        if let Some(stream) = session.streams.lock().unwrap().get_mut(&id) {
+                        if let Some(stream) = session
+                            .streams
+                            .lock()
+                            .unwrap()
+                            .get_mut(&id)
+                            .filter(|s| Arc::ptr_eq(&s.window, &window))
+                        {
                             stream.fin.cancel();
                             stream.sender = None;
                             stream.overflow = None;
@@ -332,7 +347,13 @@ impl Session {
                         return;
                     }
                     OverflowItem::HalfClose => {
-                        if let Some(stream) = session.streams.lock().unwrap().get_mut(&id) {
+                        if let Some(stream) = session
+                            .streams
+                            .lock()
+                            .unwrap()
+                            .get_mut(&id)
+                            .filter(|s| Arc::ptr_eq(&s.window, &window))
+                        {
                             stream.peer_half_closed.store(true, Ordering::Release);
                             stream.sender = None;
                             stream.overflow = None;
@@ -342,7 +363,10 @@ impl Session {
                 }
                 let mut streams = session.streams.lock().unwrap();
                 if ov_rx.is_empty() {
-                    if let Some(stream) = streams.get_mut(&id) {
+                    if let Some(stream) = streams
+                        .get_mut(&id)
+                        .filter(|s| Arc::ptr_eq(&s.window, &window))
+                    {
                         stream.overflow = None;
                     }
                     return;
@@ -352,103 +376,88 @@ impl Session {
     }
 
     async fn deliver(self: &Arc<Self>, id: u32, cmd: u8, data: Vec<u8>) {
-        let pending_retry = {
-            let mut streams = self.streams.lock().unwrap();
-            let Some(stream) = streams.get_mut(&id) else {
-                return;
-            };
-            let Some(sender) = stream.sender.clone() else {
-                return;
-            };
-            if let Some(ov_tx) = stream.overflow.clone() {
-                let item = if cmd == FIN {
-                    OverflowItem::Fin
-                } else if cmd == HALF_CLOSE {
-                    OverflowItem::HalfClose
-                } else if data.is_empty() {
-                    return;
-                } else {
-                    OverflowItem::Data(data)
-                };
-                match ov_tx.try_send(item) {
-                    Ok(()) => return,
-                    Err(mpsc::error::TrySendError::Full(item)) => Some((ov_tx, item)),
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        stream.abort.cancel();
-                        stream.sender = None;
-                        stream.overflow = None;
-                        return;
-                    }
-                }
-            } else {
-                if cmd == FIN {
-                    stream.fin.cancel();
-                    stream.sender = None;
-                    return;
-                }
-                if cmd == HALF_CLOSE {
-                    stream.peer_half_closed.store(true, Ordering::Release);
-                    stream.sender = None;
-                    return;
-                }
-                if data.is_empty() {
-                    return;
-                }
-                // 0ms fast path: deliver immediately when both channel and window have capacity.
-                if let Ok(permit) = sender.try_reserve()
-                    && let Ok(credit) = stream
-                        .window
-                        .clone()
-                        .try_acquire_many_owned(data.len() as u32)
-                {
-                    permit.send((io::Cursor::new(data), credit));
-                    return;
-                }
-                // Window or channel is full: offload to a per-stream grace task so sibling
-                // streams never stall on CREDIT_TIMEOUT in the carrier reader loop.
-                let (ov_tx, ov_rx) = mpsc::channel(1);
-                let _ = ov_tx.try_send(OverflowItem::Data(data));
-                stream.overflow = Some(ov_tx);
-                self.spawn_overflow_grace(id, sender, stream.window.clone(), ov_rx);
-                return;
-            }
+        let mut item = match cmd {
+            FIN => OverflowItem::Fin,
+            HALF_CLOSE => OverflowItem::HalfClose,
+            _ if data.is_empty() => return,
+            _ => OverflowItem::Data(data),
         };
-
-        if let Some((ov_tx, mut item)) = pending_retry {
-            // Cooperative yields (0ms) so an actively draining reader on a ready
-            // carrier and its grace task can free credit without ever awaiting
-            // CREDIT_TIMEOUT inline.
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
-                match ov_tx.try_send(item) {
-                    Ok(()) => return,
-                    Err(mpsc::error::TrySendError::Full(returned)) => item = returned,
-                    Err(mpsc::error::TrySendError::Closed(returned)) => {
-                        // The grace task may have drained cleanly and exited while we yielded.
-                        let aborted = self
-                            .streams
-                            .lock()
-                            .unwrap()
-                            .get(&id)
-                            .is_none_or(|s| s.abort.is_cancelled());
-                        if !aborted {
-                            let (cmd, data) = match returned {
-                                OverflowItem::Data(d) => (DATA, d),
-                                OverflowItem::Fin => (FIN, Vec::new()),
-                                OverflowItem::HalfClose => (HALF_CLOSE, Vec::new()),
-                            };
-                            Box::pin(self.deliver(id, cmd, data)).await;
+        let mut retries = 4;
+        let (sender, window, data) = loop {
+            {
+                let mut streams = self.streams.lock().unwrap();
+                let single = streams.len() == 1;
+                let Some(stream) = streams.get_mut(&id) else {
+                    return;
+                };
+                let Some(sender) = &stream.sender else { return };
+                if let Some(tx) = &stream.overflow {
+                    // The worker clears its queue under this same lock. Never retry
+                    // on a stale sender after the worker decided the queue was empty.
+                    match tx.try_send(item) {
+                        Ok(()) => return,
+                        Err(mpsc::error::TrySendError::Full(pending)) if retries > 0 => {
+                            item = pending;
+                            retries -= 1;
+                        }
+                        Err(_) => {
+                            stream.abort.cancel();
+                            stream.sender = None;
+                            stream.overflow = None;
                             return;
                         }
-                        break;
                     }
+                } else {
+                    let data = match item {
+                        OverflowItem::Fin => {
+                            stream.fin.cancel();
+                            stream.sender = None;
+                            return;
+                        }
+                        OverflowItem::HalfClose => {
+                            stream.peer_half_closed.store(true, Ordering::Release);
+                            stream.sender = None;
+                            return;
+                        }
+                        OverflowItem::Data(data) => data,
+                    };
+                    if let Ok(permit) = sender.try_reserve()
+                        && let Ok(credit) = stream
+                            .window
+                            .clone()
+                            .try_acquire_many_owned(data.len() as u32)
+                    {
+                        permit.send((io::Cursor::new(data), credit));
+                        return;
+                    }
+                    // No siblings can be starved: apply TCP backpressure instead
+                    // of aborting a healthy bulk transfer after four scheduler yields.
+                    if single {
+                        break (sender.clone(), stream.window.clone(), data);
+                    }
+                    let (tx, rx) = mpsc::channel(1);
+                    let _ = tx.try_send(OverflowItem::Data(data));
+                    stream.overflow = Some(tx);
+                    self.spawn_overflow_grace(id, sender.clone(), stream.window.clone(), rx);
+                    return;
                 }
             }
-            if let Some(stream) = self.streams.lock().unwrap().get_mut(&id) {
-                stream.abort.cancel();
-                stream.sender = None;
-                stream.overflow = None;
-            }
+            tokio::task::yield_now().await;
+        };
+        let enqueue = async {
+            let credit = window
+                .clone()
+                .acquire_many_owned(data.len() as u32)
+                .await
+                .ok()?;
+            sender.send((io::Cursor::new(data), credit)).await.ok()
+        };
+        if !matches!(timeout(CREDIT_TIMEOUT, enqueue).await, Ok(Some(())))
+            && let Some(stream) = self.streams.lock().unwrap().get_mut(&id)
+            && Arc::ptr_eq(&stream.window, &window)
+        {
+            stream.abort.cancel();
+            stream.sender = None;
         }
     }
 

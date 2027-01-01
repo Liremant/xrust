@@ -58,7 +58,7 @@ fn semver_tag(build: &str) -> String {
 }
 
 /// `26.11.10-xrust.v42`: the Xray version with the core name and build as a
-/// semver pre-release. This is what Remnawave Node reports as the core version.
+/// semver pre-release. This is what unpatched RemnaNode reports as the core version.
 pub fn core_version() -> String {
     format!("{XRAY}-xrust.{}", semver_tag(BUILD))
 }
@@ -70,6 +70,8 @@ pub fn core_version() -> String {
 /// `semver.coerce(line, {includePrerelease: true})` and shows the result as the
 /// core version, so the first version in the line carries the name of the core:
 /// the panel shows `26.11.10-xrust.v42` instead of a bare `26.11.10`.
+/// The optional RemnaNode patch (docs/REMNANODE-VERSION.md) extracts `xrust-v42`
+/// from matching release tags without changing this diagnostic banner.
 pub fn short() -> String {
     format!("XRUST Core {} (build {BUILD})", core_version())
 }
