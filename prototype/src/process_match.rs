@@ -65,30 +65,39 @@ pub fn lookup_process(
     let local = SocketAddr::new(local.ip().to_canonical(), local.port());
     let remote = remote.map(|r| SocketAddr::new(r.ip().to_canonical(), r.port()));
 
-    let (path, ipv6) = match (proto, local.is_ipv6()) {
-        (SocketProtocol::Tcp, false) => ("/proc/net/tcp", false),
-        (SocketProtocol::Tcp, true) => ("/proc/net/tcp6", true),
-        (SocketProtocol::Udp, false) => ("/proc/net/udp", false),
-        (SocketProtocol::Udp, true) => ("/proc/net/udp6", true),
-    };
+    // Fast path: Linux NETLINK_SOCK_DIAG O(1) kernel socket lookup when 4-tuple is known.
+    let entry = netlink_lookup_socket(proto, local, remote).or_else(|| {
+        let (path, ipv6) = match (proto, local.is_ipv6()) {
+            (SocketProtocol::Tcp, false) => ("/proc/net/tcp", false),
+            (SocketProtocol::Tcp, true) => ("/proc/net/tcp6", true),
+            (SocketProtocol::Udp, false) => ("/proc/net/udp", false),
+            (SocketProtocol::Udp, true) => ("/proc/net/udp6", true),
+        };
 
-    let entry = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|content| find_proc_net_entry(&content, ipv6, local, remote))
-        // Dual-stack IPv4 connections may appear in tcp6/udp6 as ::ffff:a.b.c.d.
-        .or_else(|| {
-            if !ipv6 {
-                let fallback_path = match proto {
-                    SocketProtocol::Tcp => "/proc/net/tcp6",
-                    SocketProtocol::Udp => "/proc/net/udp6",
-                };
-                std::fs::read_to_string(fallback_path)
-                    .ok()
-                    .and_then(|content| find_proc_net_entry(&content, true, local, remote))
-            } else {
-                None
-            }
-        })?;
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| find_proc_net_entry(&content, ipv6, local, remote))
+            // Dual-stack IPv4 connections may appear in tcp6/udp6 as ::ffff:a.b.c.d.
+            .or_else(|| {
+                if !ipv6 {
+                    let fallback_path = match proto {
+                        SocketProtocol::Tcp => "/proc/net/tcp6",
+                        SocketProtocol::Udp => "/proc/net/udp6",
+                    };
+                    std::fs::read_to_string(fallback_path)
+                        .ok()
+                        .and_then(|content| find_proc_net_entry(&content, true, local, remote))
+                } else {
+                    None
+                }
+            })
+    })?;
+
+    if entry.inode != 0
+        && let Some(cached) = lookup_cached_inode(entry.inode)
+    {
+        return Some(cached);
+    }
 
     let mut info = ProcessInfo {
         uid: Some(entry.uid),
@@ -98,8 +107,9 @@ pub fn lookup_process(
     if entry.inode != 0
         && let Some(pid) = find_pid_by_socket_inode(entry.inode)
     {
-        info.process_name = read_proc_comm(pid);
-        info.process_path = read_proc_exe(pid).or_else(|| read_proc_cmdline_argv0(pid));
+        let (proc_name, proc_path) = lookup_cached_pid(pid);
+        info.process_name = proc_name;
+        info.process_path = proc_path;
         if info.process_name.is_none()
             && let Some(path) = info.process_path.as_deref()
         {
@@ -112,40 +122,465 @@ pub fn lookup_process(
 
     info.package_name = lookup_cached_package(entry.uid);
 
+    if entry.inode != 0 {
+        store_cached_inode(entry.inode, info.clone());
+    }
+
     Some(info)
+}
+
+/// Async helper that runs [`lookup_process`] off Tokio's async worker threads.
+pub async fn lookup_process_async(
+    proto: SocketProtocol,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcessInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || lookup_process(proto, local, remote))
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        lookup_process(proto, local, remote)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod netlink_diag {
+    use super::{ProcNetEntry, SocketProtocol};
+    use std::cell::RefCell;
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+    use std::os::fd::RawFd;
+
+    const NETLINK_SOCK_DIAG: libc::c_int = 4;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const NLM_F_REQUEST: u16 = 0x01;
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NlMsgHdr {
+        nlmsg_len: u32,
+        nlmsg_type: u16,
+        nlmsg_flags: u16,
+        nlmsg_seq: u32,
+        nlmsg_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InetDiagSockId {
+        idiag_sport: u16,
+        idiag_dport: u16,
+        idiag_src: [u8; 16],
+        idiag_dst: [u8; 16],
+        idiag_if: u32,
+        idiag_cookie: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InetDiagReqV2 {
+        sdiag_family: u8,
+        sdiag_protocol: u8,
+        idiag_ext: u8,
+        pad: u8,
+        idiag_states: u32,
+        id: InetDiagSockId,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InetDiagMsg {
+        idiag_family: u8,
+        idiag_state: u8,
+        idiag_timer: u8,
+        idiag_retrans: u8,
+        id: InetDiagSockId,
+        idiag_expires: u32,
+        idiag_rqueue: u32,
+        idiag_wqueue: u32,
+        idiag_uid: u32,
+        idiag_inode: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DiagRequest {
+        nlh: NlMsgHdr,
+        req: InetDiagReqV2,
+    }
+
+    struct DiagSocket {
+        fd: RawFd,
+        seq: u32,
+    }
+
+    impl DiagSocket {
+        fn open() -> Option<Self> {
+            // SAFETY: standard Linux netlink socket creation with CLOEXEC.
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                    NETLINK_SOCK_DIAG,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            let tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 100_000, // 100ms recv timeout guard
+            };
+            // SAFETY: setting SO_RCVTIMEO on our newly opened socket fd.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    (&tv as *const libc::timeval).cast(),
+                    std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                );
+            }
+            Some(Self { fd, seq: 1 })
+        }
+
+        fn query_exact(
+            &mut self,
+            proto: SocketProtocol,
+            family: u8,
+            src_ip: [u8; 16],
+            src_port: u16,
+            dst_ip: [u8; 16],
+            dst_port: u16,
+        ) -> Option<(u32, u64)> {
+            let seq = self.seq;
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let msg = DiagRequest {
+                nlh: NlMsgHdr {
+                    nlmsg_len: std::mem::size_of::<DiagRequest>() as u32,
+                    nlmsg_type: SOCK_DIAG_BY_FAMILY,
+                    nlmsg_flags: NLM_F_REQUEST,
+                    nlmsg_seq: seq,
+                    nlmsg_pid: 0,
+                },
+                req: InetDiagReqV2 {
+                    sdiag_family: family,
+                    sdiag_protocol: match proto {
+                        SocketProtocol::Tcp => libc::IPPROTO_TCP as u8,
+                        SocketProtocol::Udp => libc::IPPROTO_UDP as u8,
+                    },
+                    idiag_ext: 0,
+                    pad: 0,
+                    idiag_states: !0u32,
+                    id: InetDiagSockId {
+                        idiag_sport: src_port.to_be(),
+                        idiag_dport: dst_port.to_be(),
+                        idiag_src: src_ip,
+                        idiag_dst: dst_ip,
+                        idiag_if: 0,
+                        idiag_cookie: [u32::MAX, u32::MAX],
+                    },
+                },
+            };
+
+            let mut kernel_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            kernel_addr.nl_family = libc::AF_NETLINK as u16;
+            // SAFETY: sending well-formed repr(C) netlink request to kernel pid 0.
+            let sent = unsafe {
+                libc::sendto(
+                    self.fd,
+                    (&msg as *const DiagRequest).cast(),
+                    std::mem::size_of::<DiagRequest>(),
+                    0,
+                    (&kernel_addr as *const libc::sockaddr_nl).cast(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if sent != std::mem::size_of::<DiagRequest>() as isize {
+                return None;
+            }
+
+            let mut buf = [0u8; 512];
+            // SAFETY: receiving netlink reply into stack buffer.
+            let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            let min_len = std::mem::size_of::<NlMsgHdr>() + std::mem::size_of::<InetDiagMsg>();
+            if n < std::mem::size_of::<NlMsgHdr>() as isize {
+                return None;
+            }
+            let n = n as usize;
+            // SAFETY: `n >= size_of::<NlMsgHdr>()`, read_unaligned handles any alignment.
+            let nlh = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<NlMsgHdr>()) };
+            if nlh.nlmsg_seq != seq
+                || nlh.nlmsg_type == NLMSG_ERROR
+                || nlh.nlmsg_type == NLMSG_DONE
+                || nlh.nlmsg_type != SOCK_DIAG_BY_FAMILY
+                || (nlh.nlmsg_len as usize) < min_len
+                || n < min_len
+            {
+                return None;
+            }
+            // SAFETY: `n >= size_of::<NlMsgHdr>() + size_of::<InetDiagMsg>()`.
+            let diag = unsafe {
+                std::ptr::read_unaligned(
+                    buf.as_ptr()
+                        .add(std::mem::size_of::<NlMsgHdr>())
+                        .cast::<InetDiagMsg>(),
+                )
+            };
+            Some((diag.idiag_uid, u64::from(diag.idiag_inode)))
+        }
+    }
+
+    impl Drop for DiagSocket {
+        fn drop(&mut self) {
+            // SAFETY: closing owned netlink fd.
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+
+    thread_local! {
+        static TL_DIAG: RefCell<Option<Option<DiagSocket>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn lookup(
+        proto: SocketProtocol,
+        local: SocketAddr,
+        remote: Option<SocketAddr>,
+    ) -> Option<ProcNetEntry> {
+        let rem = remote?;
+        TL_DIAG.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let sock = slot.get_or_insert_with(DiagSocket::open).as_mut()?;
+            let res = match (local.ip(), rem.ip()) {
+                (IpAddr::V4(l4), IpAddr::V4(r4)) => {
+                    let mut src = [0u8; 16];
+                    let mut dst = [0u8; 16];
+                    src[..4].copy_from_slice(&l4.octets());
+                    dst[..4].copy_from_slice(&r4.octets());
+                    sock.query_exact(
+                        proto,
+                        libc::AF_INET as u8,
+                        src,
+                        local.port(),
+                        dst,
+                        rem.port(),
+                    )
+                    .or_else(|| {
+                        // Dual-stack IPv6 socket holding an IPv4-mapped connection.
+                        let l6 = l4.to_ipv6_mapped().octets();
+                        let r6 = r4.to_ipv6_mapped().octets();
+                        sock.query_exact(
+                            proto,
+                            libc::AF_INET6 as u8,
+                            l6,
+                            local.port(),
+                            r6,
+                            rem.port(),
+                        )
+                    })
+                }
+                (IpAddr::V6(l6), IpAddr::V6(r6)) => sock.query_exact(
+                    proto,
+                    libc::AF_INET6 as u8,
+                    l6.octets(),
+                    local.port(),
+                    r6.octets(),
+                    rem.port(),
+                ),
+                (IpAddr::V4(l4), IpAddr::V6(r6)) => sock.query_exact(
+                    proto,
+                    libc::AF_INET6 as u8,
+                    l4.to_ipv6_mapped().octets(),
+                    local.port(),
+                    r6.octets(),
+                    rem.port(),
+                ),
+                (IpAddr::V6(l6), IpAddr::V4(r4)) => sock.query_exact(
+                    proto,
+                    libc::AF_INET6 as u8,
+                    l6.octets(),
+                    local.port(),
+                    Ipv6Addr::from(r4.to_ipv6_mapped()).octets(),
+                    rem.port(),
+                ),
+            };
+            res.map(|(uid, inode)| ProcNetEntry {
+                local_addr: local,
+                remote_addr: rem,
+                uid,
+                inode,
+            })
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn netlink_lookup_socket(
+    proto: SocketProtocol,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcNetEntry> {
+    netlink_diag::lookup(proto, local, remote)
+}
+
+#[cfg(target_os = "linux")]
+const INODE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const INODE_CACHE_MAX: usize = 4096;
+#[cfg(target_os = "linux")]
+const PID_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const PID_CACHE_MAX: usize = 2048;
+
+#[cfg(target_os = "linux")]
+fn inode_cache() -> &'static std::sync::RwLock<HashMap<u64, (std::time::Instant, ProcessInfo)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<HashMap<u64, (std::time::Instant, ProcessInfo)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_cached_inode(inode: u64) -> Option<ProcessInfo> {
+    let guard = inode_cache().read().ok()?;
+    let (ts, info) = guard.get(&inode)?;
+    (ts.elapsed() < INODE_CACHE_TTL).then(|| info.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn store_cached_inode(inode: u64, info: ProcessInfo) {
+    if let Ok(mut guard) = inode_cache().write() {
+        let now = std::time::Instant::now();
+        if guard.len() >= INODE_CACHE_MAX {
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < INODE_CACHE_TTL);
+            if guard.len() >= INODE_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(inode, (now, info));
+    }
+}
+
+#[cfg(target_os = "linux")]
+type PidMeta = (Option<String>, Option<String>);
+
+#[cfg(target_os = "linux")]
+fn pid_cache() -> &'static std::sync::RwLock<HashMap<u32, (std::time::Instant, PidMeta)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<HashMap<u32, (std::time::Instant, PidMeta)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_cached_pid(pid: u32) -> PidMeta {
+    if let Ok(guard) = pid_cache().read()
+        && let Some((ts, meta)) = guard.get(&pid)
+        && ts.elapsed() < PID_CACHE_TTL
+    {
+        return meta.clone();
+    }
+    let name = read_proc_comm(pid);
+    let path = read_proc_exe(pid).or_else(|| read_proc_cmdline_argv0(pid));
+    let meta = (name, path);
+    if let Ok(mut guard) = pid_cache().write() {
+        let now = std::time::Instant::now();
+        if guard.len() >= PID_CACHE_MAX {
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < PID_CACHE_TTL);
+            if guard.len() >= PID_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(pid, (now, meta.clone()));
+    }
+    meta
 }
 
 #[cfg(target_os = "linux")]
 struct PackagesCache {
+    checked_at: Option<std::time::Instant>,
     mtime: Option<std::time::SystemTime>,
+    exists: bool,
     packages: HashMap<u32, String>,
 }
 
 #[cfg(target_os = "linux")]
 fn lookup_cached_package(uid: u32) -> Option<String> {
     use std::sync::{OnceLock, RwLock};
+    use std::time::{Duration, Instant};
     const PATH: &str = "/data/system/packages.list";
+    const NEG_TTL: Duration = Duration::from_secs(60);
+    const STAT_TTL: Duration = Duration::from_secs(5);
     static CACHE: OnceLock<RwLock<PackagesCache>> = OnceLock::new();
 
-    let mtime = std::fs::metadata(PATH).ok()?.modified().ok();
     let lock = CACHE.get_or_init(|| {
         RwLock::new(PackagesCache {
+            checked_at: None,
             mtime: None,
+            exists: false,
             packages: HashMap::new(),
         })
     });
 
+    let now = Instant::now();
     if let Ok(guard) = lock.read()
+        && let Some(checked) = guard.checked_at
+    {
+        let age = now.saturating_duration_since(checked);
+        if !guard.exists && age < NEG_TTL {
+            return None;
+        }
+        if guard.exists && age < STAT_TTL {
+            return lookup_package_for_uid(&guard.packages, uid);
+        }
+    }
+
+    let Ok(meta) = std::fs::metadata(PATH) else {
+        if let Ok(mut guard) = lock.write() {
+            guard.checked_at = Some(now);
+            guard.exists = false;
+            guard.mtime = None;
+            guard.packages.clear();
+        }
+        return None;
+    };
+    let mtime = meta.modified().ok();
+
+    if let Ok(guard) = lock.read()
+        && guard.exists
         && mtime.is_some()
         && guard.mtime == mtime
     {
-        return lookup_package_for_uid(&guard.packages, uid);
+        let result = lookup_package_for_uid(&guard.packages, uid);
+        drop(guard);
+        if let Ok(mut guard) = lock.write() {
+            guard.checked_at = Some(now);
+        }
+        return result;
     }
 
-    let content = std::fs::read_to_string(PATH).ok()?;
+    let Ok(content) = std::fs::read_to_string(PATH) else {
+        if let Ok(mut guard) = lock.write() {
+            guard.checked_at = Some(now);
+            guard.exists = false;
+            guard.mtime = None;
+            guard.packages.clear();
+        }
+        return None;
+    };
     let packages = parse_packages_list(&content);
     let result = lookup_package_for_uid(&packages, uid);
     if let Ok(mut guard) = lock.write() {
+        guard.checked_at = Some(now);
+        guard.exists = true;
         guard.mtime = mtime;
         guard.packages = packages;
     }
@@ -258,6 +693,18 @@ fn parse_proc_net_addr(token: &str, ipv6: bool) -> Option<SocketAddr> {
     }
 }
 
+#[inline]
+fn format_hex_port(port: u16) -> [u8; 5] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    [
+        b':',
+        HEX[((port >> 12) & 0xF) as usize],
+        HEX[((port >> 8) & 0xF) as usize],
+        HEX[((port >> 4) & 0xF) as usize],
+        HEX[(port & 0xF) as usize],
+    ]
+}
+
 /// Finds the best matching entry in `/proc/net/{tcp,tcp6,udp,udp6}` content.
 ///
 /// Prefers an exact `(local, remote)` match; for unconnected UDP sockets (or
@@ -271,9 +718,24 @@ pub fn find_proc_net_entry(
 ) -> Option<ProcNetEntry> {
     let local = SocketAddr::new(local.ip().to_canonical(), local.port());
     let remote = remote.map(|r| SocketAddr::new(r.ip().to_canonical(), r.port()));
+    let port_suffix = format_hex_port(local.port());
+    let expected_local_len = if ipv6 { 37 } else { 13 }; // 32 + 5 or 8 + 5
     let mut fallback: Option<ProcNetEntry> = None;
 
     for line in content.lines().skip(1) {
+        // Pre-filter by local `:XXXX` hex port before parsing IPs/uid/inode.
+        let mut cols = line.split_whitespace();
+        let Some(_slot) = cols.next() else {
+            continue;
+        };
+        let Some(local_tok) = cols.next() else {
+            continue;
+        };
+        if local_tok.len() != expected_local_len
+            || !local_tok.as_bytes()[expected_local_len - 5..].eq_ignore_ascii_case(&port_suffix)
+        {
+            continue;
+        }
         let Some(entry) = parse_proc_net_line(line, ipv6) else {
             continue;
         };
@@ -433,12 +895,29 @@ impl ProcessMatcher {
         true
     }
 
+    #[inline]
     fn matches_process_str(&self, value: &str) -> bool {
-        self.process_names.contains(&value.to_ascii_lowercase())
-            || self
-                .process_regexes
-                .as_ref()
-                .is_some_and(|re| re.is_match(value))
+        if !self.process_names.is_empty() {
+            let hit = if !value.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.process_names.contains(value)
+            } else if value.len() <= 256 {
+                let mut stack = [0u8; 256];
+                let lower = &mut stack[..value.len()];
+                lower.copy_from_slice(value.as_bytes());
+                lower.make_ascii_lowercase();
+                // ASCII case folding preserves UTF-8 validity.
+                let s = std::str::from_utf8(lower).unwrap();
+                self.process_names.contains(s)
+            } else {
+                self.process_names.contains(&value.to_ascii_lowercase())
+            };
+            if hit {
+                return true;
+            }
+        }
+        self.process_regexes
+            .as_ref()
+            .is_some_and(|re| re.is_match(value))
     }
 }
 
@@ -572,5 +1051,56 @@ org.telegram.messenger 10145 0 /data/user/0/org.telegram.messenger default none 
         let empty = ProcessMatcher::default();
         assert!(empty.is_empty());
         assert!(empty.matches(&ProcessInfo::default()));
+
+        // Regex-only matcher (empty process_names) works without lowercase table.
+        let re_only =
+            ProcessMatcher::compile(vec!["regexp:^MyApp-[0-9]+$".into()], vec![], vec![]).unwrap();
+        assert!(re_only.matches(&ProcessInfo {
+            process_name: Some("MyApp-42".into()),
+            ..Default::default()
+        }));
+        assert!(!re_only.matches(&ProcessInfo {
+            process_name: Some("myapp-42".into()),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn find_proc_net_entry_prefilters_ports_and_handles_fallback() {
+        let local_hex = format!("{:08X}", u32::from_ne_bytes([10, 0, 0, 2]));
+        let any_hex = format!("{:08X}", u32::from_ne_bytes([0, 0, 0, 0]));
+        let remote_hex = format!("{:08X}", u32::from_ne_bytes([8, 8, 8, 8]));
+        let content = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: {local_hex}:0050 {remote_hex}:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 11111\n\
+               1: {any_hex}:1f90 {any_hex}:0000 07 00000000:00000000 00:00000000 00000000  1001        0 22222\n\
+               2: {local_hex}:1F90 {remote_hex}:0035 01 00000000:00000000 00:00000000 00000000  1002        0 33333\n"
+        );
+        // Exact match wins over wildcard fallback even when wildcard appears earlier.
+        let exact = find_proc_net_entry(
+            &content,
+            false,
+            "10.0.0.2:8080".parse().unwrap(),
+            Some("8.8.8.8:53".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(exact.uid, 1002);
+        assert_eq!(exact.inode, 33333);
+
+        // Unmatched remote falls back to wildcard listener on matching lowercase hex port.
+        let fb = find_proc_net_entry(
+            &content,
+            false,
+            "10.0.0.9:8080".parse().unwrap(),
+            Some("1.1.1.1:53".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(fb.uid, 1001);
+        assert_eq!(fb.inode, 22222);
+
+        // Non-matching port returns None.
+        assert!(
+            find_proc_net_entry(&content, false, "10.0.0.2:9999".parse().unwrap(), None).is_none()
+        );
     }
 }
