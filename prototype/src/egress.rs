@@ -4285,7 +4285,10 @@ mod send_through_tests {
             .udp_socket(listener.local_addr().unwrap())
             .await
             .unwrap();
-        client.send(b"test").await.unwrap();
+        client
+            .send_to(b"test", listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let mut bytes = [0; 4];
         let (_, peer) = listener.recv_from(&mut bytes).await.unwrap();
         assert_eq!(peer.ip(), "127.0.0.2".parse::<IpAddr>().unwrap());
@@ -4335,7 +4338,10 @@ mod send_through_tests {
             SockRef::from(&socket).device().unwrap().as_deref(),
             Some(&b"lo"[..])
         );
-        socket.send(b"test").await.unwrap();
+        socket
+            .send_to(b"test", udp_listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let mut bytes = [0; 4];
         udp_listener.recv_from(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"test");

@@ -3041,7 +3041,10 @@ async fn vless_session_inner(
             } else {
                 None
             };
-            let stream = CoalescingReply::new(stream, reply_header(server_hint));
+            let mut stream = CoalescingReply::new(stream, reply_header(server_hint));
+            if sing {
+                stream.flush().await?;
+            }
             let (read, write) = split_stream(stream);
             let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
                 read
