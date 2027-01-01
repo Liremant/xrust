@@ -197,30 +197,43 @@ fn make_nonce(counter: u64) -> Nonce {
     Nonce::assume_unique_for_key(n)
 }
 
-fn aead_seal(key: &[u8; 32], counter: u64, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+fn aead_seal_array<const P: usize, const C: usize>(
+    key: &[u8; 32],
+    counter: u64,
+    plaintext: &[u8; P],
+    aad: &[u8],
+) -> Result<[u8; C]> {
+    debug_assert_eq!(C, P + AEAD_TAG_LEN);
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
         .map_err(|_| anyhow::anyhow!("invalid ChaCha20-Poly1305 key"))?;
     let less_safe = LessSafeKey::new(unbound);
-    let mut buf = Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN);
-    buf.extend_from_slice(plaintext);
-    less_safe
-        .seal_in_place_append_tag(make_nonce(counter), Aad::from(aad), &mut buf)
+    let mut out = [0u8; C];
+    out[..P].copy_from_slice(plaintext);
+    let tag = less_safe
+        .seal_in_place_separate_tag(make_nonce(counter), Aad::from(aad), &mut out[..P])
         .map_err(|_| anyhow::anyhow!("AEAD seal failed"))?;
-    Ok(buf)
+    out[P..P + AEAD_TAG_LEN].copy_from_slice(tag.as_ref());
+    Ok(out)
 }
 
-fn aead_open(key: &[u8; 32], counter: u64, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    ensure!(ciphertext.len() >= AEAD_TAG_LEN, "ciphertext too short");
+fn aead_open_array<const C: usize, const P: usize>(
+    key: &[u8; 32],
+    counter: u64,
+    ciphertext: &[u8; C],
+    aad: &[u8],
+) -> Result<[u8; P]> {
+    debug_assert_eq!(C, P + AEAD_TAG_LEN);
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
         .map_err(|_| anyhow::anyhow!("invalid ChaCha20-Poly1305 key"))?;
     let less_safe = LessSafeKey::new(unbound);
-    let mut buf = ciphertext.to_vec();
+    let mut buf = *ciphertext;
     let plain = less_safe
         .open_in_place(make_nonce(counter), Aad::from(aad), &mut buf)
         .map_err(|_| anyhow::anyhow!("AEAD open failed"))?;
-    let len = plain.len();
-    buf.truncate(len);
-    Ok(buf)
+    ensure!(plain.len() == P, "unexpected AEAD plaintext length");
+    let mut out = [0u8; P];
+    out.copy_from_slice(plain);
+    Ok(out)
 }
 
 /// HChaCha20 subkey derivation for XChaCha20-Poly1305 (Type 3 Cookie Reply).
@@ -265,26 +278,26 @@ fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
     out
 }
 
-fn xaead_open(
+fn xaead_open_16(
     key: &[u8; 32],
     nonce24: &[u8; 24],
-    ciphertext: &[u8],
+    ciphertext: &[u8; 32],
     aad: &[u8],
-) -> Result<Vec<u8>> {
-    ensure!(ciphertext.len() >= AEAD_TAG_LEN, "ciphertext too short");
+) -> Result<[u8; 16]> {
     let subkey = hchacha20(key, nonce24[..16].try_into().unwrap());
     let mut n12 = [0u8; 12];
     n12[4..12].copy_from_slice(&nonce24[16..24]);
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &subkey)
         .map_err(|_| anyhow::anyhow!("invalid XChaCha20-Poly1305 subkey"))?;
     let less_safe = LessSafeKey::new(unbound);
-    let mut buf = ciphertext.to_vec();
+    let mut buf = *ciphertext;
     let plain = less_safe
         .open_in_place(Nonce::assume_unique_for_key(n12), Aad::from(aad), &mut buf)
         .map_err(|_| anyhow::anyhow!("XAEAD open failed"))?;
-    let len = plain.len();
-    buf.truncate(len);
-    Ok(buf)
+    ensure!(plain.len() == 16, "invalid cookie length");
+    let mut out = [0u8; 16];
+    out.copy_from_slice(plain);
+    Ok(out)
 }
 
 /// Generates a strictly monotonic TAI64N timestamp (12 bytes).
@@ -721,6 +734,7 @@ impl PeerCrypto {
         self.attempt_started = None;
     }
 
+    #[allow(dead_code)]
     pub fn has_active_session(&self) -> bool {
         self.has_active_session_at(Instant::now())
     }
@@ -774,13 +788,13 @@ impl PeerCrypto {
         let e_sr = dh(&ephemeral_priv, &self.peer_pub)?;
         let (new_ck, k1) = kdf2(&ck, &e_sr);
         ck = new_ck;
-        let enc_static = aead_seal(&k1, 0, &self.local_pub, &h)?;
+        let enc_static: [u8; 48] = aead_seal_array(&k1, 0, &self.local_pub, &h)?;
         h = hash2(&h, &enc_static);
 
         let (new_ck, k2) = kdf2(&ck, &self.static_static);
         ck = new_ck;
         let ts = self.tai64n.next();
-        let enc_ts = aead_seal(&k2, 0, &ts, &h)?;
+        let enc_ts: [u8; 28] = aead_seal_array(&k2, 0, &ts, &h)?;
         h = hash2(&h, &enc_ts);
 
         let mut msg = vec![0u8; HANDSHAKE_INIT_LEN];
@@ -872,8 +886,8 @@ impl PeerCrypto {
         ck = new_ck;
         h = hash2(&h, &tau);
 
-        let plain = aead_open(&k, 0, &msg[44..60], &h)?;
-        ensure!(plain.is_empty(), "non-empty encrypted_nothing in response");
+        let enc_nothing: [u8; 16] = msg[44..60].try_into().unwrap();
+        let _plain: [u8; 0] = aead_open_array(&k, 0, &enc_nothing, &h)?;
 
         let (t_send, t_recv) = kdf2(&ck, &[]);
         let local_index = pending.sender_index;
@@ -908,10 +922,8 @@ impl PeerCrypto {
         );
         let nonce: [u8; 24] = raw[8..32].try_into().unwrap();
         let cookie_key = hash2(LABEL_COOKIE, &self.peer_pub);
-        let plain = xaead_open(&cookie_key, &nonce, &raw[32..64], &pending.last_mac1)?;
-        ensure!(plain.len() == 16, "invalid cookie length");
-        let mut cookie = [0u8; 16];
-        cookie.copy_from_slice(&plain);
+        let enc_cookie: [u8; 32] = raw[32..64].try_into().unwrap();
+        let cookie = xaead_open_16(&cookie_key, &nonce, &enc_cookie, &pending.last_mac1)?;
         self.cookie = Some((cookie, Instant::now()));
         Ok(())
     }
@@ -920,10 +932,7 @@ impl PeerCrypto {
     /// Returns `(response_packet, new_local_index)`.
     pub fn accept_initiation(&mut self, parsed: ParsedInitiation) -> Result<(Vec<u8>, u32)> {
         let (ck, k2) = kdf2(&parsed.chaining_key, &self.static_static);
-        let ts_vec = aead_open(&k2, 0, &parsed.encrypted_timestamp, &parsed.hash)?;
-        ensure!(ts_vec.len() == 12, "invalid TAI64N timestamp length");
-        let mut ts = [0u8; 12];
-        ts.copy_from_slice(&ts_vec);
+        let ts: [u8; 12] = aead_open_array(&k2, 0, &parsed.encrypted_timestamp, &parsed.hash)?;
         // One lock covers both the monotonic timestamp and the per-peer rate
         // check, so concurrent ports cannot both accept the same initiation.
         self.handshake_replay
@@ -948,7 +957,7 @@ impl PeerCrypto {
         ck = new_ck;
         h = hash2(&h, &tau);
 
-        let enc_nothing = aead_seal(&k, 0, &[], &h)?;
+        let enc_nothing: [u8; 16] = aead_seal_array(&k, 0, &[], &h)?;
 
         let mut resp = vec![0u8; HANDSHAKE_RESP_LEN];
         resp[0] = MSG_HANDSHAKE_RESP;
@@ -1062,28 +1071,38 @@ impl PeerCrypto {
         Ok(Some(pkt.to_vec()))
     }
 
-    /// Checks whether a passive or persistent keepalive should be sent now.
-    pub fn maybe_keepalive(&mut self, now: Instant) -> Option<Vec<u8>> {
+    /// Checks whether a passive or persistent keepalive should be sent now,
+    /// writing the Type 4 keepalive packet into `out` (reusing its allocation).
+    pub fn maybe_keepalive_into(&mut self, now: Instant, out: &mut Vec<u8>) -> bool {
         let has_session = self.current.as_ref().is_some_and(|s| !s.is_expired(now));
         if !has_session {
-            return None;
+            return false;
         }
         // Persistent keepalive
-        if let Some(interval) = self.keepalive {
-            let need = self
-                .last_tx
-                .is_none_or(|t| now.saturating_duration_since(t) >= interval);
-            if need {
-                return self.seal_transport(&[]).ok();
-            }
-        }
+        let persistent = self.keepalive.is_some_and(|interval| {
+            self.last_tx
+                .is_none_or(|t| now.saturating_duration_since(t) >= interval)
+        });
         // Passive keepalive: if we received data more recently than we sent, and 10s elapsed.
-        if let (Some(rx), Some(tx)) = (self.last_rx, self.last_tx) {
-            if rx > tx && now.saturating_duration_since(rx) >= KEEPALIVE_TIMEOUT {
-                return self.seal_transport(&[]).ok();
-            }
+        let passive = matches!(
+            (self.last_rx, self.last_tx),
+            (Some(rx), Some(tx)) if rx > tx && now.saturating_duration_since(rx) >= KEEPALIVE_TIMEOUT
+        );
+        if !persistent && !passive {
+            return false;
         }
-        None
+        self.seal_transport_into(&[], now, out).is_ok()
+    }
+
+    /// Checks whether a passive or persistent keepalive should be sent now.
+    #[allow(dead_code)]
+    pub fn maybe_keepalive(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.maybe_keepalive_into(now, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
     }
 }
 
@@ -1132,13 +1151,8 @@ pub fn parse_handshake_initiation(
     let (new_ck, k1) = kdf2(&ck, &e_sr);
     ck = new_ck;
 
-    let peer_pub_vec = aead_open(&k1, 0, &msg[40..88], &h)?;
-    ensure!(
-        peer_pub_vec.len() == 32,
-        "invalid decrypted static key length"
-    );
-    let mut peer_pub = [0u8; 32];
-    peer_pub.copy_from_slice(&peer_pub_vec);
+    let enc_static: [u8; 48] = msg[40..88].try_into().unwrap();
+    let peer_pub: [u8; 32] = aead_open_array(&k1, 0, &enc_static, &h)?;
     h = hash2(&h, &msg[40..88]);
 
     let encrypted_timestamp: [u8; 28] = msg[88..116].try_into().unwrap();

@@ -6,7 +6,9 @@
 //! non-Linux stubs so macOS and Windows builds succeed without conditional
 //! compilation at call sites.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+#[cfg(target_os = "linux")]
+use std::net::IpAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
@@ -708,34 +710,44 @@ pub fn bind_tproxy_udp_socket(
     Ok(UdpSocket::from_std(sock.into())?)
 }
 
-/// Recovers the original destination of a transparently redirected TCP stream.
+/// Recovers the original destination of a transparently redirected TCP stream
+/// using the configured interception `mode`.
 ///
-/// On Linux, first queries `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST` (for
-/// `REDIRECT` mode), and falls back to `stream.local_addr()` (which holds the
-/// original destination in `TPROXY` mode).
+/// In [`RedirectMode::Tproxy`] mode, Linux exposes the original destination
+/// directly via `stream.local_addr()`, so `getsockopt(SO_ORIGINAL_DST)` /
+/// `IP6T_SO_ORIGINAL_DST` is skipped entirely.
+///
+/// In [`RedirectMode::Redirect`] mode, queries `SO_ORIGINAL_DST` /
+/// `IP6T_SO_ORIGINAL_DST` and falls back to `stream.local_addr()`.
 #[cfg(target_os = "linux")]
-pub fn original_dst_tcp(stream: &TcpStream) -> Option<SocketAddr> {
+pub fn original_dst_tcp_for_mode(stream: &TcpStream, mode: RedirectMode) -> Option<SocketAddr> {
+    use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
 
     const SO_ORIGINAL_DST: libc::c_int = 80;
     const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
 
-    let fd = stream.as_raw_fd();
     let local = stream.local_addr().ok()?;
     let canonical_ip = local.ip().to_canonical();
+    if mode == RedirectMode::Tproxy {
+        return Some(SocketAddr::new(canonical_ip, local.port()));
+    }
+
+    let fd = stream.as_raw_fd();
     if canonical_ip.is_ipv4() {
-        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut addr = MaybeUninit::<libc::sockaddr_in>::uninit();
         let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
         let rc = unsafe {
             libc::getsockopt(
                 fd,
                 libc::SOL_IP,
                 SO_ORIGINAL_DST,
-                (&mut addr as *mut libc::sockaddr_in).cast(),
+                addr.as_mut_ptr().cast(),
                 &mut len,
             )
         };
-        if rc == 0 {
+        if rc == 0 && (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() {
+            let addr = unsafe { addr.assume_init() };
             let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
             let port = u16::from_be(addr.sin_port);
             if port != 0 {
@@ -743,18 +755,19 @@ pub fn original_dst_tcp(stream: &TcpStream) -> Option<SocketAddr> {
             }
         }
     } else {
-        let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        let mut addr = MaybeUninit::<libc::sockaddr_in6>::uninit();
         let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
         let rc = unsafe {
             libc::getsockopt(
                 fd,
                 libc::SOL_IPV6,
                 IP6T_SO_ORIGINAL_DST,
-                (&mut addr as *mut libc::sockaddr_in6).cast(),
+                addr.as_mut_ptr().cast(),
                 &mut len,
             )
         };
-        if rc == 0 {
+        if rc == 0 && (len as usize) >= std::mem::size_of::<libc::sockaddr_in6>() {
+            let addr = unsafe { addr.assume_init() };
             let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
             let port = u16::from_be(addr.sin6_port);
             if port != 0 {
@@ -765,10 +778,22 @@ pub fn original_dst_tcp(stream: &TcpStream) -> Option<SocketAddr> {
     Some(SocketAddr::new(canonical_ip, local.port()))
 }
 
+/// Non-Linux implementation of [`original_dst_tcp_for_mode`].
 #[cfg(not(target_os = "linux"))]
-pub fn original_dst_tcp(stream: &TcpStream) -> Option<SocketAddr> {
+pub fn original_dst_tcp_for_mode(stream: &TcpStream, _mode: RedirectMode) -> Option<SocketAddr> {
     let local = stream.local_addr().ok()?;
     Some(SocketAddr::new(local.ip().to_canonical(), local.port()))
+}
+
+/// Recovers the original destination of a transparently redirected TCP stream.
+///
+/// On Linux, queries `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST` (for
+/// `REDIRECT` mode) and falls back to `stream.local_addr()` (which holds the
+/// original destination in `TPROXY` mode). Callers that know the active
+/// [`RedirectMode`] should prefer [`original_dst_tcp_for_mode`] to avoid the
+/// failing `getsockopt` syscall in [`RedirectMode::Tproxy`] mode.
+pub fn original_dst_tcp(stream: &TcpStream) -> Option<SocketAddr> {
+    original_dst_tcp_for_mode(stream, RedirectMode::Redirect)
 }
 
 /// Parses a raw `sockaddr_in` (16 bytes, `AF_INET`) payload from an
@@ -828,62 +853,293 @@ pub fn parse_orig_dst_cmsg(level: i32, ty: i32, data: &[u8]) -> Option<SocketAdd
     }
 }
 
+/// Default batch size for [`UdpRecvBatch`] (`recvmmsg` on Linux).
+pub const DEFAULT_RECV_BATCH_SIZE: usize = 32;
+
+const DEFAULT_MAX_DATAGRAM: usize = 65_535;
+
+/// Properly aligned ancillary-data scratch buffer for `recvmsg` / `recvmmsg`.
+/// Held inside `MaybeUninit` so we never zero-fill it per datagram.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[repr(C)]
+struct CmsgBuf {
+    _align: [libc::cmsghdr; 0],
+    bytes: [std::mem::MaybeUninit<u8>; 128],
+}
+
+/// A single datagram yielded by [`UdpRecvBatch::iter`] or [`UdpRecvBatch::get`].
+#[derive(Clone, Copy, Debug)]
+pub struct RecvPacket<'a> {
+    pub data: &'a [u8],
+    pub peer: SocketAddr,
+    pub orig_dst: Option<SocketAddr>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ParsedMeta {
+    slot: usize,
+    len: usize,
+    peer: SocketAddr,
+    orig_dst: Option<SocketAddr>,
+}
+
+/// Reusable batched UDP receiver backed by Linux `recvmmsg` with `MaybeUninit`
+/// payload, peer-address, and ancillary-data buffers (falling back to single
+/// `recv_from` into a `MaybeUninit` buffer on non-Linux platforms).
+///
+/// Allocates all scratch buffers once so the receive loop performs zero
+/// per-call zero-initialization and zero per-packet heap allocations.
+pub struct UdpRecvBatch {
+    batch_size: usize,
+    buf_size: usize,
+    payloads: Box<[std::mem::MaybeUninit<u8>]>,
+    parsed: Vec<ParsedMeta>,
+    #[cfg(target_os = "linux")]
+    iovecs: Box<[libc::iovec]>,
+    #[cfg(target_os = "linux")]
+    addrs: Box<[std::mem::MaybeUninit<libc::sockaddr_storage>]>,
+    #[cfg(target_os = "linux")]
+    cmsgs: Box<[std::mem::MaybeUninit<CmsgBuf>]>,
+    #[cfg(target_os = "linux")]
+    headers: Box<[libc::mmsghdr]>,
+}
+
+// SAFETY: `UdpRecvBatch` uniquely owns all backing buffers referenced by its
+// Linux `iovec`/`mmsghdr` scratch arrays; raw pointers are only populated and
+// dereferenced synchronously inside `&mut self` calls to `recv_from`.
+#[cfg(target_os = "linux")]
+unsafe impl Send for UdpRecvBatch {}
+
+impl UdpRecvBatch {
+    /// Creates a reusable batch receiver for up to `batch_size` datagrams of up
+    /// to `max_datagram` bytes each.
+    pub fn new(batch_size: usize, max_datagram: usize) -> Self {
+        let buf_size = max_datagram.max(1);
+        #[cfg(target_os = "linux")]
+        let effective_batch = batch_size.max(1);
+        #[cfg(not(target_os = "linux"))]
+        let effective_batch: usize = {
+            let _ = batch_size;
+            1
+        };
+        let total_bytes = effective_batch
+            .checked_mul(buf_size)
+            .expect("UdpRecvBatch buffer size overflow");
+        let payloads = Box::new_uninit_slice(total_bytes);
+        Self {
+            batch_size: effective_batch,
+            buf_size,
+            payloads,
+            parsed: Vec::with_capacity(effective_batch),
+            #[cfg(target_os = "linux")]
+            iovecs: vec![
+                libc::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 0,
+                };
+                effective_batch
+            ]
+            .into_boxed_slice(),
+            #[cfg(target_os = "linux")]
+            addrs: Box::new_uninit_slice(effective_batch),
+            #[cfg(target_os = "linux")]
+            cmsgs: Box::new_uninit_slice(effective_batch),
+            #[cfg(target_os = "linux")]
+            headers: vec![unsafe { std::mem::zeroed::<libc::mmsghdr>() }; effective_batch]
+                .into_boxed_slice(),
+        }
+    }
+
+    /// Creates a batch receiver with [`DEFAULT_RECV_BATCH_SIZE`] slots and
+    /// 65,535-byte payload buffers.
+    pub fn with_default_capacity() -> Self {
+        Self::new(DEFAULT_RECV_BATCH_SIZE, DEFAULT_MAX_DATAGRAM)
+    }
+
+    /// Maximum number of datagrams this receiver can read per syscall.
+    pub fn batch_capacity(&self) -> usize {
+        self.batch_size
+    }
+
+    /// Number of valid datagrams populated by the most recent [`Self::recv_from`].
+    pub fn len(&self) -> usize {
+        self.parsed.len()
+    }
+
+    /// Whether the most recent [`Self::recv_from`] yielded zero valid datagrams.
+    pub fn is_empty(&self) -> bool {
+        self.parsed.is_empty()
+    }
+
+    /// Returns the `index`-th datagram from the most recent batch.
+    pub fn get(&self, index: usize) -> Option<RecvPacket<'_>> {
+        let meta = *self.parsed.get(index)?;
+        Some(self.packet_from_meta(meta))
+    }
+
+    /// Iterates over all valid datagrams received in the most recent batch.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = RecvPacket<'_>> {
+        self.parsed.iter().map(|&meta| self.packet_from_meta(meta))
+    }
+
+    #[inline]
+    fn packet_from_meta(&self, meta: ParsedMeta) -> RecvPacket<'_> {
+        let offset = meta.slot * self.buf_size;
+        // SAFETY: `recv_from` verified that the kernel wrote `meta.len <= self.buf_size`
+        // bytes into `self.payloads[offset..offset + meta.len]`.
+        let data = unsafe {
+            std::slice::from_raw_parts(self.payloads.as_ptr().add(offset).cast::<u8>(), meta.len)
+        };
+        RecvPacket {
+            data,
+            peer: meta.peer,
+            orig_dst: meta.orig_dst,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_headers(&mut self) {
+        let count = self.batch_size;
+        let buf_size = self.buf_size;
+        let payloads_ptr = self.payloads.as_mut_ptr();
+        let iovecs_ptr = self.iovecs.as_mut_ptr();
+        let addrs_ptr = self.addrs.as_mut_ptr();
+        let cmsgs_ptr = self.cmsgs.as_mut_ptr();
+        for i in 0..count {
+            unsafe {
+                let iov = iovecs_ptr.add(i);
+                iov.write(libc::iovec {
+                    iov_base: payloads_ptr.add(i * buf_size).cast(),
+                    iov_len: buf_size,
+                });
+                let hdr = &mut self.headers[i];
+                hdr.msg_hdr.msg_name = addrs_ptr.add(i).cast();
+                hdr.msg_hdr.msg_namelen =
+                    std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                hdr.msg_hdr.msg_iov = iov;
+                hdr.msg_hdr.msg_iovlen = 1 as _;
+                hdr.msg_hdr.msg_control = cmsgs_ptr.add(i).cast();
+                hdr.msg_hdr.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+                hdr.msg_hdr.msg_flags = 0;
+                hdr.msg_len = 0;
+            }
+        }
+    }
+
+    /// Receives a batch of datagrams (along with peer and optional original
+    /// destination addresses on Linux) into the internal `MaybeUninit` buffers.
+    ///
+    /// Cancellation-safe: if cancelled while waiting for socket readability, no
+    /// datagrams have been read from the kernel queue.
+    #[cfg(target_os = "linux")]
+    pub async fn recv_from(&mut self, socket: &UdpSocket) -> Result<usize> {
+        use std::os::fd::AsRawFd;
+
+        self.parsed.clear();
+        let fd = socket.as_raw_fd();
+        let received = socket
+            .async_io(tokio::io::Interest::READABLE, || {
+                self.prepare_headers();
+                let n = unsafe {
+                    libc::recvmmsg(
+                        fd,
+                        self.headers.as_mut_ptr(),
+                        self.batch_size as libc::c_uint,
+                        libc::MSG_DONTWAIT as _,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if n < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(n as usize)
+            })
+            .await
+            .context("recvmmsg(IP_ORIGDSTADDR) failed")?;
+
+        let received = received.min(self.batch_size);
+        for i in 0..received {
+            let msg_hdr = &self.headers[i].msg_hdr;
+            let len = (self.headers[i].msg_len as usize).min(self.buf_size);
+            let peer =
+                unsafe { sockaddr_from_raw(self.addrs[i].as_ptr(), msg_hdr.msg_namelen as usize) };
+            let Some(peer) = peer else {
+                continue;
+            };
+            let orig_dst = unsafe { extract_orig_dst(msg_hdr) };
+            self.parsed.push(ParsedMeta {
+                slot: i,
+                len,
+                peer,
+                orig_dst,
+            });
+        }
+        Ok(self.parsed.len())
+    }
+
+    /// Non-Linux fallback receiving a single datagram into the internal
+    /// `MaybeUninit` buffer. Cancellation-safe.
+    #[cfg(not(target_os = "linux"))]
+    pub async fn recv_from(&mut self, socket: &UdpSocket) -> Result<usize> {
+        self.parsed.clear();
+        let mut read_buf = tokio::io::ReadBuf::uninit(&mut self.payloads[..self.buf_size]);
+        let peer = std::future::poll_fn(|cx| socket.poll_recv_from(cx, &mut read_buf))
+            .await
+            .context("UDP recv_from failed")?;
+        let len = read_buf.filled().len();
+        self.parsed.push(ParsedMeta {
+            slot: 0,
+            len,
+            peer,
+            orig_dst: None,
+        });
+        Ok(1)
+    }
+}
+
 /// Receives a UDP datagram along with its peer address and (on Linux with
 /// `IP_RECVORIGDSTADDR`) its original destination address.
+///
+/// Uses `MaybeUninit` for `sockaddr_storage` and the ancillary control buffer
+/// to avoid per-call zero-initialization. For high-throughput UDP receive
+/// loops, prefer [`UdpRecvBatch`] to amortize syscalls with `recvmmsg`.
 #[cfg(target_os = "linux")]
 pub async fn recv_from_with_orig_dst(
     socket: &UdpSocket,
     buf: &mut [u8],
 ) -> Result<(usize, SocketAddr, Option<SocketAddr>)> {
+    use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
 
+    let fd = socket.as_raw_fd();
     socket
         .async_io(tokio::io::Interest::READABLE, || {
-            let fd = socket.as_raw_fd();
-            let mut src_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut src_storage = MaybeUninit::<libc::sockaddr_storage>::uninit();
             let mut iov = libc::iovec {
                 iov_base: buf.as_mut_ptr().cast(),
                 iov_len: buf.len(),
             };
-            let mut cmsg_buf = [0u8; 128];
+            let mut cmsg_buf = MaybeUninit::<CmsgBuf>::uninit();
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-            msg.msg_name = (&mut src_storage as *mut libc::sockaddr_storage).cast();
+            msg.msg_name = src_storage.as_mut_ptr().cast();
             msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
+            msg.msg_iovlen = 1 as _;
             msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-            msg.msg_controllen = cmsg_buf.len() as _;
+            msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
 
-            let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+            let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
             if n < 0 {
                 return Err(std::io::Error::last_os_error());
             }
 
-            let peer = sockaddr_storage_to_addr(&src_storage).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid peer sockaddr")
-            })?;
+            let peer = unsafe { sockaddr_from_raw(src_storage.as_ptr(), msg.msg_namelen as usize) }
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid peer sockaddr")
+                })?;
 
-            let mut orig_dst = None;
-            unsafe {
-                let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-                while !cmsg.is_null() {
-                    let level = (*cmsg).cmsg_level;
-                    let ty = (*cmsg).cmsg_type;
-                    let data_ptr = libc::CMSG_DATA(cmsg);
-                    let hdr_len = libc::CMSG_LEN(0) as usize;
-                    let total_len = (*cmsg).cmsg_len as usize;
-                    if total_len >= hdr_len {
-                        let data_len = total_len - hdr_len;
-                        let data = std::slice::from_raw_parts(data_ptr, data_len);
-                        if let Some(addr) = parse_orig_dst_cmsg(level, ty, data) {
-                            orig_dst = Some(addr);
-                            break;
-                        }
-                    }
-                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-                }
-            }
-
+            let orig_dst = unsafe { extract_orig_dst(&msg) };
             Ok((n as usize, peer, orig_dst))
         })
         .await
@@ -891,16 +1147,32 @@ pub async fn recv_from_with_orig_dst(
 }
 
 #[cfg(target_os = "linux")]
-fn sockaddr_storage_to_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
-    match storage.ss_family as libc::c_int {
+unsafe fn sockaddr_from_raw(
+    storage: *const libc::sockaddr_storage,
+    namelen: usize,
+) -> Option<SocketAddr> {
+    if namelen < std::mem::size_of::<libc::sa_family_t>() {
+        return None;
+    }
+    // SAFETY: The kernel wrote at least `sa_family_t` bytes into `storage`.
+    let family = unsafe { std::ptr::addr_of!((*storage).ss_family).read() } as libc::c_int;
+    match family {
         libc::AF_INET => {
-            let sin = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
+            if namelen < std::mem::size_of::<libc::sockaddr_in>() {
+                return None;
+            }
+            // SAFETY: `namelen >= size_of::<sockaddr_in>()` guarantees full initialization.
+            let sin = unsafe { std::ptr::read(storage.cast::<libc::sockaddr_in>()) };
             let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
             let port = u16::from_be(sin.sin_port);
             Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
         }
         libc::AF_INET6 => {
-            let sin6 = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
+            if namelen < std::mem::size_of::<libc::sockaddr_in6>() {
+                return None;
+            }
+            // SAFETY: `namelen >= size_of::<sockaddr_in6>()` guarantees full initialization.
+            let sin6 = unsafe { std::ptr::read(storage.cast::<libc::sockaddr_in6>()) };
             let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
             let port = u16::from_be(sin6.sin6_port);
             Some(SocketAddr::V6(SocketAddrV6::new(
@@ -912,6 +1184,34 @@ fn sockaddr_storage_to_addr(storage: &libc::sockaddr_storage) -> Option<SocketAd
         }
         _ => None,
     }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn extract_orig_dst(msg: &libc::msghdr) -> Option<SocketAddr> {
+    let controllen = msg.msg_controllen as usize;
+    if controllen == 0 || msg.msg_control.is_null() {
+        return None;
+    }
+    let cmsg_end = (msg.msg_control as usize).saturating_add(controllen);
+    let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
+    while !cmsg.is_null() {
+        let level = unsafe { (*cmsg).cmsg_level };
+        let ty = unsafe { (*cmsg).cmsg_type };
+        let total_len = unsafe { (*cmsg).cmsg_len } as usize;
+        if total_len >= hdr_len {
+            let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
+            let data_len = total_len - hdr_len;
+            if (data_ptr as usize).saturating_add(data_len) <= cmsg_end {
+                let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+                if let Some(addr) = parse_orig_dst_cmsg(level, ty, data) {
+                    return Some(addr);
+                }
+            }
+        }
+        cmsg = unsafe { libc::CMSG_NXTHDR(msg, cmsg) };
+    }
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1056,5 +1356,58 @@ mod tests {
         assert_eq!(parse_orig_dst_cmsg(0, 20, &v4_buf[..4]), None);
         assert_eq!(parse_orig_dst_cmsg(41, 74, &v6_buf[..10]), None);
         assert_eq!(parse_orig_dst_cmsg(99, 99, &v4_buf), None);
+    }
+
+    #[tokio::test]
+    async fn original_dst_tcp_for_mode_returns_local_addr_in_both_modes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        assert_eq!(
+            original_dst_tcp_for_mode(&server, RedirectMode::Tproxy),
+            Some(addr)
+        );
+        assert_eq!(
+            original_dst_tcp_for_mode(&server, RedirectMode::Redirect),
+            Some(addr)
+        );
+        assert_eq!(original_dst_tcp(&server), Some(addr));
+    }
+
+    #[tokio::test]
+    async fn udp_recv_batch_receives_datagrams_and_is_send() {
+        fn assert_send<T: Send>() {}
+        fn assert_future_send<F: std::future::Future + Send>(_: &F) {}
+        assert_send::<UdpRecvBatch>();
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let payloads: &[&[u8]] = &[b"alpha", b"beta-packet", b"gamma"];
+        for p in payloads {
+            client.send_to(p, server_addr).await.unwrap();
+        }
+
+        let mut batch = UdpRecvBatch::new(8, 2048);
+        let mut received = Vec::new();
+        while received.len() < payloads.len() {
+            let fut = batch.recv_from(&server);
+            assert_future_send(&fut);
+            let n = fut.await.unwrap();
+            assert_eq!(n, batch.len());
+            assert!(!batch.is_empty());
+            for pkt in batch.iter() {
+                assert_eq!(pkt.peer, client_addr);
+                received.push(pkt.data.to_vec());
+            }
+        }
+        assert_eq!(
+            received,
+            payloads.iter().map(|p| p.to_vec()).collect::<Vec<_>>()
+        );
     }
 }

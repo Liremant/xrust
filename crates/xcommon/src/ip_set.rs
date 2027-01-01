@@ -70,7 +70,42 @@ impl<A: Copy + Ord> Intervals<A> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IpRangeSet {
     v4: Intervals<u32>,
+    /// Optional `/8` first-octet bucket offset table built when `v4.len() >= 256`.
+    ///
+    /// `offsets[b]` is the smallest index `i` with `v4.starts[i] >= (b << 24)`
+    /// (for `b in 0..256`), and `offsets[256] == v4.len()`.
+    ///
+    /// Because intervals are sorted and disjoint, for any address `a` with
+    /// `b = (a >> 24) as usize`:
+    /// - every `i < offsets[b]` has `starts[i] < (b << 24) <= a`,
+    /// - every `i >= offsets[b + 1]` has `starts[i] >= ((b + 1) << 24) > a`.
+    ///
+    /// Therefore `offsets[b] + starts[offsets[b]..offsets[b + 1]].partition_point(|&s| s <= a)`
+    /// equals `starts.partition_point(|&s| s <= a)` identically, including when
+    /// an interval starting in an earlier `/8` crosses into bucket `b` (in which
+    /// case `partition_point` returns `0` and `idx - 1 = offsets[b] - 1` points
+    /// directly to the unique crossing interval).
+    v4_index: Option<Box<[u32; 257]>>,
     v6: Intervals<u128>,
+}
+
+const V4_INDEX_THRESHOLD: usize = 256;
+
+fn build_v4_index(starts: &[u32]) -> Option<Box<[u32; 257]>> {
+    if starts.len() < V4_INDEX_THRESHOLD {
+        return None;
+    }
+    let mut offsets = Box::new([0u32; 257]);
+    let mut idx = 0usize;
+    for (b, slot) in offsets.iter_mut().enumerate().take(256) {
+        let prefix = (b as u32) << 24;
+        while idx < starts.len() && starts[idx] < prefix {
+            idx += 1;
+        }
+        *slot = idx as u32;
+    }
+    offsets[256] = starts.len() as u32;
+    Some(offsets)
 }
 
 impl IpRangeSet {
@@ -84,6 +119,18 @@ impl IpRangeSet {
     }
 
     #[inline]
+    fn v4_partition_point(&self, addr: u32) -> usize {
+        if let Some(offsets) = self.v4_index.as_deref() {
+            let bucket = (addr >> 24) as usize;
+            let lo = offsets[bucket] as usize;
+            let hi = offsets[bucket + 1] as usize;
+            lo + self.v4.starts[lo..hi].partition_point(|&start| start <= addr)
+        } else {
+            self.v4.starts.partition_point(|&start| start <= addr)
+        }
+    }
+
+    #[inline]
     pub fn contains(&self, addr: IpAddr) -> bool {
         match addr {
             IpAddr::V4(v4) => self.contains_v4(v4),
@@ -93,7 +140,9 @@ impl IpRangeSet {
 
     #[inline]
     pub fn contains_v4(&self, addr: Ipv4Addr) -> bool {
-        self.v4.contains(u32::from(addr))
+        let a = u32::from(addr);
+        let idx = self.v4_partition_point(a);
+        idx > 0 && a <= self.v4.ends[idx - 1]
     }
 
     #[inline]
@@ -106,7 +155,7 @@ impl IpRangeSet {
         match net {
             IpNet::V4(v4) => {
                 let (start, end) = v4_bounds(v4);
-                let idx = self.v4.starts.partition_point(|&s| s <= start);
+                let idx = self.v4_partition_point(start);
                 idx > 0 && end <= self.v4.ends[idx - 1]
             }
             IpNet::V6(v6) => {
@@ -134,10 +183,11 @@ impl IpRangeSet {
         (self.v4.len(), self.v6.len())
     }
 
-    /// Heap bytes held by the interval arrays.
+    /// Heap bytes held by the interval arrays and optional IPv4 `/8` index.
     pub fn heap_bytes(&self) -> usize {
         self.v4.len() * 2 * std::mem::size_of::<u32>()
             + self.v6.len() * 2 * std::mem::size_of::<u128>()
+            + usize::from(self.v4_index.is_some()) * std::mem::size_of::<[u32; 257]>()
     }
 }
 
@@ -162,12 +212,60 @@ impl IpRangeSetBuilder {
 
     pub fn add_v4(&mut self, net: Ipv4Net) {
         let (start, end) = v4_bounds(net);
-        push_merging(&mut self.v4, start, end, |a| a.checked_add(1));
+        self.add_v4_range(start, end);
     }
 
     pub fn add_v6(&mut self, net: Ipv6Net) {
         let (start, end) = v6_bounds(net);
-        push_merging(&mut self.v6, start, end, |a| a.checked_add(1));
+        self.add_v6_range(start, end);
+    }
+
+    /// Adds an inclusive IPv4 address range `[start, end]`.
+    ///
+    /// Inverted ranges (`start > end`) are ignored.
+    #[inline]
+    pub fn add_v4_range(&mut self, start: u32, end: u32) {
+        if start <= end {
+            push_merging(&mut self.v4, start, end, |a| a.checked_add(1));
+        }
+    }
+
+    /// Adds an inclusive IPv6 address range `[start, end]`.
+    ///
+    /// Inverted ranges (`start > end`) are ignored.
+    #[inline]
+    pub fn add_v6_range(&mut self, start: u128, end: u128) {
+        if start <= end {
+            push_merging(&mut self.v6, start, end, |a| a.checked_add(1));
+        }
+    }
+
+    /// Adds an inclusive IP address range `[start, end]` when both endpoints
+    /// belong to the same address family and `start <= end`.
+    ///
+    /// Returns `true` if the range was valid and added, or `false` if the
+    /// address families differed or `start > end`.
+    #[inline]
+    pub fn add_ip_range(&mut self, start: IpAddr, end: IpAddr) -> bool {
+        match (start, end) {
+            (IpAddr::V4(s), IpAddr::V4(e)) => {
+                let (s, e) = (u32::from(s), u32::from(e));
+                if s > e {
+                    return false;
+                }
+                push_merging(&mut self.v4, s, e, |a| a.checked_add(1));
+                true
+            }
+            (IpAddr::V6(s), IpAddr::V6(e)) => {
+                let (s, e) = (u128::from(s), u128::from(e));
+                if s > e {
+                    return false;
+                }
+                push_merging(&mut self.v6, s, e, |a| a.checked_add(1));
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -175,10 +273,10 @@ impl IpRangeSetBuilder {
     }
 
     pub fn build(self) -> IpRangeSet {
-        IpRangeSet {
-            v4: Intervals::from_unsorted(self.v4, |a| a.checked_add(1)),
-            v6: Intervals::from_unsorted(self.v6, |a| a.checked_add(1)),
-        }
+        let v4 = Intervals::from_unsorted(self.v4, |a| a.checked_add(1));
+        let v4_index = build_v4_index(&v4.starts);
+        let v6 = Intervals::from_unsorted(self.v6, |a| a.checked_add(1));
+        IpRangeSet { v4, v4_index, v6 }
     }
 }
 
@@ -340,6 +438,255 @@ mod tests {
             let a = Ipv4Addr::from(addr);
             let naive = nets.iter().any(|n| n.contains(&a));
             assert_eq!(s.contains(IpAddr::V4(a)), naive, "addr {a}");
+        }
+    }
+
+    /// Reference CIDR decomposition for testing `add_v4_range` / `add_v6_range`.
+    fn add_v4_range_via_cidrs(builder: &mut IpRangeSetBuilder, mut cur: u32, end: u32) {
+        loop {
+            let trailing = cur.trailing_zeros();
+            let max_span = end - cur;
+            let mut prefix = 32 - trailing;
+            while prefix < 32 {
+                let span = if prefix == 0 {
+                    u32::MAX
+                } else {
+                    (1u32 << (32 - prefix)) - 1
+                };
+                if span <= max_span {
+                    break;
+                }
+                prefix += 1;
+            }
+            builder.add_v4(Ipv4Net::new(Ipv4Addr::from(cur), prefix as u8).unwrap());
+            let step = if prefix == 0 {
+                u32::MAX
+            } else {
+                (1u32 << (32 - prefix)) - 1
+            };
+            if cur.saturating_add(step) >= end {
+                break;
+            }
+            cur = cur + step + 1;
+        }
+    }
+
+    fn add_v6_range_via_cidrs(builder: &mut IpRangeSetBuilder, mut cur: u128, end: u128) {
+        loop {
+            let trailing = cur.trailing_zeros();
+            let max_span = end - cur;
+            let mut prefix = 128 - trailing;
+            while prefix < 128 {
+                let span = if prefix == 0 {
+                    u128::MAX
+                } else {
+                    (1u128 << (128 - prefix)) - 1
+                };
+                if span <= max_span {
+                    break;
+                }
+                prefix += 1;
+            }
+            builder.add_v6(Ipv6Net::new(Ipv6Addr::from(cur), prefix as u8).unwrap());
+            let step = if prefix == 0 {
+                u128::MAX
+            } else {
+                (1u128 << (128 - prefix)) - 1
+            };
+            if cur.saturating_add(step) >= end {
+                break;
+            }
+            cur = cur + step + 1;
+        }
+    }
+
+    #[test]
+    fn direct_ranges_match_cidr_decomposition_and_handle_edges() {
+        let v4_ranges: &[(u32, u32)] = &[
+            (0, 0),
+            (
+                u32::from(Ipv4Addr::new(10, 0, 0, 3)),
+                u32::from(Ipv4Addr::new(10, 0, 2, 200)),
+            ),
+            (
+                u32::from(Ipv4Addr::new(10, 0, 2, 201)),
+                u32::from(Ipv4Addr::new(10, 0, 3, 17)),
+            ),
+            (
+                u32::from(Ipv4Addr::new(172, 16, 5, 1)),
+                u32::from(Ipv4Addr::new(172, 20, 0, 99)),
+            ),
+            (u32::MAX - 5, u32::MAX),
+        ];
+        let v6_ranges: &[(u128, u128)] = &[
+            (0, 0),
+            (
+                u128::from("2001:db8::3".parse::<Ipv6Addr>().unwrap()),
+                u128::from("2001:db8:1::ff".parse::<Ipv6Addr>().unwrap()),
+            ),
+            (
+                u128::from("2001:db8:1::100".parse::<Ipv6Addr>().unwrap()),
+                u128::from("2001:db8:2::5".parse::<Ipv6Addr>().unwrap()),
+            ),
+            (u128::MAX - 10, u128::MAX),
+        ];
+
+        let mut direct = IpRangeSetBuilder::new();
+        let mut via_cidrs = IpRangeSetBuilder::new();
+        let mut via_ip_range = IpRangeSetBuilder::new();
+
+        for &(s, e) in v4_ranges {
+            direct.add_v4_range(s, e);
+            add_v4_range_via_cidrs(&mut via_cidrs, s, e);
+            assert!(via_ip_range
+                .add_ip_range(IpAddr::V4(Ipv4Addr::from(s)), IpAddr::V4(Ipv4Addr::from(e)),));
+        }
+        for &(s, e) in v6_ranges {
+            direct.add_v6_range(s, e);
+            add_v6_range_via_cidrs(&mut via_cidrs, s, e);
+            assert!(via_ip_range
+                .add_ip_range(IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(e)),));
+        }
+
+        // Inverted ranges and mismatched families are safely ignored.
+        direct.add_v4_range(100, 99);
+        direct.add_v6_range(100, 99);
+        assert!(!via_ip_range.add_ip_range(ip("10.0.0.2"), ip("10.0.0.1")));
+        assert!(!via_ip_range.add_ip_range(ip("::2"), ip("::1")));
+        assert!(!via_ip_range.add_ip_range(ip("10.0.0.1"), ip("::1")));
+        assert!(!via_ip_range.add_ip_range(ip("::1"), ip("10.0.0.1")));
+
+        let a = direct.build();
+        let b = via_cidrs.build();
+        let c = via_ip_range.build();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+
+        // Full-space direct range matches /0.
+        let mut full = IpRangeSetBuilder::new();
+        full.add_v4_range(0, u32::MAX);
+        full.add_v6_range(0, u128::MAX);
+        assert_eq!(full.build(), set(&["0.0.0.0/0", "::/0"]));
+    }
+
+    #[test]
+    fn v4_slash8_index_handles_cross_bucket_and_boundaries() {
+        let mut builder = IpRangeSetBuilder::new();
+
+        // Cross-/8 intervals spanning multiple first-octet buckets, including
+        // exact 0.0.0.0 and 255.255.255.255 boundaries.
+        builder.add_v4_range(0, 0x0000_000f); // 0.0.0.0..=0.0.0.15
+        builder.add_v4_range(0x0100_0000, 0x05ff_ffff); // 1.0.0.0..=5.255.255.255 (spans 5 buckets)
+        builder.add_v4_range(0x0a80_0000, 0x0c40_0000); // 10.128.0.0..=12.64.0.0 (partial start & end)
+        builder.add_v4_range(0xfe00_0000, u32::MAX); // 254.0.0.0..=255.255.255.255 (spans into 255/8)
+
+        // Add >= 256 disjoint intervals across buckets 20..220 to activate the /8 table.
+        for i in 0..300u32 {
+            let bucket = 20 + (i % 200);
+            let sub = (i / 200) * 4 + 1;
+            let start = (bucket << 24) | (sub << 8);
+            let end = start + 15;
+            builder.add_v4_range(start, end);
+        }
+
+        let set = builder.build();
+        assert!(set.interval_counts().0 >= V4_INDEX_THRESHOLD);
+        assert!(set.v4_index.is_some());
+        assert_eq!(
+            set.heap_bytes(),
+            set.interval_counts().0 * 2 * std::mem::size_of::<u32>()
+                + std::mem::size_of::<[u32; 257]>()
+        );
+
+        // Build an unindexed baseline comparison directly against `Intervals::contains`.
+        let check = |addr: u32| {
+            let expected = set.v4.contains(addr);
+            let actual = set.contains_v4(Ipv4Addr::from(addr));
+            assert_eq!(
+                actual,
+                expected,
+                "mismatch at {} ({addr:#010x})",
+                Ipv4Addr::from(addr)
+            );
+        };
+
+        // Check every /8 bucket boundary (first addr, last addr, +/- 1) across all 256 buckets.
+        for b in 0..256u32 {
+            let base = b << 24;
+            let top = base | 0x00ff_ffff;
+            check(base);
+            check(base.saturating_sub(1));
+            check(base.saturating_add(1));
+            check(base | 0x0080_0000);
+            check(top);
+            check(top.saturating_sub(1));
+            check(top.saturating_add(1));
+        }
+
+        // Check around every stored interval endpoint.
+        for i in 0..set.v4.len() {
+            let s = set.v4.starts[i];
+            let e = set.v4.ends[i];
+            check(s.saturating_sub(1));
+            check(s);
+            check(s.saturating_add(1));
+            check(e.saturating_sub(1));
+            check(e);
+            check(e.saturating_add(1));
+        }
+
+        // Explicit spot checks on cross-/8 intervals and `covers`.
+        assert!(set.contains_v4(Ipv4Addr::new(0, 0, 0, 0)));
+        assert!(!set.contains_v4(Ipv4Addr::new(0, 0, 0, 16)));
+        assert!(set.contains_v4(Ipv4Addr::new(3, 123, 45, 67)));
+        assert!(!set.contains_v4(Ipv4Addr::new(6, 0, 0, 0)));
+        assert!(!set.contains_v4(Ipv4Addr::new(10, 127, 255, 255)));
+        assert!(set.contains_v4(Ipv4Addr::new(10, 128, 0, 0)));
+        assert!(set.contains_v4(Ipv4Addr::new(11, 99, 88, 77)));
+        assert!(set.contains_v4(Ipv4Addr::new(12, 64, 0, 0)));
+        assert!(!set.contains_v4(Ipv4Addr::new(12, 64, 0, 1)));
+        assert!(set.contains_v4(Ipv4Addr::new(255, 255, 255, 255)));
+
+        assert!(set.covers("2.0.0.0/8".parse().unwrap()));
+        assert!(set.covers("4.0.0.0/7".parse().unwrap()));
+        assert!(set.covers("11.0.0.0/8".parse().unwrap()));
+        assert!(!set.covers("10.0.0.0/8".parse().unwrap()));
+        assert!(set.covers("254.0.0.0/7".parse().unwrap()));
+        assert!(set.covers("255.0.0.0/8".parse().unwrap()));
+    }
+
+    #[test]
+    fn v4_slash8_index_single_dense_bucket_and_threshold() {
+        // Below threshold: no index allocated.
+        let mut small = IpRangeSetBuilder::new();
+        for i in 0..255u32 {
+            let s = 0x0A00_0000 + i * 4;
+            small.add_v4_range(s, s + 1);
+        }
+        let small = small.build();
+        assert_eq!(small.interval_counts(), (255, 0));
+        assert!(small.v4_index.is_none());
+
+        // At/above threshold all packed into one single /8 bucket (10.0.0.0/8).
+        let mut dense = IpRangeSetBuilder::new();
+        for i in 0..300u32 {
+            let s = 0x0A00_0000 + i * 4;
+            dense.add_v4_range(s, s + 1);
+        }
+        let dense = dense.build();
+        assert_eq!(dense.interval_counts(), (300, 0));
+        assert!(dense.v4_index.is_some());
+
+        assert!(!dense.contains_v4(Ipv4Addr::new(0, 0, 0, 0)));
+        assert!(!dense.contains_v4(Ipv4Addr::new(9, 255, 255, 255)));
+        assert!(!dense.contains_v4(Ipv4Addr::new(11, 0, 0, 0)));
+        assert!(!dense.contains_v4(Ipv4Addr::new(255, 255, 255, 255)));
+        for addr in (0x0A00_0000u32 - 4)..(0x0A00_0000 + 300 * 4 + 4) {
+            assert_eq!(
+                dense.contains_v4(Ipv4Addr::from(addr)),
+                dense.v4.contains(addr),
+                "addr {addr:#010x}"
+            );
         }
     }
 }

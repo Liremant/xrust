@@ -17,7 +17,142 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
-use super::{rand_below, CryptoRef, Error, Result};
+use super::{CryptoRef, Error, Result};
+
+/// Fast non-cryptographic PRNG (Xoshiro256++) seeded from `CryptoRef` once per
+/// TCP connection or UDP datagram. Used exclusively for obfuscation padding and
+/// clue/permutation selection — never for cryptographic keys or nonces.
+#[derive(Clone, Debug)]
+struct FastRng([u64; 4]);
+
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+impl FastRng {
+    fn from_crypto(c: CryptoRef) -> Self {
+        let mut seed = [0u8; 16];
+        c.fill(&mut seed);
+        let mut s0 = u64::from_le_bytes(seed[0..8].try_into().unwrap());
+        let mut s1 = u64::from_le_bytes(seed[8..16].try_into().unwrap());
+        let mut state = [
+            splitmix64(&mut s0),
+            splitmix64(&mut s1),
+            splitmix64(&mut s0),
+            splitmix64(&mut s1),
+        ];
+        if state == [0; 4] {
+            state[0] = 0x9e37_79b9_7f4a_7c15;
+        }
+        Self(state)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = self.0[0]
+            .wrapping_add(self.0[3])
+            .rotate_left(23)
+            .wrapping_add(self.0[0]);
+        let t = self.0[1] << 17;
+        self.0[2] ^= self.0[0];
+        self.0[3] ^= self.0[1];
+        self.0[1] ^= self.0[2];
+        self.0[0] ^= self.0[3];
+        self.0[2] ^= t;
+        self.0[3] = self.0[3].rotate_left(45);
+        result
+    }
+
+    #[inline]
+    fn below(&mut self, bound: usize) -> usize {
+        if bound <= 1 {
+            return 0;
+        }
+        (self.next_u64() % bound as u64) as usize
+    }
+}
+
+/// Flat open-addressed multiplicative-hash table mapping sorted 4-hint `u32`
+/// keys to decoded plaintext bytes.
+///
+/// Each occupied slot stores `(u64::from(key) << 8) | u64::from(val)` so the
+/// upper 24 bits are always zero, making `EMPTY = u64::MAX` disjoint from every
+/// possible `(u32, u8)` pair.
+#[derive(Debug)]
+struct DecodeTable {
+    slots: Vec<u64>,
+    mask: usize,
+    shift: u32,
+}
+
+impl DecodeTable {
+    const EMPTY: u64 = u64::MAX;
+
+    fn with_expected(expected: usize) -> Self {
+        let cap = expected.saturating_mul(2).max(16).next_power_of_two();
+        let shift = 32 - cap.trailing_zeros();
+        Self {
+            slots: vec![Self::EMPTY; cap],
+            mask: cap - 1,
+            shift,
+        }
+    }
+
+    #[inline]
+    fn hash(&self, key: u32) -> usize {
+        (key.wrapping_mul(0x9E37_79B9) >> self.shift) as usize
+    }
+
+    fn insert(&mut self, key: u32, val: u8) -> Option<u8> {
+        let key64 = u64::from(key);
+        let packed = (key64 << 8) | u64::from(val);
+        let mut idx = self.hash(key);
+        let mask = self.mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot == Self::EMPTY {
+                self.slots[idx] = packed;
+                return None;
+            }
+            if (slot >> 8) == key64 {
+                self.slots[idx] = packed;
+                return Some(slot as u8);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<u8> {
+        let key64 = u64::from(key);
+        let mut idx = self.hash(key);
+        let mask = self.mask;
+        loop {
+            let slot = self.slots[idx];
+            if (slot >> 8) == key64 {
+                return Some(slot as u8);
+            }
+            if slot == Self::EMPTY {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+#[inline]
+fn pick_table(tables: &[SudokuTable], index: usize) -> &SudokuTable {
+    if tables.len() == 1 {
+        &tables[0]
+    } else {
+        &tables[index % tables.len()]
+    }
+}
 
 const PERM4: [[usize; 4]; 24] = [
     [0, 1, 2, 3],
@@ -271,7 +406,7 @@ impl ByteLayout {
 #[derive(Debug)]
 pub struct SudokuTable {
     encode: Vec<Vec<[u8; 4]>>, // length 256
-    decode: HashMap<u32, u8>,
+    decode: DecodeTable,
     pub layout: ByteLayout,
 }
 
@@ -424,8 +559,9 @@ fn build_table(c: CryptoRef, password: &str, layout: ByteLayout) -> Result<Sudok
     let mut rng = super::go_rand::GoRand::new(seed);
     rng.shuffle(&mut order);
 
+    let total_patterns: usize = (0..256).map(|b| patterns[order[b]].len()).sum();
     let mut encode = vec![Vec::new(); 256];
-    let mut decode = HashMap::with_capacity(1 << 14);
+    let mut decode = DecodeTable::with_expected(total_patterns);
 
     for b in 0..256usize {
         let pat_list = &patterns[order[b]];
@@ -439,10 +575,9 @@ fn build_table(c: CryptoRef, password: &str, layout: ByteLayout) -> Result<Sudok
                 layout.encode_group(groups[3]),
             ];
             let key = pack_key(sort4(hints));
-            if let Some(&old) = decode.get(&key) {
+            if let Some(old) = decode.insert(key, b as u8) {
                 ensure!(old == b as u8, "sudoku decode key collision");
             }
-            decode.insert(key, b as u8);
             enc.push(hints);
         }
         encode[b] = enc;
@@ -532,16 +667,17 @@ impl SudokuConfig {
     }
 
     pub fn new_tcp_state(&self, is_server: bool) -> SudokuTcpState {
-        let c = self.crypto;
-        let padding_chance = pick_padding_chance(c, self.padding_min, self.padding_max);
+        let mut rng = FastRng::from_crypto(self.crypto);
+        let padding_chance = pick_padding_chance(&mut rng, self.padding_min, self.padding_max);
         SudokuTcpState {
-            crypto: c,
+            rng,
             tables: self.tables.clone(),
             is_server,
             padding_chance,
             enc_index: 0,
             dec_index: 0,
-            hint_buf: Vec::with_capacity(4),
+            hint_buf: [0u8; 4],
+            hint_len: 0,
             bit_buf: 0,
             bit_count: 0,
         }
@@ -549,107 +685,147 @@ impl SudokuConfig {
 
     /// Encodes one UDP datagram (restarting at table index 0 per datagram, matching `conn_udp.go`).
     pub fn encode_udp(&self, payload: &[u8]) -> Vec<u8> {
-        let c = self.crypto;
-        let padding_chance = pick_padding_chance(c, self.padding_min, self.padding_max);
+        let mut out = Vec::with_capacity(payload.len() * 6 + 8);
+        self.encode_udp_into(payload, &mut out);
+        out
+    }
+
+    /// Encodes one UDP datagram into `out`, clearing it first and reusing its allocation.
+    pub fn encode_udp_into(&self, payload: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        let mut rng = FastRng::from_crypto(self.crypto);
+        let padding_chance = pick_padding_chance(&mut rng, self.padding_min, self.padding_max);
         let mut table_index = 0usize;
-        encode_pure(c, &self.tables, &mut table_index, padding_chance, payload)
+        encode_pure_into(
+            &mut rng,
+            &self.tables,
+            &mut table_index,
+            padding_chance,
+            payload,
+            out,
+        );
     }
 
     /// Decodes one UDP datagram (restarting at table index 0 per datagram, matching `conn_udp.go`).
     pub fn decode_udp(&self, wire: &[u8]) -> Result<Vec<u8>> {
-        let mut table_index = 0usize;
-        let mut hint_buf = Vec::with_capacity(4);
         let mut out = Vec::with_capacity(wire.len() / 4 + 1);
+        self.decode_udp_into(wire, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes one UDP datagram into `out`, clearing it first and reusing its allocation.
+    pub fn decode_udp_into(&self, wire: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        let mut table_index = 0usize;
+        let mut hint_buf = [0u8; 4];
+        let mut hint_len = 0usize;
         decode_pure(
             &self.tables,
             &mut table_index,
             &mut hint_buf,
+            &mut hint_len,
             wire,
-            &mut out,
+            out,
         )?;
-        ensure!(hint_buf.is_empty(), "truncated sudoku UDP hint tuple");
-        Ok(out)
+        ensure!(hint_len == 0, "truncated sudoku UDP hint tuple");
+        Ok(())
     }
 }
 
-fn pick_padding_chance(c: CryptoRef, p_min: u32, p_max: u32) -> u32 {
+fn pick_padding_chance(rng: &mut FastRng, p_min: u32, p_max: u32) -> u32 {
     if p_max <= p_min {
         p_min
     } else {
-        p_min + (rand_below(c, (p_max - p_min + 1) as usize) as u32)
+        p_min + (rng.below((p_max - p_min + 1) as usize) as u32)
     }
 }
 
-fn should_pad(c: CryptoRef, chance: u32) -> bool {
+#[inline]
+fn should_pad(rng: &mut FastRng, chance: u32) -> bool {
     if chance == 0 {
         false
     } else if chance >= 100 {
         true
     } else {
-        (rand_below(c, 100) as u32) < chance
+        (rng.below(100) as u32) < chance
     }
 }
 
-fn random_padding(c: CryptoRef, layout: &ByteLayout) -> u8 {
-    layout.padding_pool[rand_below(c, layout.padding_pool.len())]
+#[inline]
+fn random_padding(rng: &mut FastRng, layout: &ByteLayout) -> u8 {
+    layout.padding_pool[rng.below(layout.padding_pool.len())]
 }
 
-fn encode_pure(
-    c: CryptoRef,
+fn encode_pure_into(
+    rng: &mut FastRng,
     tables: &[SudokuTable],
     table_index: &mut usize,
     padding_chance: u32,
     input: &[u8],
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     if input.is_empty() || tables.is_empty() {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::with_capacity(input.len() * 6 + 8);
+    out.reserve(input.len() * 6 + 8);
     for &b in input {
-        let t = &tables[*table_index % tables.len()];
-        if should_pad(c, padding_chance) {
-            out.push(random_padding(c, &t.layout));
+        let t = pick_table(tables, *table_index);
+        if should_pad(rng, padding_chance) {
+            out.push(random_padding(rng, &t.layout));
         }
         let enc = &t.encode[b as usize];
-        let hints = enc[rand_below(c, enc.len())];
-        let perm = PERM4[rand_below(c, PERM4.len())];
+        let hints = enc[rng.below(enc.len())];
+        let perm = PERM4[rng.below(PERM4.len())];
         for idx in perm {
-            if should_pad(c, padding_chance) {
-                out.push(random_padding(c, &t.layout));
+            if should_pad(rng, padding_chance) {
+                out.push(random_padding(rng, &t.layout));
             }
             out.push(hints[idx]);
         }
         *table_index = table_index.wrapping_add(1);
     }
-    if should_pad(c, padding_chance) {
-        let t = &tables[*table_index % tables.len()];
-        out.push(random_padding(c, &t.layout));
+    if should_pad(rng, padding_chance) {
+        let t = pick_table(tables, *table_index);
+        out.push(random_padding(rng, &t.layout));
     }
+}
+
+fn encode_pure(
+    rng: &mut FastRng,
+    tables: &[SudokuTable],
+    table_index: &mut usize,
+    padding_chance: u32,
+    input: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_pure_into(rng, tables, table_index, padding_chance, input, &mut out);
     out
 }
 
 fn decode_pure(
     tables: &[SudokuTable],
     table_index: &mut usize,
-    hint_buf: &mut Vec<u8>,
+    hint_buf: &mut [u8; 4],
+    hint_len: &mut usize,
     input: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
     ensure!(!tables.is_empty(), "sudoku table set missing");
     for &b in input {
-        let t = &tables[*table_index % tables.len()];
+        let t = pick_table(tables, *table_index);
         if !t.layout.is_hint(b) {
             continue;
         }
-        hint_buf.push(b);
-        if hint_buf.len() < 4 {
+        hint_buf[*hint_len] = b;
+        *hint_len += 1;
+        if *hint_len < 4 {
             continue;
         }
-        let key = pack_key(sort4([hint_buf[0], hint_buf[1], hint_buf[2], hint_buf[3]]));
-        hint_buf.clear();
-        let &decoded = t
+        let key = pack_key(sort4(*hint_buf));
+        *hint_len = 0;
+        let decoded = t
             .decode
-            .get(&key)
+            .get(key)
             .ok_or_else(|| Error::new("invalid sudoku hint tuple"))?;
         out.push(decoded);
         *table_index = table_index.wrapping_add(1);
@@ -657,8 +833,14 @@ fn decode_pure(
     Ok(())
 }
 
-fn maybe_pad_packed(c: CryptoRef, out: &mut Vec<u8>, layout: &ByteLayout, padding_chance: u32) {
-    if !should_pad(c, padding_chance) {
+#[inline]
+fn maybe_pad_packed(
+    rng: &mut FastRng,
+    out: &mut Vec<u8>,
+    layout: &ByteLayout,
+    padding_chance: u32,
+) {
+    if !should_pad(rng, padding_chance) {
         return;
     }
     if layout.padding_pool.len() == 1 {
@@ -666,7 +848,7 @@ fn maybe_pad_packed(c: CryptoRef, out: &mut Vec<u8>, layout: &ByteLayout, paddin
         return;
     }
     loop {
-        let b = layout.padding_pool[rand_below(c, layout.padding_pool.len())];
+        let b = layout.padding_pool[rng.below(layout.padding_pool.len())];
         if b != layout.pad_marker {
             out.push(b);
             return;
@@ -675,7 +857,7 @@ fn maybe_pad_packed(c: CryptoRef, out: &mut Vec<u8>, layout: &ByteLayout, paddin
 }
 
 fn encode_packed(
-    c: CryptoRef,
+    rng: &mut FastRng,
     tables: &[SudokuTable],
     group_index: &mut usize,
     padding_chance: u32,
@@ -693,9 +875,9 @@ fn encode_packed(
         bit_count += 8;
         while bit_count >= 6 {
             bit_count -= 6;
-            let layout = &tables[*group_index % tables.len()].layout;
+            let layout = &pick_table(tables, *group_index).layout;
             let group = ((bit_buf >> bit_count) & 0x3f) as u8;
-            maybe_pad_packed(c, &mut out, layout, padding_chance);
+            maybe_pad_packed(rng, &mut out, layout, padding_chance);
             out.push(layout.encode_group(group));
             *group_index = group_index.wrapping_add(1);
             if bit_count > 0 {
@@ -707,17 +889,17 @@ fn encode_packed(
     }
 
     if bit_count > 0 {
-        let layout = &tables[*group_index % tables.len()].layout;
+        let layout = &pick_table(tables, *group_index).layout;
         let group = ((bit_buf << (6 - bit_count)) & 0x3f) as u8;
-        maybe_pad_packed(c, &mut out, layout, padding_chance);
+        maybe_pad_packed(rng, &mut out, layout, padding_chance);
         out.push(layout.encode_group(group));
         *group_index = group_index.wrapping_add(1);
-        let next_layout = &tables[*group_index % tables.len()].layout;
+        let next_layout = &pick_table(tables, *group_index).layout;
         out.push(next_layout.pad_marker);
     }
 
-    let final_layout = &tables[*group_index % tables.len()].layout;
-    maybe_pad_packed(c, &mut out, final_layout, padding_chance);
+    let final_layout = &pick_table(tables, *group_index).layout;
+    maybe_pad_packed(rng, &mut out, final_layout, padding_chance);
     out
 }
 
@@ -731,7 +913,7 @@ fn decode_packed(
 ) -> Result<()> {
     ensure!(!tables.is_empty(), "sudoku layout set missing");
     for &b in input {
-        let layout = &tables[*group_index % tables.len()].layout;
+        let layout = &pick_table(tables, *group_index).layout;
         if !layout.is_hint(b) {
             if b == layout.pad_marker {
                 *bit_buf = 0;
@@ -763,13 +945,14 @@ fn decode_packed(
 /// Server writes packed Sudoku and reads pure 4-hint Sudoku.
 #[derive(Debug)]
 pub struct SudokuTcpState {
-    crypto: CryptoRef,
+    rng: FastRng,
     tables: Arc<Vec<SudokuTable>>,
     is_server: bool,
     padding_chance: u32,
     enc_index: usize,
     dec_index: usize,
-    hint_buf: Vec<u8>,
+    hint_buf: [u8; 4],
+    hint_len: usize,
     bit_buf: u64,
     bit_count: u8,
 }
@@ -778,7 +961,7 @@ impl SudokuTcpState {
     pub fn encode_write(&mut self, plaintext: &[u8]) -> Vec<u8> {
         if self.is_server {
             encode_packed(
-                self.crypto,
+                &mut self.rng,
                 &self.tables,
                 &mut self.enc_index,
                 self.padding_chance,
@@ -786,7 +969,7 @@ impl SudokuTcpState {
             )
         } else {
             encode_pure(
-                self.crypto,
+                &mut self.rng,
                 &self.tables,
                 &mut self.enc_index,
                 self.padding_chance,
@@ -801,6 +984,7 @@ impl SudokuTcpState {
                 &self.tables,
                 &mut self.dec_index,
                 &mut self.hint_buf,
+                &mut self.hint_len,
                 wire,
                 out,
             )
@@ -813,6 +997,50 @@ impl SudokuTcpState {
                 wire,
                 out,
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_crypto::CRYPTO;
+    use super::*;
+
+    #[test]
+    fn decode_table_round_trips_all_entries_and_rejects_misses() {
+        let mut table = DecodeTable::with_expected(256);
+        for i in 0u32..256 {
+            let key = (i << 24) | ((i + 1) << 16) | ((i + 2) << 8) | (i + 3);
+            assert_eq!(table.insert(key, i as u8), None);
+        }
+        // Including edge keys 0 and u32::MAX must never collide with EMPTY sentinel.
+        assert_eq!(table.insert(0, 0xaa), None);
+        assert_eq!(table.insert(u32::MAX, 0x55), None);
+        assert_eq!(table.get(0), Some(0xaa));
+        assert_eq!(table.get(u32::MAX), Some(0x55));
+        for i in 0u32..256 {
+            let key = (i << 24) | ((i + 1) << 16) | ((i + 2) << 8) | (i + 3);
+            assert_eq!(table.get(key), Some(i as u8));
+        }
+        assert_eq!(table.get(0xdead_beef), None);
+    }
+
+    #[test]
+    fn udp_into_reuses_buffer_across_single_and_multi_table_configs() {
+        for cfg in [
+            serde_json::json!({"password": "pw", "ascii": "prefer_entropy", "paddingMin": 10, "paddingMax": 30}),
+            serde_json::json!({"password": "pw", "ascii": "prefer_ascii", "paddingMin": 0, "paddingMax": 0}),
+            serde_json::json!({"password": "pw", "customTables": ["xpxvvpvv", "xxppvvvv"], "paddingMin": 5, "paddingMax": 20}),
+        ] {
+            let s = SudokuConfig::from_value(&CRYPTO, &cfg).unwrap();
+            let mut wire = Vec::new();
+            let mut plain = Vec::new();
+            for len in [0usize, 1, 17, 257] {
+                let msg: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+                s.encode_udp_into(&msg, &mut wire);
+                s.decode_udp_into(&wire, &mut plain).unwrap();
+                assert_eq!(plain, msg);
+            }
         }
     }
 }
