@@ -653,11 +653,13 @@ pub async fn run_cli() -> Result<()> {
             config.state.stats.metrics.clone(),
         )));
         config.backend.set_clash_api(Some(clash_state.clone()));
-        services.spawn(api_clash::serve(
-            clash_cfg,
-            clash_state,
-            shutdown_rx.clone(),
-        ));
+        let backend = config.backend.clone();
+        let shutdown = shutdown_rx.clone();
+        services.spawn(async move {
+            let res = api_clash::serve(clash_cfg, clash_state, shutdown).await;
+            backend.set_clash_api(None);
+            res
+        });
     }
     let mut extra_quic_endpoints = Vec::new();
     for inbound in std::mem::take(&mut config.tuic) {
