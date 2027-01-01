@@ -356,6 +356,7 @@ enum ServerAddress {
     Tls(TlsUpstream),
     Https(HttpsUpstream),
     Quic(QuicUpstream),
+    H3(H3Upstream),
 }
 
 const POOL_MAX_IDLE: usize = 4;
@@ -444,6 +445,88 @@ impl QuicUpstream {
             zero_rtt_accepted: AtomicU64::new(0),
             #[cfg(test)]
             zero_rtt_rejected: AtomicU64::new(0),
+        })
+    }
+}
+
+struct PooledH3 {
+    id: u64,
+    generation: u64,
+    peer: SocketAddr,
+    conn: quinn::Connection,
+    endpoint: quinn::Endpoint,
+    sender: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    _driver: AbortOnDrop<()>,
+    last_used: Instant,
+}
+
+struct H3Upstream {
+    host: String,
+    port: u16,
+    local: bool,
+    uri: http::Uri,
+    pool: tokio::sync::Mutex<Option<PooledH3>>,
+    dial_lock: tokio::sync::Mutex<()>,
+    next_id: AtomicU64,
+    generation: AtomicU64,
+}
+
+impl H3Upstream {
+    fn parse(rest: &str, port: Option<u16>, local: bool) -> Result<Self> {
+        let uri: http::Uri = format!("https://{rest}")
+            .parse()
+            .context("invalid DoH3 URL")?;
+        ensure!(uri.scheme_str() == Some("https"), "invalid DoH3 URL scheme");
+        let authority = uri.authority().context("DoH3 URL lacks authority")?;
+        ensure!(uri.path().starts_with('/'), "DoH3 URL lacks path");
+        ensure!(uri.query().is_none(), "DoH3 URL query is unsupported");
+        let auth_str = authority.as_str();
+        let (host, explicit_port) = if let Some(bracketed) = auth_str.strip_prefix('[') {
+            let (host, suffix) = bracketed
+                .split_once(']')
+                .context("invalid DoH3 IPv6 endpoint")?;
+            host.parse::<Ipv6Addr>()
+                .context("invalid DoH3 IPv6 address")?;
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(
+                    suffix
+                        .strip_prefix(':')
+                        .context("invalid DoH3 endpoint suffix")?,
+                )
+            };
+            (host, port)
+        } else if auth_str.parse::<IpAddr>().is_ok() {
+            (auth_str, None)
+        } else {
+            auth_str
+                .rsplit_once(':')
+                .map_or((auth_str, None), |(host, port)| (host, Some(port)))
+        };
+        let explicit_port = explicit_port
+            .map(|value| value.parse::<u16>().context("invalid DoH3 port"))
+            .transpose()?;
+        ensure!(
+            port.zip(explicit_port)
+                .is_none_or(|(left, right)| left == right),
+            "conflicting DoH3 ports"
+        );
+        let port = explicit_port.or(port).unwrap_or(443);
+        ensure!(port != 0, "invalid DoH3 port");
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        ensure!(!host.is_empty(), "empty DoH3 host");
+        quinn::rustls::pki_types::ServerName::try_from(host.clone())
+            .context("invalid DoH3 server name")?;
+        Ok(Self {
+            host,
+            port,
+            local,
+            uri,
+            pool: tokio::sync::Mutex::new(None),
+            dial_lock: tokio::sync::Mutex::new(()),
+            next_id: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
         })
     }
 }
@@ -709,6 +792,32 @@ fn system_doq_client_config() -> Result<quinn::ClientConfig> {
     build_doq_client_config(roots)
 }
 
+fn build_h3_client_config(roots: quinn::rustls::RootCertStore) -> Result<quinn::ClientConfig> {
+    let provider = Arc::new(quinn::rustls::crypto::aws_lc_rs::default_provider());
+    let mut crypto = quinn::rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_idle_timeout(Some(POOL_IDLE_TTL.try_into()?))
+        .keep_alive_interval(None)
+        .max_concurrent_bidi_streams(100u32.into())
+        .max_concurrent_uni_streams(10u32.into());
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+fn system_h3_client_config() -> Result<quinn::ClientConfig> {
+    let mut roots = quinn::rustls::RootCertStore::empty();
+    let (loaded, _) = roots.add_parsable_certificates(system_certificates()?);
+    ensure!(loaded != 0, "system CA bundle has no usable certificates");
+    build_h3_client_config(roots)
+}
+
 struct Server {
     policy: usize,
     address: ServerAddress,
@@ -743,6 +852,7 @@ pub struct Resolver {
     tls: Option<Arc<ClientConfig>>,
     doh_tls: Option<Arc<ClientConfig>>,
     doq: Option<quinn::ClientConfig>,
+    doh3: Option<quinn::ClientConfig>,
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
 }
 
@@ -759,7 +869,7 @@ fn parse_ip_endpoint(
     }
     let ip: IpAddr = text
         .parse()
-        .with_context(|| format!("DNS upstream must be an IP, localhost, udp://, tcp://, tls://, https://, or quic:// (got {text:?})"))?;
+        .with_context(|| format!("DNS upstream must be an IP, localhost, udp://, tcp://, tls://, https://, quic://, or h3:// (got {text:?})"))?;
     let port = explicit_port.unwrap_or(default_port);
     ensure!(port != 0, "invalid DNS upstream port");
     Ok(SocketAddr::new(ip, port))
@@ -860,7 +970,16 @@ fn resolve_query_name<'a>(cell: &'a std::sync::OnceLock<Name>, name: &str) -> Re
     if let Some(q) = cell.get() {
         return Ok(q);
     }
-    let built = Name::from_ascii(format!("{name}."))?;
+    let built = if name.len() < 255 {
+        let mut buf = [0u8; 255];
+        buf[..name.len()].copy_from_slice(name.as_bytes());
+        buf[name.len()] = b'.';
+        let fqdn =
+            std::str::from_utf8(&buf[..name.len() + 1]).expect("valid UTF-8 name with ASCII dot");
+        Name::from_ascii(fqdn)?
+    } else {
+        Name::from_ascii(format!("{name}."))?
+    };
     Ok(cell.get_or_init(|| built))
 }
 
@@ -949,6 +1068,10 @@ impl Resolver {
                     ServerAddress::Quic(QuicUpstream::parse(rest, obj.port, true)?)
                 } else if let Some(rest) = obj.address.strip_prefix("quic://") {
                     ServerAddress::Quic(QuicUpstream::parse(rest, obj.port, false)?)
+                } else if let Some(rest) = obj.address.strip_prefix("h3+local://") {
+                    ServerAddress::H3(H3Upstream::parse(rest, obj.port, true)?)
+                } else if let Some(rest) = obj.address.strip_prefix("h3://") {
+                    ServerAddress::H3(H3Upstream::parse(rest, obj.port, false)?)
                 } else if let Some(authority) = obj
                     .address
                     .strip_prefix("tcp+local://")
@@ -1058,6 +1181,11 @@ impl Resolver {
             .any(|server| matches!(server.address, ServerAddress::Quic(_)))
             .then(system_doq_client_config)
             .transpose()?;
+        let doh3 = servers
+            .iter()
+            .any(|server| matches!(server.address, ServerAddress::H3(_)))
+            .then(system_h3_client_config)
+            .transpose()?;
         let fakedns = if servers
             .iter()
             .any(|server| matches!(server.address, ServerAddress::FakeDns))
@@ -1087,6 +1215,7 @@ impl Resolver {
             tls,
             doh_tls,
             doq,
+            doh3,
             fakedns,
         })
     }
@@ -1144,42 +1273,44 @@ impl Resolver {
             Strategy::UseIPv6 if !ipv4_only => (false, true),
             Strategy::UseIPv6 => bail!("DNS strategy excludes IPv4"),
         };
-        for _ in 0..4 {
-            // Xray merges every matching rule: an RCODE rule wins, IPs are concatenated.
-            let mut matched_any = false;
-            let mut ips: Vec<IpAddr> = Vec::new();
-            let mut alias: Option<&String> = None;
-            for rule in self
-                .hosts
-                .iter()
-                .filter(|rule| rule.matcher.matches_normalized(&name))
-            {
-                matched_any = true;
-                match &rule.target {
-                    HostTarget::Rcode(code) => {
-                        bail!(DnsRcode(*code));
-                    }
-                    HostTarget::Ips(list) => ips.extend(list.iter().copied()),
-                    HostTarget::Alias(target) => {
-                        alias.get_or_insert(target);
+        if !self.hosts.is_empty() {
+            for _ in 0..4 {
+                // Xray merges every matching rule: an RCODE rule wins, IPs are concatenated.
+                let mut matched_any = false;
+                let mut ips: Vec<IpAddr> = Vec::new();
+                let mut alias: Option<&String> = None;
+                for rule in self
+                    .hosts
+                    .iter()
+                    .filter(|rule| rule.matcher.matches_normalized(&name))
+                {
+                    matched_any = true;
+                    match &rule.target {
+                        HostTarget::Rcode(code) => {
+                            bail!(DnsRcode(*code));
+                        }
+                        HostTarget::Ips(list) => ips.extend(list.iter().copied()),
+                        HostTarget::Alias(target) => {
+                            alias.get_or_insert(target);
+                        }
                     }
                 }
-            }
-            if !matched_any {
-                break;
-            }
-            if !ips.is_empty() {
-                dedup_ips(&mut ips);
-                let matched: Vec<IpAddr> = ips
-                    .into_iter()
-                    .filter(|ip| (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
-                    .collect();
-                ensure!(!matched.is_empty(), "DNS host mapping excluded by strategy");
-                return Ok(matched.into());
-            }
-            match alias {
-                Some(alias) if **alias != *name => name = std::borrow::Cow::Borrowed(alias),
-                _ => break,
+                if !matched_any {
+                    break;
+                }
+                if !ips.is_empty() {
+                    dedup_ips(&mut ips);
+                    let matched: Vec<IpAddr> = ips
+                        .into_iter()
+                        .filter(|ip| (v4 && ip.is_ipv4()) || (v6 && ip.is_ipv6()))
+                        .collect();
+                    ensure!(!matched.is_empty(), "DNS host mapping excluded by strategy");
+                    return Ok(matched.into());
+                }
+                match alias {
+                    Some(alias) if **alias != *name => name = std::borrow::Cow::Borrowed(alias),
+                    _ => break,
+                }
             }
         }
         let name: &str = &name;
@@ -1247,23 +1378,27 @@ impl Resolver {
                     let query = &query;
                     let allow_udp = &allow_udp;
                     let allow_tcp = &allow_tcp;
+                    let is_fakedns = matches!(server.address, ServerAddress::FakeDns);
                     pending.push(async move {
                         let result = self
                             .query_server(server, name, query, v4, v6, fake, allow_udp, allow_tcp)
                             .await;
-                        (index, server.disable_cache, result)
+                        (index, server.disable_cache, is_fakedns, result)
                     });
                 }
             }
             let mut first = 0;
-            while let Some((index, disable_cache, result)) = pending.next().await {
+            while let Some((index, disable_cache, is_fakedns, result)) = pending.next().await {
                 let (remaining, winner) = &mut groups[index];
                 *remaining -= 1;
                 if let Ok(Some((ips, ttl))) = result {
-                    winner.get_or_insert((ips, ttl, disable_cache));
+                    winner.get_or_insert((ips, ttl, disable_cache, is_fakedns));
                 }
                 while let Some((remaining, answer)) = groups.get_mut(first) {
-                    if let Some((ips, ttl, disable_cache)) = answer.take() {
+                    if let Some((ips, ttl, disable_cache, is_fakedns)) = answer.take() {
+                        if is_fakedns {
+                            return Ok(ips.into());
+                        }
                         return Ok(finalize(ips, ttl, disable_cache));
                     }
                     if *remaining != 0 {
@@ -1371,6 +1506,12 @@ impl Resolver {
                             .as_ref()
                             .context("DoQ client configuration unavailable")?,
                     ),
+                    ServerAddress::H3(upstream) => QueryTransport::H3(
+                        upstream,
+                        self.doh3
+                            .as_ref()
+                            .context("DoH3 client configuration unavailable")?,
+                    ),
                     _ => return Ok(None),
                 };
                 let query_name = resolve_query_name(query, name)?;
@@ -1442,6 +1583,14 @@ impl Resolver {
                         pooled.conn.close(DOQ_NO_ERROR.into(), b"");
                     }
                 }
+                ServerAddress::H3(upstream) => {
+                    upstream.generation.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut guard) = upstream.pool.try_lock()
+                        && let Some(pooled) = guard.take()
+                    {
+                        pooled.conn.close(DOQ_NO_ERROR.into(), b"");
+                    }
+                }
                 _ => {}
             }
         }
@@ -1466,6 +1615,31 @@ impl Resolver {
                     }
                 }
                 ServerAddress::Quic(upstream) => {
+                    if let Ok(mut guard) = upstream.pool.try_lock() {
+                        if let Some(pooled) = guard.as_ref() {
+                            let local: SocketAddr = if pooled.peer.is_ipv6() {
+                                (Ipv6Addr::UNSPECIFIED, 0).into()
+                            } else {
+                                (Ipv4Addr::UNSPECIFIED, 0).into()
+                            };
+                            let migrated = pooled.conn.close_reason().is_none()
+                                && crate::quic::socket(local)
+                                    .ok()
+                                    .and_then(|sock| pooled.endpoint.rebind(sock).ok())
+                                    .is_some();
+                            if migrated {
+                                continue;
+                            }
+                        }
+                        upstream.generation.fetch_add(1, Ordering::Relaxed);
+                        if let Some(pooled) = guard.take() {
+                            pooled.conn.close(DOQ_NO_ERROR.into(), b"network changed");
+                        }
+                    } else {
+                        upstream.generation.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                ServerAddress::H3(upstream) => {
                     if let Ok(mut guard) = upstream.pool.try_lock() {
                         if let Some(pooled) = guard.as_ref() {
                             let local: SocketAddr = if pooled.peer.is_ipv6() {
@@ -1529,6 +1703,7 @@ enum QueryTransport<'a> {
     Tls(&'a TlsUpstream, &'a Arc<ClientConfig>),
     Https(&'a HttpsUpstream, &'a Arc<ClientConfig>),
     Quic(&'a QuicUpstream, &'a quinn::ClientConfig),
+    H3(&'a H3Upstream, &'a quinn::ClientConfig),
 }
 
 #[derive(Clone, Copy)]
@@ -1666,10 +1841,18 @@ async fn send_doh_request(
 async fn doq_stream_exchange(conn: &quinn::Connection, bytes: &[u8]) -> Result<Vec<u8>> {
     let len = u16::try_from(bytes.len()).context("DoQ query too large")?;
     let (mut send, mut recv) = conn.open_bi().await?;
-    let mut framed = Vec::with_capacity(2 + bytes.len());
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(bytes);
-    send.write_all(&framed).await?;
+    let total = 2 + bytes.len();
+    if total <= 512 {
+        let mut framed = [0u8; 512];
+        framed[..2].copy_from_slice(&len.to_be_bytes());
+        framed[2..total].copy_from_slice(bytes);
+        send.write_all(&framed[..total]).await?;
+    } else {
+        let mut framed = Vec::with_capacity(total);
+        framed.extend_from_slice(&len.to_be_bytes());
+        framed.extend_from_slice(bytes);
+        send.write_all(&framed).await?;
+    }
     send.finish()?;
     let mut len_buf = [0u8; 2];
     recv.read_exact(&mut len_buf).await?;
@@ -1909,6 +2092,228 @@ async fn doq_exchange(
     Ok(reply)
 }
 
+async fn send_doh3_request(
+    sender: &mut h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    uri: &http::Uri,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    use bytes::Buf;
+    let request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(uri.clone())
+        .header(http::header::CONTENT_TYPE, "application/dns-message")
+        .header(http::header::ACCEPT, "application/dns-message")
+        .body(())?;
+    let mut stream = sender.send_request(request).await?;
+    stream
+        .send_data(bytes::Bytes::copy_from_slice(bytes))
+        .await?;
+    stream.finish().await?;
+    let response = stream.recv_response().await?;
+    ensure!(
+        response.status().is_success(),
+        "DoH3 upstream returned HTTP error"
+    );
+    let mut answer = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await? {
+        while chunk.has_remaining() {
+            let slice = chunk.chunk();
+            ensure!(
+                answer.len() + slice.len() <= 65535,
+                "DoH3 response too large"
+            );
+            answer.extend_from_slice(slice);
+            let n = slice.len();
+            chunk.advance(n);
+        }
+    }
+    Ok(answer)
+}
+
+async fn dial_and_exchange_doh3(
+    upstream: &H3Upstream,
+    config: &quinn::ClientConfig,
+    peer: SocketAddr,
+    id: u16,
+    bytes: &[u8],
+    query: &Query,
+) -> Result<(
+    quinn::Connection,
+    quinn::Endpoint,
+    h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    AbortOnDrop<()>,
+    Message,
+)> {
+    let local: SocketAddr = match peer {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let udp_socket = crate::quic::socket(local)?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        udp_socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    let conn = endpoint
+        .connect_with(config.clone(), peer, &upstream.host)?
+        .await
+        .context("DoH3 QUIC handshake failed")?;
+    let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .context("DoH3 HTTP/3 client setup failed")?;
+    let driver_task = AbortOnDrop(tokio::spawn(async move {
+        let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    }));
+    let answer = send_doh3_request(&mut sender, &upstream.uri, bytes).await?;
+    let reply = checked_reply(&answer, id, query)?;
+    Ok((conn, endpoint, sender, driver_task, reply))
+}
+
+async fn doh3_exchange(
+    upstream: &H3Upstream,
+    config: &quinn::ClientConfig,
+    id: u16,
+    bytes: &[u8],
+    query: &Query,
+    allow_udp: &impl Fn(SocketAddr) -> bool,
+) -> Result<Message> {
+    let current_gen = upstream.generation.load(Ordering::Relaxed);
+    let pooled = {
+        let mut guard = upstream.pool.lock().await;
+        if let Some(conn) = guard.as_mut()
+            && conn.generation == current_gen
+            && conn.last_used.elapsed() < POOL_IDLE_TTL
+            && conn.conn.close_reason().is_none()
+            && (upstream.local || allow_udp(conn.peer))
+        {
+            conn.last_used = Instant::now();
+            Some((conn.id, conn.sender.clone()))
+        } else {
+            if let Some(stale) = guard.take() {
+                stale.conn.close(DOQ_NO_ERROR.into(), b"");
+            }
+            None
+        }
+    };
+
+    if let Some((tried_id, mut sender)) = pooled.clone() {
+        if let Ok(answer) = send_doh3_request(&mut sender, &upstream.uri, bytes).await
+            && let Ok(reply) = checked_reply(&answer, id, query)
+        {
+            return Ok(reply);
+        }
+        let mut guard = upstream.pool.lock().await;
+        if guard.as_ref().is_some_and(|c| c.id == tried_id)
+            && let Some(stale) = guard.take()
+        {
+            stale.conn.close(DOQ_NO_ERROR.into(), b"");
+        }
+    }
+
+    let _dial_guard = upstream.dial_lock.lock().await;
+    let dial_gen = upstream.generation.load(Ordering::Relaxed);
+    let existing = {
+        let mut guard = upstream.pool.lock().await;
+        if let Some(conn) = guard.as_mut()
+            && conn.generation == dial_gen
+            && pooled
+                .as_ref()
+                .is_none_or(|(tried_id, _)| conn.id != *tried_id)
+            && conn.last_used.elapsed() < POOL_IDLE_TTL
+            && conn.conn.close_reason().is_none()
+            && (upstream.local || allow_udp(conn.peer))
+        {
+            conn.last_used = Instant::now();
+            Some(conn.sender.clone())
+        } else {
+            if let Some(stale) = guard.take() {
+                stale.conn.close(DOQ_NO_ERROR.into(), b"");
+            }
+            None
+        }
+    };
+
+    if let Some(mut sender) = existing {
+        drop(_dial_guard);
+        let answer = send_doh3_request(&mut sender, &upstream.uri, bytes).await?;
+        return checked_reply(&answer, id, query);
+    }
+
+    let addresses: Vec<SocketAddr> = if let Ok(ip) = upstream.host.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, upstream.port);
+        if upstream.local || allow_udp(addr) {
+            vec![addr]
+        } else {
+            Vec::new()
+        }
+    } else {
+        lookup_host((upstream.host.as_str(), upstream.port))
+            .await?
+            .filter(|address| upstream.local || allow_udp(*address))
+            .collect()
+    };
+    ensure!(!addresses.is_empty(), "DoH3 upstream is blocked by routing");
+
+    let addresses = interleave_families(addresses);
+    let (peer, conn, endpoint, sender, driver, reply) = if addresses.len() == 1 {
+        let peer = addresses[0];
+        let (conn, endpoint, sender, driver, reply) =
+            dial_and_exchange_doh3(upstream, config, peer, id, bytes, query).await?;
+        (peer, conn, endpoint, sender, driver, reply)
+    } else {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let mut attempts = FuturesUnordered::new();
+        for (idx, peer) in addresses.into_iter().take(4).enumerate() {
+            attempts.push(async move {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(50 * idx as u64)).await;
+                }
+                dial_and_exchange_doh3(upstream, config, peer, id, bytes, query)
+                    .await
+                    .map(|(conn, endpoint, sender, driver, reply)| {
+                        (peer, conn, endpoint, sender, driver, reply)
+                    })
+            });
+        }
+        let mut last_err = None;
+        let mut winner = None;
+        while let Some(res) = attempts.next().await {
+            match res {
+                Ok(ok) => {
+                    winner = Some(ok);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        match winner {
+            Some(ok) => ok,
+            None => {
+                return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DoH3 connection failed")));
+            }
+        }
+    };
+
+    if conn.close_reason().is_none() && upstream.generation.load(Ordering::Relaxed) == dial_gen {
+        let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = upstream.pool.lock().await;
+        if let Some(prev) = guard.replace(PooledH3 {
+            id: conn_id,
+            generation: dial_gen,
+            peer,
+            conn,
+            endpoint,
+            sender,
+            _driver: driver,
+            last_used: Instant::now(),
+        }) {
+            prev.conn.close(DOQ_NO_ERROR.into(), b"");
+        }
+    }
+    Ok(reply)
+}
+
 async fn exchange(
     transport: QueryTransport<'_>,
     query: Query,
@@ -2070,6 +2475,9 @@ async fn exchange(
         QueryTransport::Quic(upstream, config) => {
             doq_exchange(upstream, config, &bytes, &query, &allow_udp).await?
         }
+        QueryTransport::H3(upstream, config) => {
+            doh3_exchange(upstream, config, id, &bytes, &query, &allow_udp).await?
+        }
     };
     ensure!(
         !reply.metadata.truncation && reply.metadata.response_code == ResponseCode::NoError,
@@ -2142,8 +2550,17 @@ async fn tcp_exchange(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     bytes: &[u8],
 ) -> Result<Vec<u8>> {
-    stream.write_u16(u16::try_from(bytes.len())?).await?;
-    stream.write_all(bytes).await?;
+    let len = u16::try_from(bytes.len())?;
+    let total = 2 + bytes.len();
+    if total <= 512 {
+        let mut framed = [0u8; 512];
+        framed[..2].copy_from_slice(&len.to_be_bytes());
+        framed[2..total].copy_from_slice(bytes);
+        stream.write_all(&framed[..total]).await?;
+    } else {
+        stream.write_u16(len).await?;
+        stream.write_all(bytes).await?;
+    }
     stream.flush().await?;
     let mut response = vec![0; usize::from(stream.read_u16().await?)];
     stream.read_exact(&mut response).await?;
@@ -2151,6 +2568,13 @@ async fn tcp_exchange(
 }
 
 fn checked_reply(bytes: &[u8], id: u16, query: &Query) -> Result<Message> {
+    // Fast-reject wrong ID, non-response (QR=0), or non-Query opcode before full wire parsing.
+    ensure!(
+        bytes.len() >= 12
+            && u16::from_be_bytes([bytes[0], bytes[1]]) == id
+            && (bytes[2] & 0xf8) == 0x80,
+        "DNS reply does not match the query"
+    );
     let reply = Message::from_vec(bytes)?;
     ensure!(
         reply.metadata.id == id
@@ -2235,9 +2659,9 @@ pub async fn handle_dns_packet(
     let domain = domain.trim_end_matches('.');
     let ipv4_only = qtype == RecordType::A;
     let mut rcode = ResponseCode::NoError;
-    let resolved: Vec<IpAddr> = if let Some(resolver) = resolver {
+    let resolved: Arc<[IpAddr]> = if let Some(resolver) = resolver {
         match resolver
-            .lookup_with(domain, ipv4_only, true, |_, _| true, |_, _| true)
+            .lookup_shared(domain, ipv4_only, true, |_, _| true, |_, _| true)
             .await
         {
             Ok(ips) => ips,
@@ -2246,14 +2670,14 @@ pub async fn handle_dns_packet(
                 if let Some(DnsRcode(code)) = error.downcast_ref::<DnsRcode>() {
                     rcode = rcode_from_u16(*code);
                 }
-                Vec::new()
+                Arc::from([])
             }
         }
     } else {
         system_lookup(domain, 53, Duration::from_secs(4))
             .await
             .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect())
-            .unwrap_or_default()
+            .unwrap_or_else(|_| Arc::from([]))
     };
     let mut resp = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
     resp.metadata.recursion_desired = request.metadata.recursion_desired;
@@ -2261,7 +2685,7 @@ pub async fn handle_dns_packet(
     resp.metadata.response_code = rcode;
     resp.add_query(query.clone());
     let name = query.name().clone();
-    for ip in resolved {
+    for &ip in resolved.iter() {
         match (qtype, ip) {
             (RecordType::A, IpAddr::V4(v4)) => {
                 resp.add_answer(hickory_proto::rr::Record::from_rdata(
@@ -3186,6 +3610,69 @@ mod doq_tests {
         Ok(())
     }
 
+    #[test]
+    fn doh3_upstream_parsing() -> Result<()> {
+        let default_port = H3Upstream::parse("dns.google/dns-query", None, false)?;
+        assert_eq!(default_port.host, "dns.google");
+        assert_eq!(default_port.port, 443);
+        assert!(!default_port.local);
+        assert_eq!(default_port.uri.path(), "/dns-query");
+
+        let explicit_port = H3Upstream::parse("1.1.1.1:8443/dns-query", None, true)?;
+        assert_eq!(explicit_port.host, "1.1.1.1");
+        assert_eq!(explicit_port.port, 8443);
+        assert!(explicit_port.local);
+
+        let v6_port = H3Upstream::parse("[2606:4700:4700::1111]:8443/dns-query", None, false)?;
+        assert_eq!(v6_port.host, "2606:4700:4700::1111");
+        assert_eq!(v6_port.port, 8443);
+
+        // Invalid DoH3 endpoints
+        assert!(H3Upstream::parse("dns.google:443/dns-query", Some(8443), false).is_err());
+        assert!(H3Upstream::parse("dns.google:0/dns-query", None, false).is_err());
+        assert!(H3Upstream::parse("dns.google/dns-query", Some(0), false).is_err());
+        assert!(H3Upstream::parse("", None, false).is_err());
+        assert!(H3Upstream::parse("/dns-query", None, false).is_err());
+        assert!(H3Upstream::parse("dns.google/dns-query?dns=abc", None, false).is_err());
+
+        let config: Config = serde_json::from_str(
+            r#"{
+                "servers": [
+                    "h3://dns.google/dns-query",
+                    {
+                        "address": "h3+local://[::1]/dns-query",
+                        "port": 8443,
+                        "tag": "doh3-local"
+                    }
+                ],
+                "queryStrategy": "UseIP"
+            }"#,
+        )?;
+        let resolver = Resolver::compile(config, &mut Geodata::default())?;
+        assert_eq!(resolver.servers.len(), 2);
+        assert!(resolver.doh3.is_some());
+        match &resolver.servers[0].address {
+            ServerAddress::H3(u) => {
+                assert_eq!(u.host, "dns.google");
+                assert_eq!(u.port, 443);
+                assert!(!u.local);
+                assert_eq!(u.uri.path(), "/dns-query");
+            }
+            _ => bail!("expected H3 upstream for first server"),
+        }
+        match &resolver.servers[1].address {
+            ServerAddress::H3(u) => {
+                assert_eq!(u.host, "::1");
+                assert_eq!(u.port, 8443);
+                assert!(u.local);
+                assert_eq!(u.uri.path(), "/dns-query");
+            }
+            _ => bail!("expected H3 upstream for second server"),
+        }
+        assert_eq!(resolver.servers[1].tag, "doh3-local");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn doq_a_and_aaaa_wire_protocol_alpn_and_local_routing() -> Result<()> {
         let (server_cfg, client_cfg, _) = test_doq_configs(false)?;
@@ -3959,6 +4446,144 @@ mod audit_fix_tests {
         );
         fast_task.await??;
         drop(slow_server);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enable_parallel_query_prefers_slow_high_priority_over_fast_fallback() -> Result<()> {
+        let high_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let high_port = high_server.local_addr()?.port();
+        let fallback_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let fallback_port = fallback_server.local_addr()?.port();
+
+        let high_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = high_server.recv_from(&mut buf).await?;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let req = Message::from_vec(&buf[..len])?;
+            let query = req.queries[0].clone();
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.add_query(query.clone());
+            resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                query.name().clone(),
+                60,
+                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(198, 51, 100, 10))),
+            ));
+            high_server.send_to(&resp.to_vec()?, peer).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let fallback_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = fallback_server.recv_from(&mut buf).await?;
+            let req = Message::from_vec(&buf[..len])?;
+            let query = req.queries[0].clone();
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.add_query(query.clone());
+            resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                query.name().clone(),
+                60,
+                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(203, 0, 113, 20))),
+            ));
+            fallback_server.send_to(&resp.to_vec()?, peer).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let resolver = compile(serde_json::json!({
+            "enableParallelQuery": true,
+            "queryStrategy": "UseIPv4",
+            "servers": [
+                {
+                    "address": "127.0.0.1",
+                    "port": high_port,
+                    "domains": ["priority.test"],
+                    "timeoutMs": 2000
+                },
+                {
+                    "address": "127.0.0.1",
+                    "port": fallback_port,
+                    "timeoutMs": 2000
+                }
+            ]
+        }))?;
+
+        let ips = look(&resolver, "priority.test").await?;
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
+        high_task.await??;
+        fallback_task.await??;
+
+        // Cached answer must also be the high-priority result, not the fast fallback.
+        let cached = look(&resolver, "priority.test").await?;
+        assert_eq!(cached, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enable_parallel_query_returns_ready_fallback_immediately_when_high_priority_fails()
+    -> Result<()> {
+        let high_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let high_port = high_server.local_addr()?.port();
+        let fallback_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let fallback_port = fallback_server.local_addr()?.port();
+
+        let high_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = high_server.recv_from(&mut buf).await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let req = Message::from_vec(&buf[..len])?;
+            let query = req.queries[0].clone();
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.metadata.response_code = hickory_proto::op::ResponseCode::NXDomain;
+            resp.add_query(query);
+            high_server.send_to(&resp.to_vec()?, peer).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let fallback_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = fallback_server.recv_from(&mut buf).await?;
+            let req = Message::from_vec(&buf[..len])?;
+            let query = req.queries[0].clone();
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.add_query(query.clone());
+            resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                query.name().clone(),
+                60,
+                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(203, 0, 113, 99))),
+            ));
+            fallback_server.send_to(&resp.to_vec()?, peer).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let resolver = compile(serde_json::json!({
+            "enableParallelQuery": true,
+            "queryStrategy": "UseIPv4",
+            "servers": [
+                {
+                    "address": "127.0.0.1",
+                    "port": high_port,
+                    "domains": ["fallback.test"],
+                    "timeoutMs": 2000
+                },
+                {
+                    "address": "127.0.0.1",
+                    "port": fallback_port,
+                    "timeoutMs": 2000
+                }
+            ]
+        }))?;
+
+        let started = Instant::now();
+        let ips = look(&resolver, "fallback.test").await?;
+        let elapsed = started.elapsed();
+
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99))]);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "fallback response was not returned promptly: {elapsed:?}"
+        );
+        high_task.await??;
+        fallback_task.await??;
         Ok(())
     }
 }

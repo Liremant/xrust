@@ -235,13 +235,34 @@ enum Request {
 }
 
 async fn session(
-    socket: TcpStream,
-    peer: SocketAddr,
+    mut socket: TcpStream,
+    mut peer: SocketAddr,
     inbound: &Inbound,
     backend: &Backend,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    let listener = canonical_address(socket.local_addr()?);
+    let local_listener = canonical_address(socket.local_addr()?);
+    let listen_address = inbound
+        .addresses
+        .iter()
+        .copied()
+        .find(|address| address.port() == local_listener.port())
+        .or_else(|| inbound.addresses.first().copied())
+        .unwrap_or(local_listener);
+    let listener = if inbound.socket_options.accept_proxy_protocol {
+        let (proxy_peer, proxy_listener) = crate::inbound_pipeline::read_proxy_protocol(
+            &mut socket,
+            peer,
+            local_listener,
+            listen_address,
+            &inbound.socket_options.trusted_proxy_protocol_sources,
+        )
+        .await?;
+        peer = proxy_peer;
+        proxy_listener
+    } else {
+        local_listener
+    };
     let mut stream = BufReader::new(socket);
     let Handshake {
         request,

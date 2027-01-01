@@ -374,10 +374,14 @@ mod unix {
         {
             linux::create_tun(inbound)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            macos::create_tun(inbound)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             bail!(
-                "creating a TUN device by name ({}) requires Linux; on this OS pass an existing `tunFd`",
+                "creating a TUN device by name ({}) requires Linux or macOS; on this OS pass an existing `tunFd`",
                 inbound.name
             )
         }
@@ -1191,6 +1195,75 @@ mod unix {
             sa
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) mod macos {
+        use super::*;
+
+        const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
+
+        /// Parse a macOS `utun` interface name into a `sockaddr_ctl::sc_unit` value:
+        /// `"utun"` -> `0` (auto-assign), `"utunN"` -> `N + 1`.
+        pub(crate) fn parse_utun_unit(name: &str) -> Result<u32> {
+            if name == "utun" {
+                return Ok(0);
+            }
+            let Some(suffix) = name.strip_prefix("utun") else {
+                bail!("invalid macOS utun device name {name:?}: expected \"utun\" or \"utun<N>\"");
+            };
+            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("invalid macOS utun device name {name:?}: expected \"utun\" or \"utun<N>\"");
+            }
+            let unit: u32 = suffix
+                .parse()
+                .with_context(|| format!("invalid macOS utun unit in {name:?}"))?;
+            unit.checked_add(1)
+                .with_context(|| format!("macOS utun unit overflow in {name:?}"))
+        }
+
+        pub(super) fn create_tun(inbound: &Inbound) -> Result<OwnedFd> {
+            let sc_unit = parse_utun_unit(&inbound.name)?;
+            let raw_fd =
+                unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
+            if raw_fd < 0 {
+                return Err(io::Error::last_os_error()).context("open PF_SYSTEM utun socket");
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+            let mut info: libc::ctl_info = unsafe { std::mem::zeroed() };
+            for (dst, &src) in info.ctl_name.iter_mut().zip(UTUN_CONTROL_NAME.as_bytes()) {
+                *dst = src as libc::c_char;
+            }
+            if unsafe { libc::ioctl(fd.as_raw_fd(), libc::CTLIOCGINFO, &mut info) } < 0 {
+                return Err(io::Error::last_os_error())
+                    .context("CTLIOCGINFO for com.apple.net.utun_control");
+            }
+
+            let addr = libc::sockaddr_ctl {
+                sc_len: std::mem::size_of::<libc::sockaddr_ctl>() as u8,
+                sc_family: libc::AF_SYSTEM as u8,
+                ss_sysaddr: libc::AF_SYS_CONTROL as u16,
+                sc_id: info.ctl_id,
+                sc_unit,
+                sc_reserved: [0; 5],
+            };
+            if unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_ctl).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_ctl>() as libc::socklen_t,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error()).with_context(|| {
+                    format!("connect utun control socket for {:?}", inbound.name)
+                });
+            }
+
+            set_nonblocking(fd.as_raw_fd()).context("set O_NONBLOCK on macOS utun fd")?;
+            Ok(fd)
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1825,5 +1898,19 @@ mod tests {
         // IPv6 multicast (ff02::1)
         v6[24..40].copy_from_slice(&"ff02::1".parse::<Ipv6Addr>().unwrap().octets());
         assert!(unix::is_multicast_or_broadcast(&v6));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_utun_unit_name_parsing() {
+        assert_eq!(unix::macos::parse_utun_unit("utun").unwrap(), 0);
+        assert_eq!(unix::macos::parse_utun_unit("utun0").unwrap(), 1);
+        assert_eq!(unix::macos::parse_utun_unit("utun7").unwrap(), 8);
+        assert!(unix::macos::parse_utun_unit("").is_err());
+        assert!(unix::macos::parse_utun_unit("xrust0").is_err());
+        assert!(unix::macos::parse_utun_unit("tun0").is_err());
+        assert!(unix::macos::parse_utun_unit("utun-1").is_err());
+        assert!(unix::macos::parse_utun_unit("utun+1").is_err());
+        assert!(unix::macos::parse_utun_unit("utunabc").is_err());
     }
 }

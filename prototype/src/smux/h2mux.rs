@@ -333,9 +333,10 @@ impl H2Carrier {
         let pending = closed.clone().drop_guard();
         tokio::spawn(async move {
             tokio::select! {
-                _ = closed_bg.cancelled() => (),
-                _ = conn => closed_bg.cancel(),
+                _ = conn => {}
+                _ = closed_bg.cancelled() => {}
             }
+            closed_bg.cancel();
         });
 
         timeout(super::HANDSHAKE, ping_pong.ping(h2::Ping::opaque()))
@@ -426,5 +427,91 @@ fn h2_err(err: h2::Error) -> io::Error {
             .unwrap_or_else(|| io::Error::other("h2 io error"))
     } else {
         io::Error::other(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct DropNotifyStream<S> {
+        inner: S,
+        on_drop: Option<oneshot::Sender<()>>,
+    }
+
+    impl<S> DropNotifyStream<S> {
+        fn new(inner: S, on_drop: oneshot::Sender<()>) -> Self {
+            Self {
+                inner,
+                on_drop: Some(on_drop),
+            }
+        }
+    }
+
+    impl<S> Drop for DropNotifyStream<S> {
+        fn drop(&mut self) {
+            if let Some(tx) = self.on_drop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for DropNotifyStream<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for DropNotifyStream<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn close_terminates_driver_while_peer_stays_open() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (drop_tx, drop_rx) = oneshot::channel();
+
+        // Keep the server peer alive and accepting until the test ends.
+        let server_task = tokio::spawn(async move {
+            let _ = serve(server_io, 0, |_stream| async {
+                std::future::pending::<()>().await;
+            })
+            .await;
+        });
+
+        let carrier = H2Carrier::connect(DropNotifyStream::new(client_io, drop_tx))
+            .await
+            .expect("h2mux client connect");
+        assert!(!carrier.is_closed());
+
+        carrier.close();
+        assert!(carrier.is_closed());
+
+        timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("h2mux driver task did not exit promptly after close()")
+            .expect("drop notification channel unexpectedly closed");
+
+        server_task.abort();
     }
 }

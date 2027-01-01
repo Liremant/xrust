@@ -2079,9 +2079,14 @@ struct VlessUser {
 #[serde(transparent)]
 struct UuidValue(String);
 
+fn default_raw_network() -> String {
+    "raw".to_owned()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CascadeStream {
+    #[serde(default = "default_raw_network")]
     network: String,
     #[serde(default)]
     security: String,
@@ -2315,7 +2320,11 @@ impl VlessProxy {
         mux: Option<MuxSettings>,
     ) -> Result<Self> {
         let settings: VlessSettings = serde_json::from_value(nested_vless(settings))?;
-        let stream: CascadeStream = serde_json::from_value(stream)?;
+        let stream: CascadeStream = if stream.is_null() {
+            serde_json::from_value(serde_json::json!({}))?
+        } else {
+            serde_json::from_value(stream)?
+        };
         stream.sockopt.validate()?;
         ensure!(
             stream

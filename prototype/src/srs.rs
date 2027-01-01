@@ -191,11 +191,50 @@ impl RuleSet {
         })
     }
 
+    /// Parse a sing-box JSON `"source"` rule-set from raw UTF-8 JSON bytes.
+    pub fn from_source_json(bytes: &[u8]) -> Result<Self> {
+        let doc: SourceRuleSet =
+            serde_json::from_slice(bytes).context("failed to parse source rule-set JSON")?;
+        let version = doc.version.unwrap_or(1);
+        ensure!(
+            matches!(version, 1..=3),
+            "unsupported source rule-set version: {version}"
+        );
+        let mut rules = Vec::with_capacity(doc.rules.len());
+        for raw in doc.rules {
+            rules.push(compile_source_rule(raw)?);
+        }
+        Ok(Self {
+            version,
+            rules: rules.into_boxed_slice(),
+        })
+    }
+
+    /// Parse a rule-set from raw bytes according to `format` (`"binary"` or `"source"`).
+    pub fn from_bytes_with_format(bytes: &[u8], format: &str) -> Result<Self> {
+        if format.eq_ignore_ascii_case("binary") {
+            Self::from_srs_bytes(bytes)
+        } else if format.eq_ignore_ascii_case("source") {
+            Self::from_source_json(bytes)
+        } else {
+            bail!(
+                "unsupported rule-set format {format:?}; expected \"binary\" (.srs) or \"source\" (.json)"
+            )
+        }
+    }
+
     /// Read and parse a local `.srs` file from disk.
     pub fn from_file(path: &Path) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("read SRS file {}", path.display()))?;
         Self::from_srs_bytes(&bytes)
+    }
+
+    /// Read and parse a local rule-set file from disk using `format` (`"binary"` or `"source"`).
+    pub fn from_file_with_format(path: &Path, format: &str) -> Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("read rule-set file {}", path.display()))?;
+        Self::from_bytes_with_format(&bytes, format)
     }
 
     /// Returns the `.srs` format version (1, 2, or 3), or 0 for an empty rule-set.
@@ -949,6 +988,245 @@ fn add_ip_range(builder: &mut IpRangeSetBuilder, from: IpAddr, to: IpAddr) -> Re
 }
 
 // ============================================================================
+// Sing-box JSON "source" rule-set parser
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct OneOrMany<T>(#[serde(deserialize_with = "deserialize_one_or_many")] Vec<T>);
+
+impl<T> Default for OneOrMany<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+fn deserialize_one_or_many<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Helper<T> {
+        One(T),
+        Many(Vec<T>),
+    }
+    match Helper::<T>::deserialize(deserializer)? {
+        Helper::One(v) => Ok(vec![v]),
+        Helper::Many(v) => Ok(v),
+    }
+}
+
+#[derive(Deserialize)]
+struct SourceRuleSet {
+    #[serde(default)]
+    version: Option<u8>,
+    #[serde(default)]
+    rules: Vec<SourceRule>,
+}
+
+#[derive(Deserialize)]
+struct SourceRule {
+    #[serde(rename = "type", default)]
+    rule_type: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    rules: Vec<SourceRule>,
+    #[serde(default)]
+    invert: bool,
+    #[serde(default)]
+    domain: OneOrMany<String>,
+    #[serde(default)]
+    domain_suffix: OneOrMany<String>,
+    #[serde(default)]
+    domain_keyword: OneOrMany<String>,
+    #[serde(default)]
+    domain_regex: OneOrMany<String>,
+    #[serde(default)]
+    ip_cidr: OneOrMany<String>,
+    #[serde(default)]
+    source_ip_cidr: OneOrMany<String>,
+    #[serde(default)]
+    port: OneOrMany<u16>,
+    #[serde(default)]
+    port_range: OneOrMany<String>,
+    #[serde(default)]
+    source_port: OneOrMany<u16>,
+    #[serde(default)]
+    source_port_range: OneOrMany<String>,
+    #[serde(default)]
+    network: OneOrMany<String>,
+    #[serde(default)]
+    protocol: OneOrMany<String>,
+    #[serde(default)]
+    process_name: OneOrMany<String>,
+    #[serde(default)]
+    package_name: OneOrMany<String>,
+}
+
+fn parse_port_range_str(raw: &str) -> Result<(u16, u16)> {
+    let (lo_s, hi_s) = raw
+        .split_once(':')
+        .with_context(|| format!("invalid port_range {raw:?}: expected \"start:end\""))?;
+    let lo: u16 = if lo_s.is_empty() {
+        0
+    } else {
+        lo_s.parse()
+            .with_context(|| format!("invalid start port in port_range {raw:?}"))?
+    };
+    let hi: u16 = if hi_s.is_empty() {
+        u16::MAX
+    } else {
+        hi_s.parse()
+            .with_context(|| format!("invalid end port in port_range {raw:?}"))?
+    };
+    ensure!(lo <= hi, "invalid port_range {raw:?}: start > end");
+    Ok((lo, hi))
+}
+
+fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
+    if raw
+        .rule_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("logical"))
+    {
+        let mode = match raw.mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("and") => LogicalMode::And,
+            Some("or") => LogicalMode::Or,
+            other => bail!("invalid logical rule mode: {other:?}"),
+        };
+        let mut sub_rules = Vec::with_capacity(raw.rules.len());
+        for sub in raw.rules {
+            sub_rules.push(compile_source_rule(sub)?);
+        }
+        return Ok(HeadlessRule::Logical(LogicalRule {
+            mode,
+            rules: sub_rules.into_boxed_slice(),
+            invert: raw.invert,
+        }));
+    }
+
+    let mut domain_trie = DomainTrie::new();
+    for exact in raw.domain.0 {
+        let lower = exact.trim_end_matches('.').to_ascii_lowercase();
+        if is_indexable(&lower) {
+            domain_trie.insert_exact(&lower, ());
+        }
+    }
+    for suffix in raw.domain_suffix.0 {
+        let stripped = suffix
+            .strip_prefix('.')
+            .unwrap_or(&suffix)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if is_indexable(&stripped) {
+            domain_trie.insert_suffix(&stripped, ());
+        }
+    }
+    domain_trie.seal();
+
+    let domain_keywords: Vec<Box<str>> = raw
+        .domain_keyword
+        .0
+        .into_iter()
+        .map(|kw| kw.to_ascii_lowercase().into_boxed_str())
+        .collect();
+    let domain_regex = (!raw.domain_regex.0.is_empty())
+        .then(|| RegexSet::new(&raw.domain_regex.0))
+        .transpose()
+        .context("invalid regex in source rule-set domain_regex")?;
+
+    let mut ip_builder = IpRangeSetBuilder::default();
+    let has_ip_cond = !raw.ip_cidr.0.is_empty();
+    for cidr in raw.ip_cidr.0 {
+        let net: IpNet = cidr
+            .parse()
+            .with_context(|| format!("invalid ip_cidr {cidr:?} in source rule-set"))?;
+        ip_builder.add(net);
+    }
+
+    let mut src_ip_builder = IpRangeSetBuilder::default();
+    let has_source_ip_cond = !raw.source_ip_cidr.0.is_empty();
+    for cidr in raw.source_ip_cidr.0 {
+        let net: IpNet = cidr
+            .parse()
+            .with_context(|| format!("invalid source_ip_cidr {cidr:?} in source rule-set"))?;
+        src_ip_builder.add(net);
+    }
+
+    let mut ports = raw.port.0;
+    ports.sort_unstable();
+    ports.dedup();
+    let mut port_ranges = Vec::with_capacity(raw.port_range.0.len());
+    for pr in raw.port_range.0 {
+        port_ranges.push(parse_port_range_str(&pr)?);
+    }
+
+    let mut source_ports = raw.source_port.0;
+    source_ports.sort_unstable();
+    source_ports.dedup();
+    let mut source_port_ranges = Vec::with_capacity(raw.source_port_range.0.len());
+    for pr in raw.source_port_range.0 {
+        source_port_ranges.push(parse_port_range_str(&pr)?);
+    }
+
+    let networks: Vec<Box<str>> = raw
+        .network
+        .0
+        .into_iter()
+        .map(String::into_boxed_str)
+        .collect();
+    let protocols: Vec<Box<str>> = raw
+        .protocol
+        .0
+        .into_iter()
+        .map(String::into_boxed_str)
+        .collect();
+    let process_names: Vec<Box<str>> = raw
+        .process_name
+        .0
+        .into_iter()
+        .map(String::into_boxed_str)
+        .collect();
+    let package_names: Vec<Box<str>> = raw
+        .package_name
+        .0
+        .into_iter()
+        .map(String::into_boxed_str)
+        .collect();
+
+    let has_domain_cond =
+        !domain_trie.is_empty() || !domain_keywords.is_empty() || domain_regex.is_some();
+    let has_port_cond = !ports.is_empty() || !port_ranges.is_empty();
+    let has_source_port_cond = !source_ports.is_empty() || !source_port_ranges.is_empty();
+
+    Ok(HeadlessRule::Default(DefaultRule {
+        invert: raw.invert,
+        networks: networks.into_boxed_slice(),
+        protocols: protocols.into_boxed_slice(),
+        domain_succinct: None,
+        domain_trie,
+        domain_keywords: domain_keywords.into_boxed_slice(),
+        domain_regex,
+        ip_cidr: ip_builder.build(),
+        source_ip_cidr: src_ip_builder.build(),
+        ports: ports.into_boxed_slice(),
+        port_ranges: port_ranges.into_boxed_slice(),
+        source_ports: source_ports.into_boxed_slice(),
+        source_port_ranges: source_port_ranges.into_boxed_slice(),
+        process_names: process_names.into_boxed_slice(),
+        package_names: package_names.into_boxed_slice(),
+        has_domain_cond,
+        has_ip_cond,
+        has_source_ip_cond,
+        has_port_cond,
+        has_source_port_cond,
+    }))
+}
+
+// ============================================================================
 // RuleSetManager: local files, remote HTTP(S) URLs, ETag cache, atomic swap
 // ============================================================================
 
@@ -1002,8 +1280,9 @@ impl RuleSetManager {
         for cfg in configs {
             ensure!(!cfg.tag.is_empty(), "rule-set tag must not be empty");
             ensure!(
-                cfg.format.eq_ignore_ascii_case("binary"),
-                "unsupported rule-set format {:?}; only \"binary\" (.srs) is supported",
+                cfg.format.eq_ignore_ascii_case("binary")
+                    || cfg.format.eq_ignore_ascii_case("source"),
+                "unsupported rule-set format {:?}; expected \"binary\" (.srs) or \"source\" (.json)",
                 cfg.format
             );
             let update_interval = match cfg.update_interval.as_deref() {
@@ -1016,7 +1295,10 @@ impl RuleSetManager {
                         .path
                         .as_deref()
                         .with_context(|| format!("local rule-set {:?} missing path", cfg.tag))?;
-                    Arc::new(RuleSet::from_file(Path::new(path))?)
+                    Arc::new(RuleSet::from_file_with_format(
+                        Path::new(path),
+                        &cfg.format,
+                    )?)
                 }
                 RuleSetKind::Remote => {
                     ensure!(
@@ -1027,7 +1309,7 @@ impl RuleSetManager {
                     if let Some(cache_path) = cfg.path.as_deref()
                         && Path::new(cache_path).exists()
                     {
-                        match RuleSet::from_file(Path::new(cache_path)) {
+                        match RuleSet::from_file_with_format(Path::new(cache_path), &cfg.format) {
                             Ok(rs) => Arc::new(rs),
                             Err(_) => Arc::new(RuleSet::default()),
                         }
@@ -1107,9 +1389,12 @@ impl RuleSetManager {
                     .as_deref()
                     .with_context(|| format!("local rule-set {tag:?} missing path"))?;
                 let path_buf = PathBuf::from(path);
-                let parsed = tokio::task::spawn_blocking(move || RuleSet::from_file(&path_buf))
-                    .await
-                    .context("rule-set reload task panicked")??;
+                let format = entry.config.format.clone();
+                let parsed = tokio::task::spawn_blocking(move || {
+                    RuleSet::from_file_with_format(&path_buf, &format)
+                })
+                .await
+                .context("rule-set reload task panicked")??;
                 entry.swap(Arc::new(parsed));
                 Ok(UpdateStatus::Updated)
             }
@@ -1124,8 +1409,8 @@ impl RuleSetManager {
                 match resp {
                     HttpFetchResult::NotModified => Ok(UpdateStatus::NotModified),
                     HttpFetchResult::Body { bytes, etag } => {
-                        let parsed = RuleSet::from_srs_bytes(&bytes)
-                            .with_context(|| format!("parse remote SRS {tag:?}"))?;
+                        let parsed = RuleSet::from_bytes_with_format(&bytes, &entry.config.format)
+                            .with_context(|| format!("parse remote rule-set {tag:?}"))?;
                         if let Some(cache_path) = entry.config.path.as_deref() {
                             let _ = tokio::fs::write(cache_path, &bytes).await;
                         }
@@ -1941,6 +2226,114 @@ mod tests {
             "demo",
             &SrsQuery {
                 domain: Some("beta.example.com"),
+                ..SrsQuery::default()
+            }
+        ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn source_json_rule_set_loads_and_matches() {
+        let json = br#"{
+            "version": 2,
+            "rules": [
+                {
+                    "domain": ["exact.example.com"],
+                    "domain_suffix": [".corp.example.org"],
+                    "domain_keyword": ["tracker"],
+                    "domain_regex": ["^ad[0-9]+\\.cdn\\.net$"]
+                },
+                {
+                    "ip_cidr": ["10.20.0.0/16"],
+                    "source_ip_cidr": ["192.168.1.0/24"],
+                    "port": [443, 8443],
+                    "port_range": ["9000:9010"],
+                    "network": ["tcp"],
+                    "protocol": ["tls"],
+                    "process_name": ["curl"]
+                },
+                {
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": [
+                        { "domain_suffix": ["video.example"] },
+                        { "port": [80], "invert": true }
+                    ]
+                }
+            ]
+        }"#;
+
+        let rs = RuleSet::from_source_json(json).unwrap();
+        assert_eq!(rs.version(), 2);
+        assert_eq!(rs.rule_count(), 3);
+
+        // Rule 1: domain / suffix / keyword / regex
+        assert!(rs.matches_domain("exact.example.com"));
+        assert!(rs.matches_domain("sub.corp.example.org"));
+        assert!(rs.matches_domain("my-tracker-host.io"));
+        assert!(rs.matches_domain("ad42.cdn.net"));
+        assert!(!rs.matches_domain("other.example.com"));
+
+        // Rule 2: combined IP, port, port_range, network, protocol, process_name
+        assert!(rs.matches(&SrsQuery {
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 20, 1, 5))),
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+            dst_port: 9005,
+            network: "tcp",
+            protocol: "tls",
+            process_name: Some("curl"),
+            ..SrsQuery::default()
+        }));
+        assert!(!rs.matches(&SrsQuery {
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 20, 1, 5))),
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+            dst_port: 9005,
+            network: "udp",
+            protocol: "tls",
+            process_name: Some("curl"),
+            ..SrsQuery::default()
+        }));
+
+        // Rule 3: logical AND with inverted port 80
+        assert!(rs.matches(&SrsQuery {
+            domain: Some("cdn.video.example"),
+            dst_port: 443,
+            ..SrsQuery::default()
+        }));
+        assert!(!rs.matches(&SrsQuery {
+            domain: Some("cdn.video.example"),
+            dst_port: 80,
+            ..SrsQuery::default()
+        }));
+
+        // Manager integration with format: "source"
+        let dir =
+            std::env::temp_dir().join(format!("xrust-srs-source-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rules.json");
+        std::fs::write(&file, json).unwrap();
+
+        let mgr = RuleSetManager::load_configs(vec![RuleSetConfig {
+            tag: "src-demo".into(),
+            kind: RuleSetKind::Local,
+            format: "source".into(),
+            path: Some(file.to_string_lossy().into_owned()),
+            ..RuleSetConfig::default()
+        }])
+        .unwrap();
+
+        assert!(mgr.matches(
+            "src-demo",
+            &SrsQuery {
+                domain: Some("exact.example.com"),
+                ..SrsQuery::default()
+            }
+        ));
+        assert!(!mgr.matches(
+            "src-demo",
+            &SrsQuery {
+                domain: Some("nope.example.com"),
                 ..SrsQuery::default()
             }
         ));

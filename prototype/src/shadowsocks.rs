@@ -185,6 +185,7 @@ enum Cipher {
     Aes128Gcm = 5,
     Aes256Gcm = 6,
     Chacha20Poly1305 = 7,
+    XChacha20Poly1305 = 8,
 }
 
 impl Cipher {
@@ -195,6 +196,9 @@ impl Cipher {
             "chacha20-ietf-poly1305" | "chacha20-poly1305" | "aead_chacha20_poly1305" => {
                 Some(Self::Chacha20Poly1305)
             }
+            "xchacha20-ietf-poly1305" | "xchacha20-poly1305" | "aead_xchacha20_poly1305" => {
+                Some(Self::XChacha20Poly1305)
+            }
             _ => None,
         }
     }
@@ -202,7 +206,7 @@ impl Cipher {
     fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm => 16,
-            Self::Aes256Gcm | Self::Chacha20Poly1305 => 32,
+            Self::Aes256Gcm | Self::Chacha20Poly1305 | Self::XChacha20Poly1305 => 32,
         }
     }
 
@@ -210,7 +214,7 @@ impl Cipher {
         match self {
             Self::Aes128Gcm => &aead::AES_128_GCM,
             Self::Aes256Gcm => &aead::AES_256_GCM,
-            Self::Chacha20Poly1305 => &aead::CHACHA20_POLY1305,
+            Self::Chacha20Poly1305 | Self::XChacha20Poly1305 => &aead::CHACHA20_POLY1305,
         }
     }
 }
@@ -294,6 +298,7 @@ impl Client {
         let cipher = match account.cipher_type {
             0 | 7 => Cipher::Chacha20Poly1305,
             6 => Cipher::Aes256Gcm,
+            8 => Cipher::XChacha20Poly1305,
             // aes-128-gcm uses a 16 byte salt; the wire code here reads 32.
             _ => anyhow::bail!("unsupported Shadowsocks cipher"),
         };
@@ -513,7 +518,11 @@ impl Inbound {
                         || settings.method.is_empty()
                         || matches!(
                             Cipher::parse_method(&settings.method),
-                            Some(Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm)
+                            Some(
+                                Cipher::Chacha20Poly1305
+                                    | Cipher::Aes256Gcm
+                                    | Cipher::XChacha20Poly1305
+                            )
                         ),
                     "unsupported Shadowsocks cipher {}",
                     settings.method
@@ -585,7 +594,14 @@ impl Inbound {
                 }
                 None => {
                     let cipher = Cipher::parse_method(&config.method)
-                        .filter(|c| matches!(c, Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm))
+                        .filter(|c| {
+                            matches!(
+                                c,
+                                Cipher::Chacha20Poly1305
+                                    | Cipher::Aes256Gcm
+                                    | Cipher::XChacha20Poly1305
+                            )
+                        })
                         .context("unsupported Shadowsocks client cipher")?;
                     Client::from_account(
                         config.email,
@@ -741,7 +757,140 @@ impl Salts {
     }
 }
 
-fn session_key(client: &Client, salt: &Salt) -> aead::LessSafeKey {
+enum SessionKey {
+    Standard(aead::LessSafeKey),
+    XChacha20([u8; 32]),
+}
+
+/// HChaCha20 subkey derivation (draft-irtf-cfrg-xchacha §2.2).
+fn hchacha20(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
+    #[inline]
+    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(12);
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(7);
+    }
+    let u = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let mut s = [
+        0x6170_7865,
+        0x3320_646e,
+        0x7962_2d32,
+        0x6b20_6574,
+        u(&key[0..4]),
+        u(&key[4..8]),
+        u(&key[8..12]),
+        u(&key[12..16]),
+        u(&key[16..20]),
+        u(&key[20..24]),
+        u(&key[24..28]),
+        u(&key[28..32]),
+        u(&nonce[0..4]),
+        u(&nonce[4..8]),
+        u(&nonce[8..12]),
+        u(&nonce[12..16]),
+    ];
+    for _ in 0..10 {
+        qr(&mut s, 0, 4, 8, 12);
+        qr(&mut s, 1, 5, 9, 13);
+        qr(&mut s, 2, 6, 10, 14);
+        qr(&mut s, 3, 7, 11, 15);
+        qr(&mut s, 0, 5, 10, 15);
+        qr(&mut s, 1, 6, 11, 12);
+        qr(&mut s, 2, 7, 8, 13);
+        qr(&mut s, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 32];
+    for (i, &w) in s[0..4].iter().chain(s[12..16].iter()).enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn xchacha20_subkey_and_nonce(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+) -> (aead::LessSafeKey, aead::Nonce) {
+    let n16: [u8; 16] = nonce[..16].try_into().unwrap();
+    let subkey = hchacha20(key, &n16);
+    let mut ietf_nonce = [0u8; aead::NONCE_LEN];
+    ietf_nonce[4..12].copy_from_slice(&nonce[16..24]);
+    let aead_key = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &subkey)
+            .expect("fixed ChaCha20-Poly1305 subkey length"),
+    );
+    (aead_key, aead::Nonce::assume_unique_for_key(ietf_nonce))
+}
+
+fn xnonce(sequence: u64) -> [u8; 24] {
+    let mut value = [0u8; 24];
+    value[..8].copy_from_slice(&sequence.to_le_bytes());
+    value
+}
+
+impl SessionKey {
+    fn open(&self, sequence: u64, data: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::Standard(key) => open(key, sequence, data),
+            Self::XChacha20(key) => {
+                let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, &xnonce(sequence));
+                aead_key
+                    .open_in_place(ietf_nonce, aead::Aad::empty(), data)
+                    .map(|body| body.len())
+                    .map_err(|_| anyhow::anyhow!("invalid Shadowsocks AEAD data"))
+            }
+        }
+    }
+
+    fn seal(&self, sequence: u64, data: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Standard(key) => seal(key, sequence, data),
+            Self::XChacha20(key) => {
+                let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, &xnonce(sequence));
+                aead_key
+                    .seal_in_place_append_tag(ietf_nonce, aead::Aad::empty(), data)
+                    .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))
+            }
+        }
+    }
+
+    fn seal_separate_tag(&self, sequence: u64, data: &mut [u8]) -> Result<aead::Tag> {
+        match self {
+            Self::Standard(key) => key
+                .seal_in_place_separate_tag(nonce(sequence), aead::Aad::empty(), data)
+                .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed")),
+            Self::XChacha20(key) => {
+                let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(key, &xnonce(sequence));
+                aead_key
+                    .seal_in_place_separate_tag(ietf_nonce, aead::Aad::empty(), data)
+                    .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))
+            }
+        }
+    }
+
+    fn append_sealed(&self, sequence: u64, plain: &[u8], wire: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Standard(key) => append_sealed(key, sequence, plain, wire),
+            Self::XChacha20(_) => {
+                let start = wire.len();
+                wire.extend_from_slice(plain);
+                let tag = self.seal_separate_tag(sequence, &mut wire[start..])?;
+                wire.extend_from_slice(tag.as_ref());
+                Ok(())
+            }
+        }
+    }
+}
+
+fn session_key(client: &Client, salt: &Salt) -> SessionKey {
     let key_len = client.cipher.key_len();
     let mut key = [0; 32];
     subkey(
@@ -749,10 +898,13 @@ fn session_key(client: &Client, salt: &Salt) -> aead::LessSafeKey {
         &client.master[..key_len],
         &mut key[..key_len],
     );
-    aead::LessSafeKey::new(
+    if client.cipher == Cipher::XChacha20Poly1305 {
+        return SessionKey::XChacha20(key);
+    }
+    SessionKey::Standard(aead::LessSafeKey::new(
         aead::UnboundKey::new(client.cipher.algorithm(), &key[..key_len])
             .expect("fixed AEAD key length"),
-    )
+    ))
 }
 
 /// HKDF-SHA1(salt, master, "ss-subkey") into `out` (at most 40 bytes).
@@ -884,25 +1036,22 @@ fn authenticate(
     ciphertext: &[u8],
     replay: bool,
     hint: Option<Uuid>,
-) -> Result<(Client, aead::LessSafeKey, Vec<u8>)> {
+) -> Result<(Client, SessionKey, Vec<u8>)> {
     let users = inbound.users.read().unwrap();
     let mut plaintext = ciphertext.to_vec();
-    let mut open = |client: &Client| {
+    let mut open_candidate = |client: &Client| {
         #[cfg(test)]
         AUTH_OPEN_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         let key = session_key(client, &salt);
         plaintext.copy_from_slice(ciphertext);
-        let opened = key
-            .open_in_place(nonce(0), aead::Aad::empty(), &mut plaintext)
-            .ok()?
-            .len();
+        let opened = key.open(0, &mut plaintext).ok()?;
         plaintext.truncate(opened);
         Some(key)
     };
     let hinted = hint
         .and_then(|id| users.get(&id))
         .filter(|client| client.psk.is_none());
-    let mut found = hinted.and_then(|client| open(client).map(|key| (client, key)));
+    let mut found = hinted.and_then(|client| open_candidate(client).map(|key| (client, key)));
     if found.is_none() {
         // Budget failed authentication too. Charge every candidate key and
         // stop after the budget, so a huge user list cannot multiply the work
@@ -921,7 +1070,7 @@ fn authenticate(
                     anyhow::bail!("Shadowsocks authentication rate limit reached");
                 }
                 let client = candidates[(start + offset) % candidates.len()];
-                if let Some(key) = open(client) {
+                if let Some(key) = open_candidate(client) {
                     found = Some((client, key));
                     break;
                 }
@@ -1043,15 +1192,36 @@ async fn serve_tcp(
 
 async fn tcp_session(
     mut socket: TcpStream,
-    peer: SocketAddr,
+    mut peer: SocketAddr,
     inbound: &Inbound,
     backend: &Backend,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
+    let local_listener = canonical_address(socket.local_addr()?);
+    let listen_address = inbound
+        .addresses
+        .iter()
+        .copied()
+        .find(|address| address.port() == local_listener.port())
+        .or_else(|| inbound.addresses.first().copied())
+        .unwrap_or(local_listener);
+    let listener = if inbound.socket_options.accept_proxy_protocol {
+        let (proxy_peer, proxy_listener) = crate::inbound_pipeline::read_proxy_protocol(
+            &mut socket,
+            peer,
+            local_listener,
+            listen_address,
+            &inbound.socket_options.trusted_proxy_protocol_sources,
+        )
+        .await?;
+        peer = proxy_peer;
+        proxy_listener
+    } else {
+        local_listener
+    };
     if inbound.modern.as_ref().is_some_and(|modern| modern.relay) {
-        return relay_tcp(socket, peer, inbound, backend, traffic).await;
+        return relay_tcp(socket, peer, listener, inbound, backend, traffic).await;
     }
-    let listener = canonical_address(socket.local_addr()?);
     let opening = timeout(CONNECT_TIMEOUT, async {
         match &inbound.modern {
             Some(modern) => accept_modern(&mut socket, inbound, modern).await,
@@ -1165,12 +1335,12 @@ async fn tcp_session(
 async fn relay_tcp(
     mut socket: TcpStream,
     peer: SocketAddr,
+    listener: SocketAddr,
     inbound: &Inbound,
     backend: &Backend,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
     let modern = inbound.modern.as_ref().context("not a 2022 inbound")?;
-    let listener = canonical_address(socket.local_addr()?);
     let (client, forwarded) = timeout(CONNECT_TIMEOUT, async {
         // As Xray: everything the first read brings goes on in one write, since
         // the next hop reads its whole handshake header with a single read.
@@ -1246,7 +1416,7 @@ enum ReadPhase {
 /// buffer whenever stalled between chunks.
 struct SsChunkReader<R> {
     inner: R,
-    key: aead::LessSafeKey,
+    key: SessionKey,
     sequence: u64,
     max_chunk: usize,
     phase: ReadPhase,
@@ -1262,7 +1432,7 @@ impl<R> Drop for SsChunkReader<R> {
 }
 
 impl<R> SsChunkReader<R> {
-    fn legacy(inner: R, key: aead::LessSafeKey, first_len: usize) -> Self {
+    fn legacy(inner: R, key: SessionKey, first_len: usize) -> Self {
         Self {
             inner,
             key,
@@ -1286,7 +1456,7 @@ impl<R> SsChunkReader<R> {
         };
         Self {
             inner,
-            key,
+            key: SessionKey::Standard(key),
             sequence: 2,
             max_chunk: usize::from(u16::MAX),
             phase,
@@ -1404,7 +1574,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for SsChunkReader<R> {
                     let end = start + needed;
                     match this.phase {
                         ReadPhase::NeedLen => {
-                            open(&this.key, this.sequence, &mut this.wire[start..end])
+                            this.key
+                                .open(this.sequence, &mut this.wire[start..end])
                                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                             let len = usize::from(u16::from_be_bytes([
                                 this.wire[start],
@@ -1421,11 +1592,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for SsChunkReader<R> {
                             this.phase = ReadPhase::NeedChunk { len };
                         }
                         ReadPhase::NeedChunk { len: _ } => {
-                            let plain_len =
-                                open(&this.key, this.sequence, &mut this.wire[start..end])
-                                    .map_err(|err| {
-                                        io::Error::new(io::ErrorKind::InvalidData, err)
-                                    })?;
+                            let plain_len = this
+                                .key
+                                .open(this.sequence, &mut this.wire[start..end])
+                                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                             this.wire_pos = end;
                             this.sequence += 1;
                             if plain_len == 0 {
@@ -1453,7 +1623,7 @@ enum WriterMode<'a> {
     Legacy {
         client: &'a Client,
         salts: &'a Mutex<Salts>,
-        state: Option<(aead::LessSafeKey, u64)>,
+        state: Option<(SessionKey, u64)>,
     },
     Modern {
         method: Method,
@@ -1591,14 +1761,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
                     }
                 };
                 for chunk in input.chunks(MAX_CHUNK) {
-                    append_sealed(
-                        key,
+                    key.append_sealed(
                         *sequence,
                         &(chunk.len() as u16).to_be_bytes(),
                         &mut this.wire,
                     )
                     .map_err(io::Error::other)?;
-                    append_sealed(key, *sequence + 1, chunk, &mut this.wire)
+                    key.append_sealed(*sequence + 1, chunk, &mut this.wire)
                         .map_err(io::Error::other)?;
                     *sequence += 2;
                 }
@@ -1700,7 +1869,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SsChunkWriter<'_, W> {
 enum Opening {
     Legacy {
         client: Client,
-        key: aead::LessSafeKey,
+        key: SessionKey,
         length: Vec<u8>,
     },
     Modern {
@@ -1791,7 +1960,7 @@ async fn accept_modern(
 async fn decrypt_tcp(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
-    key: aead::LessSafeKey,
+    key: SessionKey,
     first_length: Vec<u8>,
 ) -> Result<()> {
     let mut length = first_length.as_slice().try_into().map(u16::from_be_bytes)?;
@@ -1802,7 +1971,7 @@ async fn decrypt_tcp(
         ensure!(payload_len <= MAX_CHUNK, "oversize Shadowsocks TCP chunk");
         let frame = &mut data[..payload_len + TAG_SIZE];
         reader.read_exact(frame).await?;
-        let size = open(&key, sequence, frame)?;
+        let size = key.open(sequence, frame)?;
         writer.write_all(&frame[..size]).await?;
         let mut next = [0; 2 + TAG_SIZE];
         let n = reader.read(&mut next).await?;
@@ -1812,7 +1981,7 @@ async fn decrypt_tcp(
         if n < next.len() {
             reader.read_exact(&mut next[n..]).await?;
         }
-        open(&key, sequence + 1, &mut next)?;
+        key.open(sequence + 1, &mut next)?;
         length = u16::from_be_bytes([next[0], next[1]]);
         sequence += 2;
     }
@@ -1846,13 +2015,8 @@ async fn encrypt_tcp(
         wire.extend_from_slice(&salt);
         while size != 0 {
             for chunk in payload.0[..size].chunks(MAX_CHUNK) {
-                append_sealed(
-                    &key,
-                    sequence,
-                    &(chunk.len() as u16).to_be_bytes(),
-                    &mut wire,
-                )?;
-                append_sealed(&key, sequence + 1, chunk, &mut wire)?;
+                key.append_sealed(sequence, &(chunk.len() as u16).to_be_bytes(), &mut wire)?;
+                key.append_sealed(sequence + 1, chunk, &mut wire)?;
                 sequence += 2;
             }
             writer.write_all(&wire).await?;
@@ -2004,10 +2168,7 @@ fn open_as(
     let client = users.get(&id).filter(|client| client.psk.is_none())?;
     scratch.clear();
     scratch.extend_from_slice(ciphertext);
-    session_key(client, salt)
-        .open_in_place(nonce(0), aead::Aad::empty(), &mut scratch[..])
-        .ok()
-        .map(|plain| plain.len())
+    session_key(client, salt).open(0, &mut scratch[..]).ok()
 }
 
 /// Parses an opened legacy datagram: address, then payload.
@@ -2280,9 +2441,7 @@ fn seal_legacy_reply(
         "Shadowsocks UDP packet too large"
     );
     wire.extend_from_slice(&reply.data);
-    let tag = session_key(client, salt)
-        .seal_in_place_separate_tag(nonce(0), aead::Aad::empty(), &mut wire[SALT_SIZE..])
-        .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))?;
+    let tag = session_key(client, salt).seal_separate_tag(0, &mut wire[SALT_SIZE..])?;
     wire.extend_from_slice(tag.as_ref());
     Ok(())
 }
@@ -2413,11 +2572,11 @@ mod write_tests {
         let mut rest = batch.as_mut_slice();
         while !rest.is_empty() {
             let (length, tail) = rest.split_at_mut(2 + TAG_SIZE);
-            open(&key, sequence, length).unwrap();
+            key.open(sequence, length).unwrap();
             let size = usize::from(u16::from_be_bytes([length[0], length[1]]));
             assert!(size <= MAX_CHUNK);
             let (body, tail) = tail.split_at_mut(size + TAG_SIZE);
-            open(&key, sequence + 1, body).unwrap();
+            key.open(sequence + 1, body).unwrap();
             plain.extend_from_slice(&body[..size]);
             sequence += 2;
             rest = tail;
@@ -2478,7 +2637,14 @@ impl Remote {
             ),
             None => {
                 let cipher = Cipher::parse_method(&settings.method)
-                    .filter(|c| matches!(c, Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm))
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            Cipher::Chacha20Poly1305
+                                | Cipher::Aes256Gcm
+                                | Cipher::XChacha20Poly1305
+                        )
+                    })
                     .with_context(|| {
                         format!("unsupported Shadowsocks cipher {}", settings.method)
                     })?;
@@ -2569,7 +2735,7 @@ impl Remote {
             "Shadowsocks UDP packet too large"
         );
         body.extend_from_slice(data);
-        seal(&session_key(&self.client, &salt), 0, &mut body)?;
+        session_key(&self.client, &salt).seal(0, &mut body)?;
         let mut packet = salt.to_vec();
         packet.append(&mut body);
         Ok(packet)
@@ -2586,7 +2752,7 @@ impl Remote {
         );
         let (salt, body) = packet.split_at_mut(SALT_SIZE);
         let salt: Salt = (&*salt).try_into()?;
-        let size = open(&session_key(&self.client, &salt), 0, body)?;
+        let size = session_key(&self.client, &salt).open(0, body)?;
         let mut rest = &body[..size];
         read_socks_target(&mut rest).await?;
         Ok(rest.to_vec())
@@ -2658,7 +2824,7 @@ async fn relay_client(
         let salt: Salt = first[..SALT_SIZE].try_into()?;
         let key = session_key(&client, &salt);
         let length = &mut first[SALT_SIZE..];
-        let size = open(&key, 0, length)?;
+        let size = key.open(0, length)?;
         decrypt_tcp(&mut recv, to_app, key, length[..size].to_vec()).await
     };
     tokio::try_join!(uplink, downlink)?;
@@ -2821,7 +2987,103 @@ mod remote_tests {
         let key = session_key(&client_reader, &salt);
         let mut first_len_buf = [0u8; 2 + TAG_SIZE];
         cli_io.read_exact(&mut first_len_buf).await?;
-        open(&key, 0, &mut first_len_buf)?;
+        key.open(0, &mut first_len_buf)?;
+        let first_len = usize::from(u16::from_be_bytes([first_len_buf[0], first_len_buf[1]]));
+        let mut reader = SsChunkReader::legacy(cli_io, key, first_len);
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await?;
+        writer_task.await??;
+        assert_eq!(got, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn xchacha20_poly1305_udp_roundtrip() -> Result<()> {
+        for method in ["xchacha20-ietf-poly1305", "xchacha20-poly1305"] {
+            let remote = Remote::parse(serde_json::json!({
+                "address": "192.0.2.1",
+                "port": 8388,
+                "method": method,
+                "password": "xchacha-secret-password"
+            }))?;
+            assert_eq!(remote.client.cipher, Cipher::XChacha20Poly1305);
+            let target = Target::socket("198.51.100.7:53".parse().unwrap());
+            let mut pkt = remote.seal_datagram(&target, b"hello xchacha udp")?;
+            assert_eq!(remote.open_datagram(&mut pkt).await?, b"hello xchacha udp");
+
+            // Also verify inbound parse + authenticate + open_as + seal_legacy_reply.
+            let inbound = Inbound::parse(serde_json::json!({
+                "protocol": "shadowsocks",
+                "tag": "ss-xchacha",
+                "port": 8388,
+                "settings": {
+                    "method": method,
+                    "password": "xchacha-secret-password",
+                    "network": "tcp,udp"
+                }
+            }))?;
+            let wire = remote.seal_datagram(&target, b"inbound xchacha udp")?;
+            let salt: Salt = wire[..SALT_SIZE].try_into()?;
+            let (client, _, mut plain) = authenticate(
+                &inbound,
+                "192.0.2.10".parse().unwrap(),
+                salt,
+                &wire[SALT_SIZE..],
+                false,
+                None,
+            )?;
+            let parsed = parse_datagram(&mut plain).await?;
+            assert_eq!(parsed.target, target);
+            assert_eq!(parsed.data, b"inbound xchacha udp");
+
+            let mut scratch = Vec::new();
+            let len = open_as(&inbound, client.id, &salt, &wire[SALT_SIZE..], &mut scratch)
+                .context("open_as failed for xchacha20")?;
+            assert_eq!(&scratch[..len], &plain[..]);
+
+            let reply = Packet {
+                target: target.clone(),
+                data: b"xchacha reply".to_vec(),
+            };
+            let mut reply_wire = Vec::new();
+            seal_legacy_reply(&client, &salt, &reply, &mut reply_wire)?;
+            assert_eq!(
+                remote.open_datagram(&mut reply_wire).await?,
+                b"xchacha reply"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn xchacha20_poly1305_tcp_stream_roundtrip() -> Result<()> {
+        let client = Client::with_cipher(
+            Uuid::nil(),
+            "u@test".into(),
+            "xchacha-tcp-pass".into(),
+            Cipher::XChacha20Poly1305,
+        )?;
+        let client_reader = client.clone();
+        let (srv_io, mut cli_io) = tokio::io::duplex(256 * 1024);
+        let payload: Vec<u8> = (0..(2 * MAX_CHUNK + 517))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+
+        let writer_task = tokio::spawn(async move {
+            let salts = Mutex::new(Salts::default());
+            let mut w = SsChunkWriter::legacy(srv_io, &client, &salts);
+            w.write_all(&payload).await?;
+            w.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut salt = [0u8; SALT_SIZE];
+        cli_io.read_exact(&mut salt).await?;
+        let key = session_key(&client_reader, &salt);
+        let mut first_len_buf = [0u8; 2 + TAG_SIZE];
+        cli_io.read_exact(&mut first_len_buf).await?;
+        key.open(0, &mut first_len_buf)?;
         let first_len = usize::from(u16::from_be_bytes([first_len_buf[0], first_len_buf[1]]));
         let mut reader = SsChunkReader::legacy(cli_io, key, first_len);
         let mut got = Vec::new();
@@ -2910,7 +3172,7 @@ mod audit_fix_tests {
 
     fn packet(client: &Client, salt: Salt, body: &[u8]) -> Vec<u8> {
         let mut data = body.to_vec();
-        seal(&session_key(client, &salt), 0, &mut data).unwrap();
+        session_key(client, &salt).seal(0, &mut data).unwrap();
         data
     }
 
@@ -3047,7 +3309,7 @@ mod audit_fix_tests {
         seal_legacy_reply(&client, &salt, &reply, &mut wire).unwrap();
         assert_eq!(&wire[..SALT_SIZE], &salt);
         let mut body = wire[SALT_SIZE..].to_vec();
-        let length = open(&session_key(&client, &salt), 0, &mut body).unwrap();
+        let length = session_key(&client, &salt).open(0, &mut body).unwrap();
         let mut plain = &body[..length];
         assert_eq!(read_socks_target(&mut plain).await.unwrap(), reply.target);
         assert_eq!(plain, b"answer");
@@ -3055,7 +3317,7 @@ mod audit_fix_tests {
         let mut old = Vec::new();
         put_socks_target(&mut old, &reply.target).unwrap();
         old.extend_from_slice(&reply.data);
-        seal(&session_key(&client, &salt), 0, &mut old).unwrap();
+        session_key(&client, &salt).seal(0, &mut old).unwrap();
         assert_eq!(&wire[SALT_SIZE..], &old[..]);
     }
 
