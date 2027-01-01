@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::hysteria::{
-    Datagram, Defragmenter, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, STATUS_AUTH_OK,
-    encode_whole, padding, put_varint,
+    Datagram, Defragmenter, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, RawDatagram,
+    STATUS_AUTH_OK, encode_whole, padding, put_varint,
 };
 use crate::quic::{self, Congestion, Params};
 use crate::routing::{Router, Target};
@@ -49,7 +49,7 @@ struct Shared {
     generation: AtomicU64,
 }
 
-type Reply = (String, Vec<u8>);
+type Reply = Vec<u8>;
 
 /// What a UDP session has been sent so far, and where its packets go.
 struct Inbox {
@@ -185,6 +185,7 @@ impl Outbound {
             connection,
             id,
             next_packet: 0,
+            last_target: None,
         };
         Ok((session, replies))
     }
@@ -322,17 +323,25 @@ async fn receive_datagrams(quic: quinn::Connection, owner: std::sync::Weak<Conne
     // ends still sees its queue close.
     let mut last: Option<(u32, mpsc::WeakSender<Reply>)> = None;
     while let Ok(data) = quic.read_datagram().await {
-        let Some(datagram) = Datagram::parse(data) else {
+        let Some(RawDatagram {
+            session,
+            packet,
+            fragment,
+            count,
+            address,
+            data,
+        }) = RawDatagram::parse(data)
+        else {
             continue;
         };
-        if datagram.count <= 1
+        drop(address);
+        if count <= 1
             && let Some((id, packets)) = &last
-            && *id == datagram.session
+            && *id == session
         {
             if let Some(packets) = packets.upgrade() {
-                let data = datagram.data.into();
                 // A full queue drops, as a socket buffer would.
-                let _ = packets.try_send((datagram.address, data));
+                let _ = packets.try_send(data.into());
                 continue;
             }
             last = None;
@@ -341,17 +350,16 @@ async fn receive_datagrams(quic: quinn::Connection, owner: std::sync::Weak<Conne
             break;
         };
         let mut sessions = connection.sessions.lock().unwrap();
-        let Some(inbox) = sessions.get_mut(&datagram.session) else {
+        let Some(inbox) = sessions.get_mut(&session) else {
             continue;
         };
-        if datagram.count <= 1 {
-            last = Some((datagram.session, inbox.packets.downgrade()));
+        if count <= 1 {
+            last = Some((session, inbox.packets.downgrade()));
         }
-        if let Some(data) = inbox.fragments.push(&datagram) {
-            drop(datagram.data);
-            // A full queue drops, as a socket buffer would. The datagram's own
-            // buffer becomes the packet when nothing else holds it.
-            let _ = inbox.packets.try_send((datagram.address, data.into()));
+        if let Some(data) = inbox.fragments.push_part(packet, fragment, count, data) {
+            // A full queue drops, as a socket buffer would. The defragmented
+            // buffer becomes the packet without copying when nothing else holds it.
+            let _ = inbox.packets.try_send(data.into());
         }
     }
     // The senders go with the connection, which ends the sessions.
@@ -364,6 +372,9 @@ pub struct Session {
     connection: Arc<Connection>,
     id: u32,
     next_packet: u16,
+    /// Cached formatted authority of the last destination: a UDP session mostly
+    /// sends packets to the same target.
+    last_target: Option<(Target, String)>,
 }
 
 impl Session {
@@ -371,10 +382,18 @@ impl Session {
         let Some(limit) = self.connection.quic.max_datagram_size() else {
             bail!("the Hysteria server takes no datagrams");
         };
-        let address = target.authority();
-        ensure!(address.len() <= MAX_ADDRESS, "destination name too long");
+        if self
+            .last_target
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != target)
+        {
+            let authority = target.authority();
+            ensure!(authority.len() <= MAX_ADDRESS, "destination name too long");
+            self.last_target = Some((target.clone(), authority));
+        }
+        let address = self.last_target.as_ref().unwrap().1.as_str();
         self.next_packet = self.next_packet.wrapping_add(1).max(1);
-        if let Some(whole) = encode_whole(self.id, &address, data, limit) {
+        if let Some(whole) = encode_whole(self.id, address, data, limit) {
             self.connection.quic.send_datagram_wait(whole).await?;
             return Ok(());
         }
@@ -383,7 +402,7 @@ impl Session {
             packet: 0,
             fragment: 0,
             count: 1,
-            address,
+            address: address.to_owned(),
             data: Bytes::copy_from_slice(data),
         };
         for part in datagram.fragments(limit, self.next_packet) {

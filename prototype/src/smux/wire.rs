@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use anyhow::{Result, bail, ensure};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 use crate::egress::{put_socks_target, read_socks_target};
@@ -380,50 +381,101 @@ pub(super) fn encode(cmd: u8, id: u32, payload: &[u8]) -> Vec<u8> {
     buf
 }
 
+const READ_BUF_CAP: usize = 32 * 1024;
+const READ_MIN_SPARE: usize = 16 * 1024;
+
 pub(super) struct Frames<R> {
     input: R,
+    buf: BytesMut,
     remaining: usize,
-    record: std::io::Cursor<Vec<u8>>,
+    record: BytesMut,
 }
 
 impl<R: AsyncRead + Unpin> Frames<R> {
     pub(super) fn new(input: R, padding: bool) -> Self {
         Self {
             input,
+            buf: BytesMut::new(),
             remaining: if padding { PAD_RECORDS } else { 0 },
-            record: Default::default(),
+            record: BytesMut::new(),
         }
     }
 
+    async fn fill_buf(&mut self, min_needed: usize) -> Result<()> {
+        let target_spare = min_needed.max(READ_MIN_SPARE);
+        if self.buf.capacity() - self.buf.len() < target_spare {
+            let reserve = target_spare.max(READ_BUF_CAP.saturating_sub(self.buf.len()));
+            self.buf.reserve(reserve);
+        }
+        let n = self.input.read_buf(&mut self.buf).await?;
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        Ok(())
+    }
+
+    async fn ensure_buf(&mut self, need: usize) -> Result<()> {
+        while self.buf.len() < need {
+            self.fill_buf(need - self.buf.len()).await?;
+        }
+        Ok(())
+    }
+
     // Padding records can split a header, or contain several complete frames.
-    async fn exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
-        while !dst.is_empty() {
-            let n = self.record.read(dst).await?;
-            dst = &mut dst[n..];
-            if dst.is_empty() {
-                break;
-            }
+    async fn ensure_padded(&mut self, need: usize) -> Result<()> {
+        while self.record.len() < need {
             if self.remaining == 0 {
-                self.input.read_exact(dst).await?;
+                let missing = need - self.record.len();
+                self.ensure_buf(missing).await?;
+                self.record.extend_from_slice(&self.buf.split_to(missing));
                 break;
             }
-            let size = self.input.read_u16().await? as usize;
-            let pad = self.input.read_u16().await? as usize;
-            let mut record = vec![0; size + pad];
-            self.input.read_exact(&mut record).await?;
-            record.truncate(size);
-            self.record = std::io::Cursor::new(record);
+            self.ensure_buf(4).await?;
+            let size = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+            let pad = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+            let total = 4 + size + pad;
+            self.ensure_buf(total).await?;
+            self.buf.advance(4);
+            self.record.extend_from_slice(&self.buf[..size]);
+            self.buf.advance(size + pad);
             self.remaining -= 1;
         }
         Ok(())
     }
 
-    pub(super) async fn next(&mut self) -> Result<(u8, u32, Vec<u8>)> {
-        let mut h = [0; 8];
-        self.exact(&mut h).await?;
+    pub(super) async fn next_bytes(&mut self) -> Result<(u8, u32, Bytes)> {
+        if self.remaining == 0 && self.record.is_empty() {
+            if self.buf.is_empty() && self.buf.capacity() > 2 * READ_BUF_CAP {
+                self.buf = BytesMut::new();
+            }
+            self.ensure_buf(8).await?;
+            let h = &self.buf[..8];
+            let cmd = h[1];
+            let size = u16::from_le_bytes([h[2], h[3]]) as usize;
+            let id = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+            ensure!(
+                h[0] == 1
+                    && cmd <= HALF_CLOSE
+                    && (cmd == DATA || size == 0)
+                    && (cmd == PING) == (id == 0),
+                "invalid SMUX header"
+            );
+            let total = 8 + size;
+            self.ensure_buf(total).await?;
+            self.buf.advance(8);
+            let data = if size == 0 {
+                Bytes::new()
+            } else {
+                self.buf.split_to(size).freeze()
+            };
+            return Ok((cmd, id, data));
+        }
+
+        self.ensure_padded(8).await?;
+        let h = &self.record[..8];
         let cmd = h[1];
         let size = u16::from_le_bytes([h[2], h[3]]) as usize;
-        let id = u32::from_le_bytes(h[4..].try_into().unwrap());
+        let id = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
         ensure!(
             h[0] == 1
                 && cmd <= HALF_CLOSE
@@ -431,9 +483,26 @@ impl<R: AsyncRead + Unpin> Frames<R> {
                 && (cmd == PING) == (id == 0),
             "invalid SMUX header"
         );
-        let mut data = vec![0; size];
-        self.exact(&mut data).await?;
+        self.record.advance(8);
+        let data = if size == 0 {
+            Bytes::new()
+        } else if self.remaining == 0 && self.record.is_empty() {
+            self.ensure_buf(size).await?;
+            self.buf.split_to(size).freeze()
+        } else {
+            self.ensure_padded(size).await?;
+            self.record.split_to(size).freeze()
+        };
+        if self.remaining == 0 && self.record.is_empty() && self.record.capacity() > 0 {
+            self.record = BytesMut::new();
+        }
         Ok((cmd, id, data))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn next(&mut self) -> Result<(u8, u32, Vec<u8>)> {
+        let (cmd, id, data) = self.next_bytes().await?;
+        Ok((cmd, id, data.to_vec()))
     }
 }
 

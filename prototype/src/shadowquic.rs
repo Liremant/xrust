@@ -14,7 +14,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -26,8 +26,8 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls as tls;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -37,7 +37,7 @@ use crate::quic::{self, Certificate, Certificates};
 use crate::routing::{Host, Router, Target};
 use crate::sniff::{Detected, Sniffing};
 use crate::state::{Traffic, User};
-use crate::udp::{Activity, ContextInfo, Packet as UdpPacket, until_idle};
+use crate::udp::{self, Activity, ContextInfo, Packet as UdpPacket, until_idle};
 use crate::udpmask::UdpMask;
 use crate::{CONNECT_TIMEOUT, MAX_INBOUND_CONNECTIONS, canonical_address};
 
@@ -67,7 +67,11 @@ const TLS_EXPORTER_LABEL: &[u8] = b"EXPORTER-shadowquic-jls";
 const JLS_KEY_DOMAIN_SEP: &[u8] = b"shadowquic-jls-v1";
 const DEFAULT_ALPN: &str = "h3";
 const MAX_UDP_SESSIONS: usize = 1024;
+const MAX_INFLIGHT_UNI: usize = 128;
 const MAX_UDP_PAYLOAD: usize = 65_507;
+const MAX_UNI_FRAME_BYTES: usize = MAX_UDP_PAYLOAD + 512;
+const STREAM_WINDOW: u32 = 8 << 20;
+const CONNECTION_WINDOW: u32 = 20 << 20;
 
 // ---------------------------------------------------------------------------
 // Configuration Structs
@@ -480,9 +484,21 @@ pub enum SQReq {
 }
 
 impl SQReq {
+    /// Exact encoded byte length on the wire.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::ConnectTcp { target } => 2 + encoded_target_len(target),
+            Self::AssocUdp { .. } => 4,
+            Self::UdpDatagram {
+                target, payload, ..
+            } => 4 + encoded_target_len(target) + 2 + payload.len(),
+            Self::KeepAlive => 2,
+        }
+    }
+
     /// Encodes the request into a `Bytes` buffer.
     pub fn encode(&self) -> Result<Bytes> {
-        let mut buf = BytesMut::new();
+        let mut buf = BytesMut::with_capacity(self.encoded_len());
         self.encode_into(&mut buf)?;
         Ok(buf.freeze())
     }
@@ -652,6 +668,41 @@ impl SQReq {
     }
 }
 
+/// Encodes a `UdpDatagram` frame directly into one pre-sized `BytesMut`
+/// without cloning `Target` or wrapping `payload` in `SQReq`.
+fn encode_udp_datagram(assoc_id: u16, target: &Target, payload: &[u8]) -> Result<Bytes> {
+    ensure!(
+        payload.len() <= MAX_UDP_PAYLOAD,
+        "ShadowQUIC UDP payload too large: {} bytes",
+        payload.len()
+    );
+    let len = u16::try_from(payload.len()).context("UDP payload exceeds u16::MAX")?;
+    let mut buf = BytesMut::with_capacity(4 + encoded_target_len(target) + 2 + payload.len());
+    buf.put_u8(VERSION);
+    buf.put_u8(CMD_UDP_DATAGRAM);
+    buf.put_u16(assoc_id);
+    encode_target(target, &mut buf)?;
+    buf.put_u16(len);
+    buf.put_slice(payload);
+    Ok(buf.freeze())
+}
+
+/// Reads an `SQReq` from a QUIC unidirectional stream, taking a zero-copy
+/// `read_chunk` fast path when the entire frame arrives in one chunk.
+async fn read_uni_req(recv: &mut quinn::RecvStream) -> Result<SQReq> {
+    let Some(first) = recv.read_chunk(MAX_UNI_FRAME_BYTES, true).await? else {
+        bail!("unexpected EOF on ShadowQUIC unidirectional stream");
+    };
+    if let Ok((req, _)) = SQReq::decode_bytes(first.bytes.clone()) {
+        return Ok(req);
+    }
+    let mut chained = AsyncReadExt::chain(
+        std::io::Cursor::new(first.bytes),
+        BufReader::with_capacity(2048, recv),
+    );
+    SQReq::read_from(&mut chained).await
+}
+
 // ---------------------------------------------------------------------------
 // QUIC Transport & TLS Helpers
 // ---------------------------------------------------------------------------
@@ -662,6 +713,9 @@ fn build_transport_config(
 ) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport
+        .stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(CONNECTION_WINDOW))
+        .send_window(u64::from(CONNECTION_WINDOW))
         .max_idle_timeout(Some(Duration::from_secs(max_idle_secs.max(4)).try_into()?))
         .max_concurrent_bidi_streams(1024u32.into())
         .max_concurrent_uni_streams(1024u32.into())
@@ -1075,8 +1129,9 @@ async fn handle_inbound_connection(
         session.user.user.level,
     );
 
-    let udp_sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<(Target, Bytes)>>>> =
+    let udp_sessions: Arc<Mutex<HashMap<u16, UdpSessionHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let (closed_tx, closed_rx) = watch::channel(false);
 
     let bi_loop = {
         let connection = connection.clone();
@@ -1110,31 +1165,54 @@ async fn handle_inbound_connection(
         let connection = connection.clone();
         let session = session.clone();
         let udp_sessions = udp_sessions.clone();
+        let closed_rx = closed_rx.clone();
         async move {
+            let mut uni_tasks = JoinSet::new();
             loop {
-                let mut recv = connection.accept_uni().await?;
-                let Ok(req) = SQReq::read_from(&mut recv).await else {
-                    continue;
-                };
-                match req {
-                    SQReq::UdpDatagram {
-                        assoc_id,
-                        target,
-                        payload,
-                    } => {
-                        dispatch_inbound_udp(
-                            &connection,
-                            &session,
-                            &udp_sessions,
-                            assoc_id,
-                            target,
-                            payload,
-                        );
+                while uni_tasks.len() >= MAX_INFLIGHT_UNI {
+                    let _ = uni_tasks.join_next().await;
+                }
+                tokio::select! {
+                    stream = connection.accept_uni() => {
+                        let mut recv = stream?;
+                        let connection = connection.clone();
+                        let session = session.clone();
+                        let udp_sessions = udp_sessions.clone();
+                        let closed_rx = closed_rx.clone();
+                        uni_tasks.spawn(async move {
+                            let Ok(Ok(req)) = timeout(Duration::from_secs(5), read_uni_req(&mut recv)).await else {
+                                return;
+                            };
+                            match req {
+                                SQReq::UdpDatagram {
+                                    assoc_id,
+                                    target,
+                                    payload,
+                                } => {
+                                    let _ = dispatch_inbound_udp(
+                                        &connection,
+                                        &session,
+                                        &udp_sessions,
+                                        &closed_rx,
+                                        assoc_id,
+                                        target,
+                                        payload,
+                                    );
+                                }
+                                SQReq::AssocUdp { assoc_id } => {
+                                    ensure_inbound_udp_assoc(
+                                        &connection,
+                                        &session,
+                                        &udp_sessions,
+                                        &closed_rx,
+                                        assoc_id,
+                                    );
+                                }
+                                SQReq::KeepAlive | SQReq::ConnectTcp { .. } => {}
+                            }
+                        });
                     }
-                    SQReq::AssocUdp { assoc_id } => {
-                        ensure_inbound_udp_assoc(&connection, &session, &udp_sessions, assoc_id);
-                    }
-                    SQReq::KeepAlive | SQReq::ConnectTcp { .. } => {}
+                    Some(_) = uni_tasks.join_next() => {}
                 }
             }
             #[allow(unreachable_code)]
@@ -1146,7 +1224,9 @@ async fn handle_inbound_connection(
         let connection = connection.clone();
         let session = session.clone();
         let udp_sessions = udp_sessions.clone();
+        let closed_rx = closed_rx.clone();
         async move {
+            let mut last: Option<CachedUdpSession> = None;
             loop {
                 let raw = connection.read_datagram().await?;
                 let Ok((req, _)) = SQReq::decode_bytes(raw) else {
@@ -1158,14 +1238,30 @@ async fn handle_inbound_connection(
                         target,
                         payload,
                     } => {
-                        dispatch_inbound_udp(
+                        if let Some(cached) = &last
+                            && cached.assoc_id == assoc_id
+                        {
+                            if let Some(tx) = cached.tx.upgrade() {
+                                cached.activity.touch();
+                                let _ = tx.try_send(UdpPacket {
+                                    target,
+                                    data: Vec::from(payload),
+                                });
+                                continue;
+                            }
+                            last = None;
+                        }
+                        if let Some(cached) = dispatch_inbound_udp(
                             &connection,
                             &session,
                             &udp_sessions,
+                            &closed_rx,
                             assoc_id,
                             target,
                             payload,
-                        );
+                        ) {
+                            last = Some(cached);
+                        }
                     }
                     SQReq::KeepAlive | SQReq::AssocUdp { .. } | SQReq::ConnectTcp { .. } => {}
                 }
@@ -1181,6 +1277,8 @@ async fn handle_inbound_connection(
         r = dgram_loop => r,
         _ = session.user.user.revoked() => Ok(()),
     };
+    let _ = closed_tx.send(true);
+    udp_sessions.lock().unwrap().clear();
     connection.close(0u32.into(), b"");
     match result {
         Err(error)
@@ -1254,12 +1352,61 @@ async fn handle_inbound_tcp(
     Ok(())
 }
 
+#[derive(Clone)]
+struct UdpSessionHandle {
+    tx: mpsc::Sender<UdpPacket>,
+    activity: Arc<Activity>,
+}
+
+struct CachedUdpSession {
+    assoc_id: u16,
+    tx: mpsc::WeakSender<UdpPacket>,
+    activity: Arc<Activity>,
+}
+
+/// Direct `udp::Replies` sink for a ShadowQUIC UDP association: encodes and
+/// sends replies straight onto the QUIC connection with no channel hop.
+pub(crate) struct Replies {
+    connection: quinn::Connection,
+    assoc_id: u16,
+    over_stream: bool,
+    max_size: usize,
+    activity: Arc<Activity>,
+}
+
+impl Replies {
+    pub(crate) async fn send(&self, pkt: UdpPacket) -> Result<(), ()> {
+        self.activity.touch();
+        if self.connection.close_reason().is_some() {
+            return Err(());
+        }
+        let Ok(encoded) = encode_udp_datagram(self.assoc_id, &pkt.target, &pkt.data) else {
+            return Ok(());
+        };
+        let dgram_limit = self
+            .connection
+            .max_datagram_size()
+            .unwrap_or(self.max_size)
+            .min(self.max_size);
+        if self.over_stream || encoded.len() > dgram_limit {
+            if let Ok(mut uni) = self.connection.open_uni().await {
+                let _ = uni.write_all(&encoded).await;
+                let _ = uni.finish();
+            }
+        } else {
+            let _ = self.connection.send_datagram(encoded);
+        }
+        Ok(())
+    }
+}
+
 fn ensure_inbound_udp_assoc(
     connection: &quinn::Connection,
     session: &Arc<InboundSession>,
-    udp_sessions: &Arc<Mutex<HashMap<u16, mpsc::Sender<(Target, Bytes)>>>>,
+    udp_sessions: &Arc<Mutex<HashMap<u16, UdpSessionHandle>>>,
+    closed_rx: &watch::Receiver<bool>,
     assoc_id: u16,
-) -> Option<mpsc::Sender<(Target, Bytes)>> {
+) -> Option<UdpSessionHandle> {
     let mut map = udp_sessions.lock().unwrap();
     if let Some(existing) = map.get(&assoc_id) {
         return Some(existing.clone());
@@ -1268,49 +1415,55 @@ fn ensure_inbound_udp_assoc(
         return None;
     }
     let (tx, rx) = mpsc::channel(64);
-    map.insert(assoc_id, tx.clone());
+    let activity = Arc::new(Activity::new());
+    let handle = UdpSessionHandle {
+        tx: tx.clone(),
+        activity: activity.clone(),
+    };
+    map.insert(assoc_id, handle.clone());
     let conn = connection.clone();
     let sess = session.clone();
-    let map_ref = udp_sessions.clone();
+    let map_weak: Weak<Mutex<HashMap<u16, UdpSessionHandle>>> = Arc::downgrade(udp_sessions);
+    let closed = closed_rx.clone();
     tokio::spawn(async move {
-        let _ = run_inbound_udp_assoc(conn, sess, assoc_id, rx).await;
-        map_ref.lock().unwrap().remove(&assoc_id);
+        let _ = run_inbound_udp_assoc(conn, sess, assoc_id, rx, activity, closed).await;
+        if let Some(map_ref) = map_weak.upgrade() {
+            map_ref.lock().unwrap().remove(&assoc_id);
+        }
     });
-    Some(tx)
+    Some(handle)
 }
 
 fn dispatch_inbound_udp(
     connection: &quinn::Connection,
     session: &Arc<InboundSession>,
-    udp_sessions: &Arc<Mutex<HashMap<u16, mpsc::Sender<(Target, Bytes)>>>>,
+    udp_sessions: &Arc<Mutex<HashMap<u16, UdpSessionHandle>>>,
+    closed_rx: &watch::Receiver<bool>,
     assoc_id: u16,
     target: Target,
     data: Bytes,
-) {
-    if let Some(tx) = ensure_inbound_udp_assoc(connection, session, udp_sessions, assoc_id) {
-        let _ = tx.try_send((target, data));
-    }
+) -> Option<CachedUdpSession> {
+    let handle = ensure_inbound_udp_assoc(connection, session, udp_sessions, closed_rx, assoc_id)?;
+    handle.activity.touch();
+    let _ = handle.tx.try_send(UdpPacket {
+        target,
+        data: Vec::from(data),
+    });
+    Some(CachedUdpSession {
+        assoc_id,
+        tx: handle.tx.downgrade(),
+        activity: handle.activity,
+    })
 }
 
 async fn run_inbound_udp_assoc(
     connection: quinn::Connection,
     session: Arc<InboundSession>,
     assoc_id: u16,
-    mut rx: mpsc::Receiver<(Target, Bytes)>,
+    pkt_rx: mpsc::Receiver<UdpPacket>,
+    activity: Arc<Activity>,
+    mut closed: watch::Receiver<bool>,
 ) -> Result<()> {
-    let Some((first_target, first_data)) = rx.recv().await else {
-        return Ok(());
-    };
-    let (pkt_tx, pkt_rx) = mpsc::channel(64);
-    let (reply_tx, mut reply_rx) = mpsc::channel::<UdpPacket>(64);
-
-    let _ = pkt_tx
-        .send(UdpPacket {
-            target: first_target,
-            data: first_data.to_vec(),
-        })
-        .await;
-
     let ctx = ContextInfo {
         backend: &session.backend,
         traffic: session.traffic.clone(),
@@ -1318,60 +1471,19 @@ async fn run_inbound_udp_assoc(
         sniffing: &session.inbound.sniffing,
     };
 
-    let activity = Activity::new();
-    let over_stream = session.inbound.over_stream;
-    let max_size = session.inbound.max_datagram_size;
     let idle = session.inbound.udp_idle;
-
-    let up = async {
-        while let Some((target, data)) = rx.recv().await {
-            activity.touch();
-            if pkt_tx
-                .send(UdpPacket {
-                    target,
-                    data: data.to_vec(),
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-
-    let down = async {
-        while let Some(pkt) = reply_rx.recv().await {
-            activity.touch();
-            let frame = SQReq::UdpDatagram {
-                assoc_id,
-                target: pkt.target,
-                payload: Bytes::from(pkt.data),
-            };
-            let Ok(encoded) = frame.encode() else {
-                continue;
-            };
-            let dgram_limit = connection
-                .max_datagram_size()
-                .unwrap_or(max_size)
-                .min(max_size);
-            if over_stream || encoded.len() > dgram_limit {
-                if let Ok(mut uni) = connection.open_uni().await {
-                    let _ = uni.write_all(&encoded).await;
-                    let _ = uni.finish();
-                }
-            } else {
-                let _ = connection.send_datagram(encoded);
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    };
+    let replies = udp::Replies::ShadowQuic(Arc::new(Replies {
+        connection,
+        assoc_id,
+        over_stream: session.inbound.over_stream,
+        max_size: session.inbound.max_datagram_size,
+        activity: activity.clone(),
+    }));
 
     tokio::select! {
-        _ = crate::udp::relay_packets(pkt_rx, reply_tx, &ctx) => {}
-        _ = up => {}
-        _ = down => {}
+        _ = crate::udp::relay_packets(pkt_rx, replies, &ctx) => {}
         _ = until_idle(&activity, idle) => {}
+        _ = closed.wait_for(|&c| c) => {}
     }
     Ok(())
 }
@@ -1563,6 +1675,7 @@ async fn dial_outbound(
         let rx_conn = quic.clone();
         let sessions_ref = sessions.clone();
         tokio::spawn(async move {
+            let mut last: Option<(u16, mpsc::WeakSender<UdpReply>)> = None;
             while let Ok(raw) = rx_conn.read_datagram().await {
                 let Ok((
                     SQReq::UdpDatagram {
@@ -1575,27 +1688,53 @@ async fn dial_outbound(
                 else {
                     continue;
                 };
+                if let Some((id, tx)) = &last
+                    && *id == assoc_id
+                {
+                    if let Some(tx) = tx.upgrade() {
+                        let _ = tx.try_send((target, payload));
+                        continue;
+                    }
+                    last = None;
+                }
                 if let Some(tx) = sessions_ref.lock().unwrap().get(&assoc_id).cloned() {
+                    last = Some((assoc_id, tx.downgrade()));
                     let _ = tx.try_send((target, payload));
                 }
             }
+            sessions_ref.lock().unwrap().clear();
         });
     }
     {
         let rx_conn = quic.clone();
         let sessions_ref = sessions.clone();
         tokio::spawn(async move {
-            while let Ok(mut recv) = rx_conn.accept_uni().await {
-                let Ok(SQReq::UdpDatagram {
-                    assoc_id,
-                    target,
-                    payload,
-                }) = SQReq::read_from(&mut recv).await
-                else {
-                    continue;
-                };
-                if let Some(tx) = sessions_ref.lock().unwrap().get(&assoc_id).cloned() {
-                    let _ = tx.try_send((target, payload));
+            let mut uni_tasks = JoinSet::new();
+            loop {
+                while uni_tasks.len() >= MAX_INFLIGHT_UNI {
+                    let _ = uni_tasks.join_next().await;
+                }
+                tokio::select! {
+                    stream = rx_conn.accept_uni() => {
+                        let Ok(mut recv) = stream else {
+                            break;
+                        };
+                        let sessions_ref = sessions_ref.clone();
+                        uni_tasks.spawn(async move {
+                            let Ok(Ok(SQReq::UdpDatagram {
+                                assoc_id,
+                                target,
+                                payload,
+                            })) = timeout(Duration::from_secs(5), read_uni_req(&mut recv)).await
+                            else {
+                                return;
+                            };
+                            if let Some(tx) = sessions_ref.lock().unwrap().get(&assoc_id).cloned() {
+                                let _ = tx.try_send((target, payload));
+                            }
+                        });
+                    }
+                    Some(_) = uni_tasks.join_next() => {}
                 }
             }
         });
@@ -1657,12 +1796,7 @@ pub struct ShadowQuicUdpSession {
 impl ShadowQuicUdpSession {
     /// Sends a UDP datagram to `target` over QUIC datagram or unidirectional stream.
     pub async fn send(&self, target: &Target, payload: Bytes) -> Result<()> {
-        let encoded = SQReq::UdpDatagram {
-            assoc_id: self.assoc_id,
-            target: target.clone(),
-            payload,
-        }
-        .encode()?;
+        let encoded = encode_udp_datagram(self.assoc_id, target, &payload)?;
         let dgram_limit = self.connection.quic.max_datagram_size().unwrap_or(1200);
         if self.connection.over_stream || encoded.len() > dgram_limit {
             let mut uni = self.connection.quic.open_uni().await?;
