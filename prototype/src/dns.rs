@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,18 +26,41 @@ use xcommon::ip_set::{IpRangeSet, IpRangeSetBuilder};
 const CACHE_LIMIT: usize = 4096;
 const CACHE_SHARDS: usize = 16;
 
+#[inline]
+fn fast_shard_index(name: &str) -> usize {
+    // FNV-1a 64-bit hash: avoids running SipHash twice per cache/singleflight access.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in name.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    ((hash ^ (hash >> 32)) as usize) & (CACHE_SHARDS - 1)
+}
+
+struct ShardEntry {
+    cached: Cached,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct AnswerShard {
+    map: HashMap<Arc<str>, ShardEntry>,
+    heap: BinaryHeap<Reverse<(Instant, u64, Arc<str>)>>,
+    next_seq: u64,
+}
+
 /// A bounded, sharded map from (lowercase) names to shared answers with expiry.
 ///
 /// A hit takes one shard read lock, allocates nothing and clones an `Arc`.
 /// A full shard first drops entries past `expires + grace` and then the entry
-/// closest to expiry, so the bound holds whatever names clients ask for.
+/// closest to expiry in O(log N) via a per-shard min-heap, so the bound holds
+/// whatever names clients ask for.
 pub(crate) struct AnswerCache {
-    shards: Box<[std::sync::RwLock<HashMap<Box<str>, Cached>>; CACHE_SHARDS]>,
+    shards: Box<[std::sync::RwLock<AnswerShard>; CACHE_SHARDS]>,
     per_shard: usize,
     /// How long an expired answer is still worth keeping; `None` keeps it until
     /// evicted for room (serve-stale without a limit).
     grace: Option<Duration>,
-    hasher: std::hash::RandomState,
 }
 
 #[derive(Clone)]
@@ -51,13 +75,11 @@ impl AnswerCache {
             shards: Box::new(std::array::from_fn(|_| Default::default())),
             per_shard: limit.div_ceil(CACHE_SHARDS).max(1),
             grace,
-            hasher: std::hash::RandomState::new(),
         }
     }
 
-    fn shard(&self, name: &str) -> &std::sync::RwLock<HashMap<Box<str>, Cached>> {
-        use std::hash::BuildHasher;
-        &self.shards[self.hasher.hash_one(name) as usize % CACHE_SHARDS]
+    fn shard(&self, name: &str) -> &std::sync::RwLock<AnswerShard> {
+        &self.shards[fast_shard_index(name)]
     }
 
     /// The answer stored for `name`, expired or not.
@@ -65,41 +87,83 @@ impl AnswerCache {
         self.shard(name)
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(name)
-            .cloned()
+            .map(|entry| entry.cached.clone())
     }
 
     pub(crate) fn insert(&self, name: &str, ips: Arc<[IpAddr]>, ttl: Duration) {
         let now = Instant::now();
+        let expires = now + ttl;
         let mut shard = self.shard(name).write().unwrap_or_else(|e| e.into_inner());
-        if shard.len() >= self.per_shard && !shard.contains_key(name) {
+        let AnswerShard {
+            map,
+            heap,
+            next_seq,
+        } = &mut *shard;
+
+        if map.len() >= self.per_shard && !map.contains_key(name) {
             if let Some(grace) = self.grace {
-                shard.retain(|_, answer| answer.expires + grace > now);
+                while let Some(Reverse((exp, seq, key))) = heap.peek() {
+                    let is_live = map.get(key).is_some_and(|entry| entry.seq == *seq);
+                    if !is_live {
+                        heap.pop();
+                        continue;
+                    }
+                    if now
+                        .checked_duration_since(*exp)
+                        .is_some_and(|elapsed| elapsed >= grace)
+                    {
+                        let Reverse((_, _, key)) = heap.pop().unwrap();
+                        map.remove(&key);
+                    } else {
+                        break;
+                    }
+                }
             }
-            if shard.len() >= self.per_shard
-                && let Some(soonest) = shard
-                    .iter()
-                    .min_by_key(|(_, answer)| answer.expires)
-                    .map(|(name, _)| name.clone())
-            {
-                shard.remove(&soonest);
+            if map.len() >= self.per_shard {
+                while let Some(Reverse((_, seq, key))) = heap.pop() {
+                    if map.get(&key).is_some_and(|entry| entry.seq == seq) {
+                        map.remove(&key);
+                        break;
+                    }
+                }
             }
         }
-        let cached = Cached {
-            ips,
-            expires: now + ttl,
-        };
-        match shard.get_mut(name) {
-            Some(slot) => *slot = cached,
+
+        *next_seq = next_seq.wrapping_add(1);
+        let seq = *next_seq;
+        let cached = Cached { ips, expires };
+        let key: Arc<str> = match map.get_key_value(name) {
+            Some((existing_key, _)) => {
+                let k = Arc::clone(existing_key);
+                if let Some(slot) = map.get_mut(&k) {
+                    slot.cached = cached;
+                    slot.seq = seq;
+                }
+                k
+            }
             None => {
-                shard.insert(name.into(), cached);
+                let k: Arc<str> = Arc::from(name);
+                map.insert(Arc::clone(&k), ShardEntry { cached, seq });
+                k
+            }
+        };
+        heap.push(Reverse((expires, seq, key)));
+
+        if heap.len() > self.per_shard.saturating_mul(2) {
+            heap.clear();
+            for (k, entry) in map.iter() {
+                heap.push(Reverse((entry.cached.expires, entry.seq, Arc::clone(k))));
             }
         }
     }
 
     pub(crate) fn clear(&self) {
         for shard in self.shards.iter() {
-            shard.write().unwrap_or_else(|e| e.into_inner()).clear();
+            let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+            guard.map.clear();
+            guard.heap.clear();
         }
     }
 
@@ -107,7 +171,7 @@ impl AnswerCache {
     fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.read().unwrap().len())
+            .map(|shard| shard.read().unwrap().map.len())
             .sum()
     }
 }
@@ -351,8 +415,8 @@ impl<'de> Deserialize<'de> for Strategy {
 enum ServerAddress {
     System,
     FakeDns,
-    Udp(SocketAddr),
-    Tcp(SocketAddr),
+    Udp(UdpUpstream),
+    Tcp(TcpUpstream),
     Tls(TlsUpstream),
     Https(HttpsUpstream),
     Quic(QuicUpstream),
@@ -361,14 +425,158 @@ enum ServerAddress {
 
 const POOL_MAX_IDLE: usize = 4;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const UDP_POOL_MAX_IDLE: usize = 8;
+const UDP_SOCKET_MAX_USES: u32 = 64;
 const DOQ_NO_ERROR: u32 = 0;
+
+struct UdpUpstream {
+    address: SocketAddr,
+    pool: Mutex<Vec<(crate::address::Options, tokio::net::UdpSocket, Instant, u32)>>,
+}
+
+impl UdpUpstream {
+    fn new(address: SocketAddr) -> Self {
+        Self {
+            address,
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_pooled(
+        &self,
+        options: &crate::address::Options,
+    ) -> Option<(tokio::net::UdpSocket, u32)> {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        pool.retain(|(_, _, used, uses)| {
+            now.duration_since(*used) < POOL_IDLE_TTL && *uses < UDP_SOCKET_MAX_USES
+        });
+        let pos = pool.iter().rposition(|(opts, _, _, _)| opts == options)?;
+        let (_, socket, _, uses) = pool.swap_remove(pos);
+        Some((socket, uses))
+    }
+
+    fn put_pooled(
+        &self,
+        options: crate::address::Options,
+        socket: tokio::net::UdpSocket,
+        uses: u32,
+    ) {
+        if uses >= UDP_SOCKET_MAX_USES {
+            return;
+        }
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        pool.retain(|(_, _, used, u)| {
+            now.duration_since(*used) < POOL_IDLE_TTL && *u < UDP_SOCKET_MAX_USES
+        });
+        if pool.len() < UDP_POOL_MAX_IDLE {
+            pool.push((options, socket, now, uses));
+        }
+    }
+
+    fn clear_pool(&self) {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+struct TcpUpstream {
+    address: SocketAddr,
+    pool: Mutex<Vec<(crate::address::Options, tokio::net::TcpStream, Instant)>>,
+}
+
+impl TcpUpstream {
+    fn new(address: SocketAddr) -> Self {
+        Self {
+            address,
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_pooled(&self, options: &crate::address::Options) -> Option<tokio::net::TcpStream> {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        pool.retain(|(_, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
+        let pos = pool.iter().rposition(|(opts, _, _)| opts == options)?;
+        let (_, stream, _) = pool.swap_remove(pos);
+        Some(stream)
+    }
+
+    fn put_pooled(&self, options: crate::address::Options, stream: tokio::net::TcpStream) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        pool.retain(|(_, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
+        if pool.len() < POOL_MAX_IDLE {
+            pool.push((options, stream, now));
+        }
+    }
+
+    fn clear_pool(&self) {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+type QuicEndpointPair = Mutex<(Option<quinn::Endpoint>, Option<quinn::Endpoint>)>;
+
+fn get_or_create_quic_endpoint(
+    endpoints: &QuicEndpointPair,
+    is_v6: bool,
+) -> Result<quinn::Endpoint> {
+    let mut guard = endpoints.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = if is_v6 { &mut guard.1 } else { &mut guard.0 };
+    if let Some(ep) = slot.as_ref() {
+        return Ok(ep.clone());
+    }
+    let local: SocketAddr = if is_v6 {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let udp_socket = crate::quic::socket(local)?;
+    let ep = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        udp_socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    *slot = Some(ep.clone());
+    Ok(ep)
+}
+
+fn rebind_quic_endpoints(endpoints: &QuicEndpointPair) -> (bool, bool) {
+    let mut guard = endpoints.lock().unwrap_or_else(|e| e.into_inner());
+    let v4_rebound = if let Some(ep) = guard.0.as_ref() {
+        let ok = crate::quic::socket((Ipv4Addr::UNSPECIFIED, 0).into())
+            .ok()
+            .and_then(|sock| ep.rebind(sock).ok())
+            .is_some();
+        if !ok {
+            guard.0 = None;
+        }
+        ok
+    } else {
+        false
+    };
+    let v6_rebound = if let Some(ep) = guard.1.as_ref() {
+        let ok = crate::quic::socket((Ipv6Addr::UNSPECIFIED, 0).into())
+            .ok()
+            .and_then(|sock| ep.rebind(sock).ok())
+            .is_some();
+        if !ok {
+            guard.1 = None;
+        }
+        ok
+    } else {
+        false
+    };
+    (v4_rebound, v6_rebound)
+}
 
 struct PooledQuic {
     id: u64,
     generation: u64,
     peer: SocketAddr,
     conn: quinn::Connection,
-    endpoint: quinn::Endpoint,
     last_used: Instant,
 }
 
@@ -376,7 +584,8 @@ struct QuicUpstream {
     host: String,
     port: u16,
     local: bool,
-    pool: tokio::sync::Mutex<Option<PooledQuic>>,
+    pool: Mutex<Option<PooledQuic>>,
+    endpoints: QuicEndpointPair,
     dial_lock: tokio::sync::Mutex<()>,
     next_id: AtomicU64,
     generation: AtomicU64,
@@ -437,7 +646,8 @@ impl QuicUpstream {
             host,
             port,
             local,
-            pool: tokio::sync::Mutex::new(None),
+            pool: Mutex::new(None),
+            endpoints: Mutex::new((None, None)),
             dial_lock: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
@@ -454,7 +664,6 @@ struct PooledH3 {
     generation: u64,
     peer: SocketAddr,
     conn: quinn::Connection,
-    endpoint: quinn::Endpoint,
     sender: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     _driver: AbortOnDrop<()>,
     last_used: Instant,
@@ -465,7 +674,8 @@ struct H3Upstream {
     port: u16,
     local: bool,
     uri: http::Uri,
-    pool: tokio::sync::Mutex<Option<PooledH3>>,
+    pool: Mutex<Option<PooledH3>>,
+    endpoints: QuicEndpointPair,
     dial_lock: tokio::sync::Mutex<()>,
     next_id: AtomicU64,
     generation: AtomicU64,
@@ -523,7 +733,8 @@ impl H3Upstream {
             port,
             local,
             uri,
-            pool: tokio::sync::Mutex::new(None),
+            pool: Mutex::new(None),
+            endpoints: Mutex::new((None, None)),
             dial_lock: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
@@ -545,6 +756,7 @@ struct HttpsUpstream {
     tls: TlsUpstream,
     uri: http::Uri,
     pool: Mutex<Option<PooledH2>>,
+    dial_lock: tokio::sync::Mutex<()>,
     next_id: AtomicU64,
     generation: AtomicU64,
 }
@@ -561,6 +773,7 @@ impl HttpsUpstream {
             tls,
             uri,
             pool: Mutex::new(None),
+            dial_lock: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
         })
@@ -638,14 +851,18 @@ impl TlsUpstream {
         crate::address::Options,
         TlsStream<rustls::ClientSide>,
     )> {
-        let mut pool = self.pool.lock().unwrap();
         let now = Instant::now();
-        pool.retain(|(_, _, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
-        let pos = pool
-            .iter()
-            .rposition(|(peer, opts, _, _)| allow_tcp(*peer).as_ref() == Some(opts))?;
-        let (peer, opts, stream, _) = pool.swap_remove(pos);
-        Some((peer, opts, stream))
+        loop {
+            let candidate = {
+                let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.retain(|(_, _, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
+                pool.pop()
+            };
+            let (peer, opts, stream, _) = candidate?;
+            if allow_tcp(peer).as_ref() == Some(&opts) {
+                return Some((peer, opts, stream));
+            }
+        }
     }
 
     fn put_pooled(
@@ -654,7 +871,7 @@ impl TlsUpstream {
         options: crate::address::Options,
         stream: TlsStream<rustls::ClientSide>,
     ) {
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         pool.retain(|(_, _, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
         if pool.len() < POOL_MAX_IDLE {
@@ -783,7 +1000,30 @@ fn system_tls_config() -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(config))
 }
 
-fn build_doq_client_config(roots: quinn::rustls::RootCertStore) -> Result<quinn::ClientConfig> {
+fn load_quinn_roots() -> Result<quinn::rustls::RootCertStore> {
+    let mut roots = quinn::rustls::RootCertStore::empty();
+    let (loaded, _) = roots.add_parsable_certificates(system_certificates()?);
+    ensure!(loaded != 0, "system CA bundle has no usable certificates");
+    Ok(roots)
+}
+
+fn system_quinn_roots() -> Result<Arc<quinn::rustls::RootCertStore>> {
+    if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
+        return Ok(Arc::new(load_quinn_roots()?));
+    }
+    static ROOTS_CACHE: std::sync::OnceLock<Arc<quinn::rustls::RootCertStore>> =
+        std::sync::OnceLock::new();
+    if let Some(cached) = ROOTS_CACHE.get() {
+        return Ok(Arc::clone(cached));
+    }
+    let loaded = Arc::new(load_quinn_roots()?);
+    let _ = ROOTS_CACHE.set(Arc::clone(&loaded));
+    Ok(loaded)
+}
+
+fn build_doq_client_config(
+    roots: impl Into<Arc<quinn::rustls::RootCertStore>>,
+) -> Result<quinn::ClientConfig> {
     let provider = Arc::new(quinn::rustls::crypto::aws_lc_rs::default_provider());
     let mut crypto = quinn::rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
@@ -805,13 +1045,12 @@ fn build_doq_client_config(roots: quinn::rustls::RootCertStore) -> Result<quinn:
 }
 
 fn system_doq_client_config() -> Result<quinn::ClientConfig> {
-    let mut roots = quinn::rustls::RootCertStore::empty();
-    let (loaded, _) = roots.add_parsable_certificates(system_certificates()?);
-    ensure!(loaded != 0, "system CA bundle has no usable certificates");
-    build_doq_client_config(roots)
+    build_doq_client_config(system_quinn_roots()?)
 }
 
-fn build_h3_client_config(roots: quinn::rustls::RootCertStore) -> Result<quinn::ClientConfig> {
+fn build_h3_client_config(
+    roots: impl Into<Arc<quinn::rustls::RootCertStore>>,
+) -> Result<quinn::ClientConfig> {
     let provider = Arc::new(quinn::rustls::crypto::aws_lc_rs::default_provider());
     let mut crypto = quinn::rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
@@ -831,10 +1070,63 @@ fn build_h3_client_config(roots: quinn::rustls::RootCertStore) -> Result<quinn::
 }
 
 fn system_h3_client_config() -> Result<quinn::ClientConfig> {
-    let mut roots = quinn::rustls::RootCertStore::empty();
-    let (loaded, _) = roots.add_parsable_certificates(system_certificates()?);
-    ensure!(loaded != 0, "system CA bundle has no usable certificates");
-    build_h3_client_config(roots)
+    build_h3_client_config(system_quinn_roots()?)
+}
+
+#[derive(Clone)]
+struct SharedDnsErr {
+    rcode: Option<u16>,
+    message: Arc<str>,
+}
+
+impl SharedDnsErr {
+    fn from_anyhow(err: &anyhow::Error) -> Self {
+        let rcode = err.downcast_ref::<DnsRcode>().map(|r| r.0);
+        let message: Arc<str> = Arc::from(err.to_string());
+        Self { rcode, message }
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        if let Some(code) = self.rcode {
+            anyhow::Error::new(DnsRcode(code))
+        } else {
+            anyhow::anyhow!("{}", self.message)
+        }
+    }
+}
+
+type SingleflightKey = (Box<str>, bool, bool);
+type SingleflightResult = std::result::Result<Arc<[IpAddr]>, SharedDnsErr>;
+type SingleflightValue = tokio::sync::watch::Receiver<Option<SingleflightResult>>;
+type SingleflightShard = Mutex<HashMap<SingleflightKey, SingleflightValue>>;
+
+struct InflightGuard<'a> {
+    shard: &'a SingleflightShard,
+    key: Option<SingleflightKey>,
+    tx: Option<tokio::sync::watch::Sender<Option<SingleflightResult>>>,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn complete(mut self, result: SingleflightResult) {
+        if let Some(key) = self.key.take() {
+            let mut map = self.shard.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut map = self.shard.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key);
+        }
+        // Drop sender after removing the shard entry so waking waiters never re-read a dead slot.
+        let _ = self.tx.take();
+    }
 }
 
 struct Server {
@@ -857,7 +1149,8 @@ struct Server {
 }
 
 pub struct Resolver {
-    hosts: Vec<HostRule>,
+    exact_hosts: HashMap<Box<str>, Vec<(usize, HostTarget)>>,
+    pattern_hosts: Vec<(usize, HostRule)>,
     servers: Vec<Server>,
     strategy: Strategy,
     /// Whether unmatched servers are asked at all, and after a domain match.
@@ -865,6 +1158,7 @@ pub struct Resolver {
     pub tag: String,
     /// Indexed by `ipv4_only`.
     cache: Option<[AnswerCache; 2]>,
+    inflight: Box<[SingleflightShard; CACHE_SHARDS]>,
     serve_stale: bool,
     serve_expired_ttl: Duration,
     enable_parallel_query: bool,
@@ -894,7 +1188,10 @@ fn parse_ip_endpoint(
     Ok(SocketAddr::new(ip, port))
 }
 
-fn load_system_hosts(hosts: &mut Vec<HostRule>, geodata: &mut Geodata) {
+fn load_system_hosts(
+    exact_hosts: &mut HashMap<Box<str>, Vec<(usize, HostTarget)>>,
+    next_rule_idx: &mut usize,
+) {
     #[cfg(unix)]
     let path = "/etc/hosts";
     #[cfg(windows)]
@@ -925,12 +1222,12 @@ fn load_system_hosts(hosts: &mut Vec<HostRule>, geodata: &mut Geodata) {
         }
     }
     for (name, ips) in by_name {
-        if let Ok(matcher) = Domains::compile(vec![format!("full:{name}")], geodata) {
-            hosts.push(HostRule {
-                matcher,
-                target: HostTarget::Ips(ips),
-            });
-        }
+        let rule_idx = *next_rule_idx;
+        *next_rule_idx += 1;
+        exact_hosts
+            .entry(name.into_boxed_str())
+            .or_default()
+            .push((rule_idx, HostTarget::Ips(ips)));
     }
 }
 
@@ -1004,14 +1301,10 @@ fn resolve_query_name<'a>(cell: &'a std::sync::OnceLock<Name>, name: &str) -> Re
 
 impl Resolver {
     pub fn compile(config: Config, geodata: &mut Geodata) -> Result<Self> {
-        let mut hosts = Vec::with_capacity(config.hosts.0.len());
+        let mut exact_hosts: HashMap<Box<str>, Vec<(usize, HostTarget)>> = HashMap::new();
+        let mut pattern_hosts: Vec<(usize, HostRule)> = Vec::new();
+        let mut next_rule_idx: usize = 0;
         for (pattern, value) in config.hosts.0 {
-            let spec = if pattern.contains(':') {
-                pattern
-            } else {
-                format!("full:{pattern}")
-            };
-            let matcher = Domains::compile(vec![spec], geodata)?;
             let target = match value {
                 HostValue::One(text) => match text.parse::<IpAddr>() {
                     Ok(ip) => HostTarget::Ips(vec![ip]),
@@ -1037,10 +1330,28 @@ impl Resolver {
                     HostTarget::Ips(ips)
                 }
             };
-            hosts.push(HostRule { matcher, target });
+            let rule_idx = next_rule_idx;
+            next_rule_idx += 1;
+            let exact_key = if let Some(rest) = pattern.strip_prefix("full:") {
+                Some(rest)
+            } else if !pattern.contains(':') {
+                Some(pattern.as_str())
+            } else {
+                None
+            };
+            if let Some(key) = exact_key {
+                let normalized = key.trim_end_matches('.').to_ascii_lowercase();
+                exact_hosts
+                    .entry(normalized.into_boxed_str())
+                    .or_default()
+                    .push((rule_idx, target));
+            } else {
+                let matcher = Domains::compile(vec![pattern], geodata)?;
+                pattern_hosts.push((rule_idx, HostRule { matcher, target }));
+            }
         }
         if config.use_system_hosts {
-            load_system_hosts(&mut hosts, geodata);
+            load_system_hosts(&mut exact_hosts, &mut next_rule_idx);
         }
         let default_subnet = parse_client_subnet(&config.client_ip)?;
         // Match infra/conf/dns.go buildPolicyID. Endpoints, TTL/cache, timeout
@@ -1096,15 +1407,23 @@ impl Resolver {
                     .strip_prefix("tcp+local://")
                     .or_else(|| obj.address.strip_prefix("tcp://"))
                 {
-                    ServerAddress::Tcp(parse_ip_endpoint(authority, obj.port, 53)?)
+                    ServerAddress::Tcp(TcpUpstream::new(parse_ip_endpoint(
+                        authority, obj.port, 53,
+                    )?))
                 } else if let Some(authority) = obj
                     .address
                     .strip_prefix("udp+local://")
                     .or_else(|| obj.address.strip_prefix("udp://"))
                 {
-                    ServerAddress::Udp(parse_ip_endpoint(authority, obj.port, 53)?)
+                    ServerAddress::Udp(UdpUpstream::new(parse_ip_endpoint(
+                        authority, obj.port, 53,
+                    )?))
                 } else {
-                    ServerAddress::Udp(parse_ip_endpoint(&obj.address, obj.port, 53)?)
+                    ServerAddress::Udp(UdpUpstream::new(parse_ip_endpoint(
+                        &obj.address,
+                        obj.port,
+                        53,
+                    )?))
                 };
                 let client_subnet = if obj.client_ip.is_empty() {
                     default_subnet
@@ -1214,7 +1533,8 @@ impl Resolver {
             None
         };
         Ok(Self {
-            hosts,
+            exact_hosts,
+            pattern_hosts,
             servers,
             strategy: config.query_strategy,
             fallback: (!config.disable_fallback, !config.disable_fallback_if_match),
@@ -1228,6 +1548,7 @@ impl Resolver {
                 };
                 std::array::from_fn(|_| AnswerCache::new(CACHE_LIMIT, grace))
             }),
+            inflight: Box::new(std::array::from_fn(|_| Default::default())),
             serve_stale: config.serve_stale,
             serve_expired_ttl: Duration::from_secs(config.serve_expired_ttl),
             enable_parallel_query: config.enable_parallel_query,
@@ -1292,26 +1613,64 @@ impl Resolver {
             Strategy::UseIPv6 if !ipv4_only => (false, true),
             Strategy::UseIPv6 => bail!("DNS strategy excludes IPv4"),
         };
-        if !self.hosts.is_empty() {
+        if !self.exact_hosts.is_empty() || !self.pattern_hosts.is_empty() {
             for _ in 0..4 {
-                // Xray merges every matching rule: an RCODE rule wins, IPs are concatenated.
+                // Xray merges every matching rule in config order: an RCODE rule wins,
+                // IPs are concatenated, and the first alias is followed up to 4 hops.
+                let exact_hits = self
+                    .exact_hosts
+                    .get(name.as_ref())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let mut matched_any = false;
                 let mut ips: Vec<IpAddr> = Vec::new();
-                let mut alias: Option<&String> = None;
-                for rule in self
-                    .hosts
-                    .iter()
-                    .filter(|rule| rule.matcher.matches_normalized(&name))
-                {
-                    matched_any = true;
-                    match &rule.target {
-                        HostTarget::Rcode(code) => {
-                            bail!(DnsRcode(*code));
+                let mut alias: Option<&str> = None;
+                if self.pattern_hosts.is_empty() {
+                    for (_, target) in exact_hits {
+                        matched_any = true;
+                        match target {
+                            HostTarget::Rcode(code) => bail!(DnsRcode(*code)),
+                            HostTarget::Ips(list) => ips.extend(list.iter().copied()),
+                            HostTarget::Alias(target) => {
+                                alias.get_or_insert(target.as_str());
+                            }
                         }
-                        HostTarget::Ips(list) => ips.extend(list.iter().copied()),
-                        HostTarget::Alias(target) => {
-                            alias.get_or_insert(target);
+                    }
+                } else {
+                    let mut ei = 0usize;
+                    for (p_idx, rule) in &self.pattern_hosts {
+                        while ei < exact_hits.len() && exact_hits[ei].0 < *p_idx {
+                            matched_any = true;
+                            match &exact_hits[ei].1 {
+                                HostTarget::Rcode(code) => bail!(DnsRcode(*code)),
+                                HostTarget::Ips(list) => ips.extend(list.iter().copied()),
+                                HostTarget::Alias(target) => {
+                                    alias.get_or_insert(target.as_str());
+                                }
+                            }
+                            ei += 1;
                         }
+                        if rule.matcher.matches_normalized(&name) {
+                            matched_any = true;
+                            match &rule.target {
+                                HostTarget::Rcode(code) => bail!(DnsRcode(*code)),
+                                HostTarget::Ips(list) => ips.extend(list.iter().copied()),
+                                HostTarget::Alias(target) => {
+                                    alias.get_or_insert(target.as_str());
+                                }
+                            }
+                        }
+                    }
+                    while ei < exact_hits.len() {
+                        matched_any = true;
+                        match &exact_hits[ei].1 {
+                            HostTarget::Rcode(code) => bail!(DnsRcode(*code)),
+                            HostTarget::Ips(list) => ips.extend(list.iter().copied()),
+                            HostTarget::Alias(target) => {
+                                alias.get_or_insert(target.as_str());
+                            }
+                        }
+                        ei += 1;
                     }
                 }
                 if !matched_any {
@@ -1327,7 +1686,9 @@ impl Resolver {
                     return Ok(matched.into());
                 }
                 match alias {
-                    Some(alias) if **alias != *name => name = std::borrow::Cow::Borrowed(alias),
+                    Some(alias) if alias != name.as_ref() => {
+                        name = std::borrow::Cow::Borrowed(alias)
+                    }
                     _ => break,
                 }
             }
@@ -1350,12 +1711,109 @@ impl Resolver {
                 stale_ips = Some(answer.ips);
             }
         }
-        let query = std::sync::OnceLock::new();
         let priority = |server: &&Server| {
             server.domains.matches_normalized(name)
                 || matches!(server.address, ServerAddress::System) && is_local_name(name)
         };
         let order = self.order(priority);
+        let skip_singleflight = fake
+            && order
+                .first()
+                .is_some_and(|first| matches!(first.address, ServerAddress::FakeDns));
+        if skip_singleflight {
+            return self
+                .execute_lookup(
+                    name,
+                    &order,
+                    v4,
+                    v6,
+                    fake,
+                    cache,
+                    stale_ips.as_ref(),
+                    &allow_udp,
+                    &allow_tcp,
+                )
+                .await;
+        }
+
+        let shard = &self.inflight[fast_shard_index(name)];
+        let key: SingleflightKey = (Box::<str>::from(name), ipv4_only, fake);
+        loop {
+            let role = {
+                let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rx) = map.get(&key) {
+                    Err(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    map.insert(key.clone(), rx);
+                    Ok(InflightGuard {
+                        shard,
+                        key: Some(key.clone()),
+                        tx: Some(tx),
+                    })
+                }
+            };
+            match role {
+                Ok(guard) => {
+                    let result = self
+                        .execute_lookup(
+                            name,
+                            &order,
+                            v4,
+                            v6,
+                            fake,
+                            cache,
+                            stale_ips.as_ref(),
+                            &allow_udp,
+                            &allow_tcp,
+                        )
+                        .await;
+                    match result {
+                        Ok(ips) => {
+                            guard.complete(Ok(Arc::clone(&ips)));
+                            return Ok(ips);
+                        }
+                        Err(err) => {
+                            guard.complete(Err(SharedDnsErr::from_anyhow(&err)));
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(mut rx) => loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res.map_err(SharedDnsErr::into_anyhow);
+                    }
+                    if rx.changed().await.is_err() {
+                        if let Some(res) = rx.borrow().clone() {
+                            return res.map_err(SharedDnsErr::into_anyhow);
+                        }
+                        // Leader was cancelled before finishing; check cache then retry as fresh lookup.
+                        if let Some(answer) = cache.and_then(|c| c.get(name))
+                            && answer.expires > Instant::now()
+                        {
+                            return Ok(answer.ips);
+                        }
+                        break;
+                    }
+                },
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_lookup(
+        &self,
+        name: &str,
+        order: &[&Server],
+        v4: bool,
+        v6: bool,
+        fake: bool,
+        cache: Option<&AnswerCache>,
+        stale_ips: Option<&Arc<[IpAddr]>>,
+        allow_udp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_tcp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+    ) -> Result<Arc<[IpAddr]>> {
+        let query = std::sync::OnceLock::new();
         let finalize = |mut ips: Vec<IpAddr>, ttl: u32, disable_cache: bool| -> Arc<[IpAddr]> {
             dedup_ips(&mut ips);
             let ips: Arc<[IpAddr]> = ips.into();
@@ -1377,7 +1835,7 @@ impl Resolver {
                 && matches!(first.address, ServerAddress::FakeDns)
             {
                 if let Some((ips, _)) = self
-                    .query_server(first, name, &query, v4, v6, fake, &allow_udp, &allow_tcp)
+                    .query_server(first, name, &query, v4, v6, fake, allow_udp, allow_tcp)
                     .await?
                 {
                     return Ok(ips.into());
@@ -1395,8 +1853,6 @@ impl Resolver {
                 groups.push((group.len(), None));
                 for &server in group {
                     let query = &query;
-                    let allow_udp = &allow_udp;
-                    let allow_tcp = &allow_tcp;
                     let is_fakedns = matches!(server.address, ServerAddress::FakeDns);
                     pending.push(async move {
                         let result = self
@@ -1427,9 +1883,9 @@ impl Resolver {
                 }
             }
         } else {
-            for server in order {
+            for &server in order {
                 let Some((ips, ttl)) = self
-                    .query_server(server, name, &query, v4, v6, fake, &allow_udp, &allow_tcp)
+                    .query_server(server, name, &query, v4, v6, fake, allow_udp, allow_tcp)
                     .await?
                 else {
                     if server.final_query {
@@ -1444,7 +1900,7 @@ impl Resolver {
             }
         }
         if let Some(ips) = stale_ips {
-            return Ok(ips);
+            return Ok(Arc::clone(ips));
         }
         bail!("no address from configured DNS servers")
     }
@@ -1501,12 +1957,12 @@ impl Resolver {
             }
             address => {
                 let transport = match address {
-                    ServerAddress::Udp(address) => match allow_udp(*address) {
-                        Some(options) => QueryTransport::Udp(*address, options),
+                    ServerAddress::Udp(upstream) => match allow_udp(upstream.address) {
+                        Some(options) => QueryTransport::Udp(upstream, options),
                         None => return Ok(None),
                     },
-                    ServerAddress::Tcp(address) => match allow_tcp(*address) {
-                        Some(options) => QueryTransport::Tcp(*address, options),
+                    ServerAddress::Tcp(upstream) => match allow_tcp(upstream.address) {
+                        Some(options) => QueryTransport::Tcp(upstream, options),
                         None => return Ok(None),
                     },
                     ServerAddress::Tls(upstream) => QueryTransport::Tls(
@@ -1585,10 +2041,21 @@ impl Resolver {
         for cache in self.cache.iter().flatten() {
             cache.clear();
         }
+        BOOTSTRAP_DNS_CACHE.clear();
         for server in &self.servers {
             match &server.address {
+                ServerAddress::Udp(upstream) => {
+                    upstream.clear_pool();
+                }
+                ServerAddress::Tcp(upstream) => {
+                    upstream.clear_pool();
+                }
                 ServerAddress::Tls(upstream) => {
-                    upstream.pool.lock().unwrap().clear();
+                    upstream
+                        .pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                 }
                 ServerAddress::Https(upstream) => {
                     upstream.generation.fetch_add(1, Ordering::Relaxed);
@@ -1596,19 +2063,31 @@ impl Resolver {
                 }
                 ServerAddress::Quic(upstream) => {
                     upstream.generation.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut guard) = upstream.pool.try_lock()
-                        && let Some(pooled) = guard.take()
-                    {
+                    let stale = upstream
+                        .pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(pooled) = stale {
                         pooled.conn.close(DOQ_NO_ERROR.into(), b"");
                     }
+                    let mut eps = upstream.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+                    eps.0 = None;
+                    eps.1 = None;
                 }
                 ServerAddress::H3(upstream) => {
                     upstream.generation.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut guard) = upstream.pool.try_lock()
-                        && let Some(pooled) = guard.take()
-                    {
+                    let stale = upstream
+                        .pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(pooled) = stale {
                         pooled.conn.close(DOQ_NO_ERROR.into(), b"");
                     }
+                    let mut eps = upstream.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+                    eps.0 = None;
+                    eps.1 = None;
                 }
                 _ => {}
             }
@@ -1616,69 +2095,74 @@ impl Resolver {
     }
 
     /// Fast Rebind handler for network / route / IP changes: flushes DNS cache
-    /// and TCP/TLS/DoH pools immediately, and attempts live QUIC socket rebind
-    /// on pooled DoQ upstreams (closing & evicting on failure).
+    /// and UDP/TCP/TLS/DoH pools immediately, and attempts live QUIC socket rebind
+    /// on pooled DoQ/DoH3 upstreams (closing & evicting on failure).
     pub fn on_network_changed(&self) {
         for cache in self.cache.iter().flatten() {
             cache.clear();
         }
+        BOOTSTRAP_DNS_CACHE.clear();
         for server in &self.servers {
             match &server.address {
+                ServerAddress::Udp(upstream) => {
+                    upstream.clear_pool();
+                }
+                ServerAddress::Tcp(upstream) => {
+                    upstream.clear_pool();
+                }
                 ServerAddress::Tls(upstream) => {
-                    upstream.pool.lock().unwrap().clear();
+                    upstream
+                        .pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                 }
                 ServerAddress::Https(upstream) => {
                     upstream.generation.fetch_add(1, Ordering::Relaxed);
                     *upstream.pool.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 ServerAddress::Quic(upstream) => {
-                    if let Ok(mut guard) = upstream.pool.try_lock() {
+                    let (v4_rebound, v6_rebound) = rebind_quic_endpoints(&upstream.endpoints);
+                    let stale = {
+                        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(pooled) = guard.as_ref() {
-                            let local: SocketAddr = if pooled.peer.is_ipv6() {
-                                (Ipv6Addr::UNSPECIFIED, 0).into()
-                            } else {
-                                (Ipv4Addr::UNSPECIFIED, 0).into()
-                            };
                             let migrated = pooled.conn.close_reason().is_none()
-                                && crate::quic::socket(local)
-                                    .ok()
-                                    .and_then(|sock| pooled.endpoint.rebind(sock).ok())
-                                    .is_some();
+                                && if pooled.peer.is_ipv6() {
+                                    v6_rebound
+                                } else {
+                                    v4_rebound
+                                };
                             if migrated {
                                 continue;
                             }
                         }
                         upstream.generation.fetch_add(1, Ordering::Relaxed);
-                        if let Some(pooled) = guard.take() {
-                            pooled.conn.close(DOQ_NO_ERROR.into(), b"network changed");
-                        }
-                    } else {
-                        upstream.generation.fetch_add(1, Ordering::Relaxed);
+                        guard.take()
+                    };
+                    if let Some(pooled) = stale {
+                        pooled.conn.close(DOQ_NO_ERROR.into(), b"network changed");
                     }
                 }
                 ServerAddress::H3(upstream) => {
-                    if let Ok(mut guard) = upstream.pool.try_lock() {
+                    let (v4_rebound, v6_rebound) = rebind_quic_endpoints(&upstream.endpoints);
+                    let stale = {
+                        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(pooled) = guard.as_ref() {
-                            let local: SocketAddr = if pooled.peer.is_ipv6() {
-                                (Ipv6Addr::UNSPECIFIED, 0).into()
-                            } else {
-                                (Ipv4Addr::UNSPECIFIED, 0).into()
-                            };
                             let migrated = pooled.conn.close_reason().is_none()
-                                && crate::quic::socket(local)
-                                    .ok()
-                                    .and_then(|sock| pooled.endpoint.rebind(sock).ok())
-                                    .is_some();
+                                && if pooled.peer.is_ipv6() {
+                                    v6_rebound
+                                } else {
+                                    v4_rebound
+                                };
                             if migrated {
                                 continue;
                             }
                         }
                         upstream.generation.fetch_add(1, Ordering::Relaxed);
-                        if let Some(pooled) = guard.take() {
-                            pooled.conn.close(DOQ_NO_ERROR.into(), b"network changed");
-                        }
-                    } else {
-                        upstream.generation.fetch_add(1, Ordering::Relaxed);
+                        guard.take()
+                    };
+                    if let Some(pooled) = stale {
+                        pooled.conn.close(DOQ_NO_ERROR.into(), b"network changed");
                     }
                 }
                 _ => {}
@@ -1691,15 +2175,34 @@ impl Resolver {
     fn order(&self, matches: impl Fn(&&Server) -> bool) -> Vec<&Server> {
         let (always, after_match) = self.fallback;
         let mut order = Vec::with_capacity(self.servers.len());
-        let mut fallback = Vec::new();
-        for server in &self.servers {
-            if matches(&server) {
-                order.push(server);
-            } else if always && !server.skip_fallback {
-                fallback.push(server);
+        if !always {
+            for server in &self.servers {
+                if matches(&server) {
+                    order.push(server);
+                }
             }
-        }
-        if always && (after_match || order.is_empty()) {
+        } else if !after_match {
+            for server in &self.servers {
+                if matches(&server) {
+                    order.push(server);
+                }
+            }
+            if order.is_empty() {
+                for server in &self.servers {
+                    if !server.skip_fallback {
+                        order.push(server);
+                    }
+                }
+            }
+        } else {
+            let mut fallback = Vec::new();
+            for server in &self.servers {
+                if matches(&server) {
+                    order.push(server);
+                } else if !server.skip_fallback {
+                    fallback.push(server);
+                }
+            }
             order.extend(fallback);
         }
         if order.is_empty() {
@@ -1715,8 +2218,8 @@ impl Resolver {
 
 #[derive(Clone)]
 enum QueryTransport<'a> {
-    Udp(SocketAddr, crate::address::Options),
-    Tcp(SocketAddr, crate::address::Options),
+    Udp(&'a UdpUpstream, crate::address::Options),
+    Tcp(&'a TcpUpstream, crate::address::Options),
     Tls(&'a TlsUpstream, &'a Arc<ClientConfig>),
     Https(&'a HttpsUpstream, &'a Arc<ClientConfig>),
     Quic(&'a QuicUpstream, &'a quinn::ClientConfig),
@@ -1746,7 +2249,7 @@ async fn resolve_records(
                     options.timeout,
                     resolve(
                         transport,
-                        query.clone(),
+                        query,
                         kind,
                         options.client_subnet,
                         allow_udp,
@@ -1779,17 +2282,19 @@ async fn resolve_records(
 
 async fn resolve(
     transport: QueryTransport<'_>,
-    mut name: Name,
+    query_name: &Name,
     kind: RecordType,
     client_subnet: Option<ClientSubnet>,
     allow_udp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
     allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<(Vec<IpAddr>, u32)> {
     let mut ttl = u32::MAX;
+    let mut cname: Option<Name> = None;
     for _ in 0..8 {
+        let current = cname.as_ref().unwrap_or(query_name);
         let answer = exchange(
             transport.clone(),
-            Query::query(name.clone(), kind),
+            Query::query(current.clone(), kind),
             client_subnet,
             &allow_udp,
             &allow_tcp,
@@ -1797,13 +2302,18 @@ async fn resolve(
         .await?;
         let mut found_alias = false;
         for _ in 0..8 {
+            let current = cname.as_ref().unwrap_or(query_name);
             let mut ips = Vec::new();
             let mut alias = None;
-            for record in answer.answers.iter().filter(|record| record.name == name) {
+            for record in answer
+                .answers
+                .iter()
+                .filter(|record| &record.name == current)
+            {
                 match (kind, &record.data) {
                     (RecordType::A, RData::A(ip)) => ips.push(IpAddr::V4(ip.0)),
                     (RecordType::AAAA, RData::AAAA(ip)) => ips.push(IpAddr::V6(ip.0)),
-                    (_, RData::CNAME(target)) => alias = Some(target.0.clone()),
+                    (_, RData::CNAME(target)) => alias = Some(&target.0),
                     _ => continue,
                 }
                 ttl = ttl.min(record.ttl);
@@ -1812,7 +2322,7 @@ async fn resolve(
                 return Ok((ips, ttl));
             }
             let Some(target) = alias else { break };
-            name = target;
+            cname = Some(target.clone());
             found_alias = true;
         }
         if !found_alias {
@@ -1864,7 +2374,7 @@ impl Drop for H2EvictGuard<'_> {
 async fn send_doh_request(
     sender: h2::client::SendRequest<bytes::Bytes>,
     uri: &http::Uri,
-    bytes: &[u8],
+    bytes: bytes::Bytes,
 ) -> Result<Vec<u8>> {
     let mut sender = sender.ready().await?;
     let request = http::Request::builder()
@@ -1874,14 +2384,21 @@ async fn send_doh_request(
         .header(http::header::ACCEPT, "application/dns-message")
         .body(())?;
     let (response, mut body) = sender.send_request(request, false)?;
-    body.send_data(bytes.to_vec().into(), true)?;
+    body.send_data(bytes, true)?;
     let response = response.await?;
     ensure!(
         response.status().is_success(),
         "DoH upstream returned HTTP error"
     );
+    let cap = response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.min(65535))
+        .unwrap_or(512);
     let mut body = response.into_body();
-    let mut answer = Vec::new();
+    let mut answer = Vec::with_capacity(cap);
     while let Some(chunk) = body.data().await {
         answer.extend_from_slice(&chunk?);
         ensure!(answer.len() <= 65535, "DoH response too large");
@@ -1914,66 +2431,65 @@ async fn doq_stream_exchange(conn: &quinn::Connection, bytes: &[u8]) -> Result<V
     Ok(response)
 }
 
-async fn dial_and_exchange_doq(
+enum DoqDialed {
+    ZeroRtt(quinn::Connection, quinn::ZeroRttAccepted),
+    OneRtt(quinn::Connection),
+}
+
+async fn dial_doq_conn(
     upstream: &QuicUpstream,
     config: &quinn::ClientConfig,
     peer: SocketAddr,
-    bytes: &[u8],
-    query: &Query,
-) -> Result<(quinn::Connection, quinn::Endpoint, Message)> {
-    let local: SocketAddr = match peer {
-        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let udp_socket = crate::quic::socket(local)?;
-    let endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        udp_socket,
-        Arc::new(quinn::TokioRuntime),
-    )?;
+) -> Result<DoqDialed> {
+    let endpoint = get_or_create_quic_endpoint(&upstream.endpoints, peer.is_ipv6())?;
     let connecting = endpoint.connect_with(config.clone(), peer, &upstream.host)?;
-
     match connecting.into_0rtt() {
-        Ok((conn, zero_rtt_accepted)) => match doq_stream_exchange(&conn, bytes).await {
-            Ok(answer) => {
-                let accepted = zero_rtt_accepted.await;
-                #[cfg(test)]
-                if accepted {
-                    upstream.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    upstream.zero_rtt_rejected.fetch_add(1, Ordering::Relaxed);
-                }
-                let _ = accepted;
-                let reply = checked_reply(&answer, 0, query)?;
-                Ok((conn, endpoint, reply))
-            }
-            Err(first_err) => {
-                let accepted = zero_rtt_accepted.await;
-                #[cfg(test)]
-                if accepted {
-                    upstream.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    upstream.zero_rtt_rejected.fetch_add(1, Ordering::Relaxed);
-                }
-                let _ = accepted;
-                if conn.close_reason().is_some() {
-                    return Err(first_err).context("DoQ 0-RTT connection failed");
-                }
-                // 0-RTT was rejected (or stream reset before 1-RTT), but the 1-RTT handshake
-                // succeeded; retry the query once on the established 1-RTT connection.
-                let answer = doq_stream_exchange(&conn, bytes)
-                    .await
-                    .context("DoQ 1-RTT retry after 0-RTT rejection failed")?;
-                let reply = checked_reply(&answer, 0, query)?;
-                Ok((conn, endpoint, reply))
-            }
-        },
+        Ok((conn, zero_rtt_accepted)) => Ok(DoqDialed::ZeroRtt(conn, zero_rtt_accepted)),
         Err(connecting) => {
             let conn = connecting.await.context("DoQ handshake failed")?;
-            let answer = doq_stream_exchange(&conn, bytes).await?;
-            let reply = checked_reply(&answer, 0, query)?;
-            Ok((conn, endpoint, reply))
+            Ok(DoqDialed::OneRtt(conn))
+        }
+    }
+}
+
+async fn exchange_doq_0rtt(
+    upstream: &QuicUpstream,
+    conn: &quinn::Connection,
+    zero_rtt_accepted: quinn::ZeroRttAccepted,
+    bytes: &[u8],
+    query: &Query,
+) -> Result<Message> {
+    let _ = upstream;
+    match doq_stream_exchange(conn, bytes).await {
+        Ok(answer) => {
+            let accepted = zero_rtt_accepted.await;
+            #[cfg(test)]
+            if accepted {
+                upstream.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
+            } else {
+                upstream.zero_rtt_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = accepted;
+            checked_reply(&answer, 0, query)
+        }
+        Err(first_err) => {
+            let accepted = zero_rtt_accepted.await;
+            #[cfg(test)]
+            if accepted {
+                upstream.zero_rtt_accepted.fetch_add(1, Ordering::Relaxed);
+            } else {
+                upstream.zero_rtt_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = accepted;
+            if conn.close_reason().is_some() {
+                return Err(first_err).context("DoQ 0-RTT connection failed");
+            }
+            // 0-RTT was rejected (or stream reset before 1-RTT), but the 1-RTT handshake
+            // succeeded; retry the query once on the established 1-RTT connection.
+            let answer = doq_stream_exchange(conn, bytes)
+                .await
+                .context("DoQ 1-RTT retry after 0-RTT rejection failed")?;
+            checked_reply(&answer, 0, query)
         }
     }
 }
@@ -2001,6 +2517,20 @@ fn interleave_families(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
+fn evict_quic_conn(upstream: &QuicUpstream, conn_id: u64) {
+    let stale = {
+        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|c| c.id == conn_id) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(stale) = stale {
+        stale.conn.close(DOQ_NO_ERROR.into(), b"");
+    }
+}
+
 async fn doq_exchange(
     upstream: &QuicUpstream,
     config: &quinn::ClientConfig,
@@ -2009,22 +2539,31 @@ async fn doq_exchange(
     allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<Message> {
     let current_gen = upstream.generation.load(Ordering::Relaxed);
-    let pooled = {
-        let mut guard = upstream.pool.lock().await;
+    let (candidate, stale) = {
+        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = guard.as_mut()
             && conn.generation == current_gen
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
-            && (upstream.local || allow_udp(conn.peer).is_some())
         {
             conn.last_used = Instant::now();
-            Some((conn.id, conn.conn.clone()))
+            (Some((conn.id, conn.peer, conn.conn.clone())), None)
         } else {
-            if let Some(stale) = guard.take() {
-                stale.conn.close(DOQ_NO_ERROR.into(), b"");
-            }
+            (None, guard.take())
+        }
+    };
+    if let Some(stale) = stale {
+        stale.conn.close(DOQ_NO_ERROR.into(), b"");
+    }
+    let pooled = if let Some((cid, peer, conn)) = candidate {
+        if upstream.local || allow_udp(peer).is_some() {
+            Some((cid, conn))
+        } else {
+            evict_quic_conn(upstream, cid);
             None
         }
+    } else {
+        None
     };
 
     if let Some((tried_id, conn)) = &pooled {
@@ -2033,20 +2572,15 @@ async fn doq_exchange(
         {
             return Ok(reply);
         }
-        let mut guard = upstream.pool.lock().await;
-        if guard.as_ref().is_some_and(|c| c.id == *tried_id)
-            && let Some(stale) = guard.take()
-        {
-            stale.conn.close(DOQ_NO_ERROR.into(), b"");
-        }
+        evict_quic_conn(upstream, *tried_id);
     }
 
     // Serialize dialing so concurrent queries (e.g. A + AAAA) share one QUIC connection.
     let _dial_guard = upstream.dial_lock.lock().await;
 
     let dial_gen = upstream.generation.load(Ordering::Relaxed);
-    let existing = {
-        let mut guard = upstream.pool.lock().await;
+    let (existing_candidate, stale) = {
+        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = guard.as_mut()
             && conn.generation == dial_gen
             && pooled
@@ -2054,16 +2588,25 @@ async fn doq_exchange(
                 .is_none_or(|(tried_id, _)| conn.id != *tried_id)
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
-            && (upstream.local || allow_udp(conn.peer).is_some())
         {
             conn.last_used = Instant::now();
-            Some(conn.conn.clone())
+            (Some((conn.id, conn.peer, conn.conn.clone())), None)
         } else {
-            if let Some(stale) = guard.take() {
-                stale.conn.close(DOQ_NO_ERROR.into(), b"");
-            }
+            (None, guard.take())
+        }
+    };
+    if let Some(stale) = stale {
+        stale.conn.close(DOQ_NO_ERROR.into(), b"");
+    }
+    let existing = if let Some((cid, peer, conn)) = existing_candidate {
+        if upstream.local || allow_udp(peer).is_some() {
+            Some(conn)
+        } else {
+            evict_quic_conn(upstream, cid);
             None
         }
+    } else {
+        None
     };
 
     if let Some(conn) = existing {
@@ -2072,81 +2615,120 @@ async fn doq_exchange(
         return checked_reply(&answer, 0, query);
     }
 
-    // Bootstrap with system DNS so resolving a DoQ domain name never recurses into itself.
-    let addresses: Vec<SocketAddr> = if let Ok(ip) = upstream.host.parse::<IpAddr>() {
-        let addr = SocketAddr::new(ip, upstream.port);
-        if upstream.local || allow_udp(addr).is_some() {
-            vec![addr]
-        } else {
-            Vec::new()
-        }
-    } else {
-        lookup_host((upstream.host.as_str(), upstream.port))
-            .await?
-            .filter(|address| upstream.local || allow_udp(*address).is_some())
-            .collect()
-    };
+    // Bootstrap with cached system DNS (or direct IP parse) so resolving DoQ never recurses.
+    let addresses: Vec<SocketAddr> = bootstrap_resolve(&upstream.host, upstream.port)
+        .await?
+        .into_iter()
+        .filter(|address| upstream.local || allow_udp(*address).is_some())
+        .collect();
     ensure!(!addresses.is_empty(), "DoQ upstream is blocked by routing");
 
     let addresses = interleave_families(addresses);
-    let (peer, conn, endpoint, reply) = if addresses.len() == 1 {
+    if addresses.len() == 1 {
         let peer = addresses[0];
-        let (conn, endpoint, reply) =
-            dial_and_exchange_doq(upstream, config, peer, bytes, query).await?;
-        (peer, conn, endpoint, reply)
-    } else {
-        use futures_util::stream::{FuturesUnordered, StreamExt};
-        let mut attempts = FuturesUnordered::new();
-        for (idx, peer) in addresses.into_iter().take(4).enumerate() {
-            attempts.push(async move {
-                if idx > 0 {
-                    tokio::time::sleep(Duration::from_millis(50 * idx as u64)).await;
-                }
-                dial_and_exchange_doq(upstream, config, peer, bytes, query)
-                    .await
-                    .map(|(conn, endpoint, reply)| (peer, conn, endpoint, reply))
-            });
-        }
-        let mut last_err = None;
-        let mut winner = None;
-        while let Some(res) = attempts.next().await {
-            match res {
-                Ok(ok) => {
-                    winner = Some(ok);
-                    break;
-                }
-                Err(err) => last_err = Some(err),
+        let dialed = dial_doq_conn(upstream, config, peer).await?;
+        let (conn, zero_rtt) = match dialed {
+            DoqDialed::ZeroRtt(conn, z) => (conn, Some(z)),
+            DoqDialed::OneRtt(conn) => (conn, None),
+        };
+        let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
+        if conn.close_reason().is_none() && upstream.generation.load(Ordering::Relaxed) == dial_gen
+        {
+            let prev = {
+                let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
+                guard.replace(PooledQuic {
+                    id: conn_id,
+                    generation: dial_gen,
+                    peer,
+                    conn: conn.clone(),
+                    last_used: Instant::now(),
+                })
+            };
+            if let Some(prev) = prev {
+                prev.conn.close(DOQ_NO_ERROR.into(), b"");
             }
         }
-        match winner {
-            Some(ok) => ok,
-            None => {
-                return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DoQ connection failed")));
+        // Release dial_lock BEFORE running the first DNS query RTT so concurrent queries share `conn`.
+        drop(_dial_guard);
+        let result = match zero_rtt {
+            Some(z) => exchange_doq_0rtt(upstream, &conn, z, bytes, query).await,
+            None => doq_stream_exchange(&conn, bytes)
+                .await
+                .and_then(|answer| checked_reply(&answer, 0, query)),
+        };
+        if result.is_err() {
+            evict_quic_conn(upstream, conn_id);
+        }
+        return result;
+    }
+
+    // Happy Eyeballs across multiple addresses (up to 4).
+    let mut attempts = FuturesUnordered::new();
+    for (idx, peer) in addresses.into_iter().take(4).enumerate() {
+        attempts.push(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(50 * idx as u64)).await;
             }
+            match dial_doq_conn(upstream, config, peer).await? {
+                DoqDialed::OneRtt(conn) => Ok((peer, conn, None)),
+                DoqDialed::ZeroRtt(conn, z) => {
+                    // Verify peer reachability on 0-RTT before declaring Happy Eyeballs winner.
+                    let reply = exchange_doq_0rtt(upstream, &conn, z, bytes, query).await?;
+                    Ok((peer, conn, Some(reply)))
+                }
+            }
+        });
+    }
+    let mut last_err = None;
+    let mut winner = None;
+    while let Some(res) = attempts.next().await {
+        match res {
+            Ok(ok) => {
+                winner = Some(ok);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let (peer, conn, maybe_reply) = match winner {
+        Some(ok) => ok,
+        None => {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DoQ connection failed")));
         }
     };
-
+    let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
     if conn.close_reason().is_none() && upstream.generation.load(Ordering::Relaxed) == dial_gen {
-        let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut guard = upstream.pool.lock().await;
-        if let Some(prev) = guard.replace(PooledQuic {
-            id: conn_id,
-            generation: dial_gen,
-            peer,
-            conn,
-            endpoint,
-            last_used: Instant::now(),
-        }) {
+        let prev = {
+            let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
+            guard.replace(PooledQuic {
+                id: conn_id,
+                generation: dial_gen,
+                peer,
+                conn: conn.clone(),
+                last_used: Instant::now(),
+            })
+        };
+        if let Some(prev) = prev {
             prev.conn.close(DOQ_NO_ERROR.into(), b"");
         }
     }
-    Ok(reply)
+    drop(_dial_guard);
+    if let Some(reply) = maybe_reply {
+        return Ok(reply);
+    }
+    let result = doq_stream_exchange(&conn, bytes)
+        .await
+        .and_then(|answer| checked_reply(&answer, 0, query));
+    if result.is_err() {
+        evict_quic_conn(upstream, conn_id);
+    }
+    result
 }
 
 async fn send_doh3_request(
     sender: &mut h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     uri: &http::Uri,
-    bytes: &[u8],
+    bytes: bytes::Bytes,
 ) -> Result<Vec<u8>> {
     use bytes::Buf;
     let request = http::Request::builder()
@@ -2156,16 +2738,21 @@ async fn send_doh3_request(
         .header(http::header::ACCEPT, "application/dns-message")
         .body(())?;
     let mut stream = sender.send_request(request).await?;
-    stream
-        .send_data(bytes::Bytes::copy_from_slice(bytes))
-        .await?;
+    stream.send_data(bytes).await?;
     stream.finish().await?;
     let response = stream.recv_response().await?;
     ensure!(
         response.status().is_success(),
         "DoH3 upstream returned HTTP error"
     );
-    let mut answer = Vec::new();
+    let cap = response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.min(65535))
+        .unwrap_or(512);
+    let mut answer = Vec::with_capacity(cap);
     while let Some(mut chunk) = stream.recv_data().await? {
         while chunk.has_remaining() {
             let slice = chunk.chunk();
@@ -2181,91 +2768,92 @@ async fn send_doh3_request(
     Ok(answer)
 }
 
-async fn dial_and_exchange_doh3(
+async fn dial_doh3_conn(
     upstream: &H3Upstream,
     config: &quinn::ClientConfig,
     peer: SocketAddr,
-    id: u16,
-    bytes: &[u8],
-    query: &Query,
 ) -> Result<(
     quinn::Connection,
-    quinn::Endpoint,
     h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     AbortOnDrop<()>,
-    Message,
 )> {
-    let local: SocketAddr = match peer {
-        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let udp_socket = crate::quic::socket(local)?;
-    let endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        udp_socket,
-        Arc::new(quinn::TokioRuntime),
-    )?;
+    let endpoint = get_or_create_quic_endpoint(&upstream.endpoints, peer.is_ipv6())?;
     let conn = endpoint
         .connect_with(config.clone(), peer, &upstream.host)?
         .await
         .context("DoH3 QUIC handshake failed")?;
-    let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+    let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
         .context("DoH3 HTTP/3 client setup failed")?;
     let driver_task = AbortOnDrop(tokio::spawn(async move {
         let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
     }));
-    let answer = send_doh3_request(&mut sender, &upstream.uri, bytes).await?;
-    let reply = checked_reply(&answer, id, query)?;
-    Ok((conn, endpoint, sender, driver_task, reply))
+    Ok((conn, sender, driver_task))
+}
+
+fn evict_h3_conn(upstream: &H3Upstream, conn_id: u64) {
+    let stale = {
+        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|c| c.id == conn_id) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(stale) = stale {
+        stale.conn.close(DOQ_NO_ERROR.into(), b"");
+    }
 }
 
 async fn doh3_exchange(
     upstream: &H3Upstream,
     config: &quinn::ClientConfig,
     id: u16,
-    bytes: &[u8],
+    bytes: bytes::Bytes,
     query: &Query,
     allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<Message> {
     let current_gen = upstream.generation.load(Ordering::Relaxed);
-    let pooled = {
-        let mut guard = upstream.pool.lock().await;
+    let (candidate, stale) = {
+        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = guard.as_mut()
             && conn.generation == current_gen
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
-            && (upstream.local || allow_udp(conn.peer).is_some())
         {
             conn.last_used = Instant::now();
-            Some((conn.id, conn.sender.clone()))
+            (Some((conn.id, conn.peer, conn.sender.clone())), None)
         } else {
-            if let Some(stale) = guard.take() {
-                stale.conn.close(DOQ_NO_ERROR.into(), b"");
-            }
+            (None, guard.take())
+        }
+    };
+    if let Some(stale) = stale {
+        stale.conn.close(DOQ_NO_ERROR.into(), b"");
+    }
+    let pooled = if let Some((cid, peer, sender)) = candidate {
+        if upstream.local || allow_udp(peer).is_some() {
+            Some((cid, sender))
+        } else {
+            evict_h3_conn(upstream, cid);
             None
         }
+    } else {
+        None
     };
 
     if let Some((tried_id, mut sender)) = pooled.clone() {
-        if let Ok(answer) = send_doh3_request(&mut sender, &upstream.uri, bytes).await
+        if let Ok(answer) = send_doh3_request(&mut sender, &upstream.uri, bytes.clone()).await
             && let Ok(reply) = checked_reply(&answer, id, query)
         {
             return Ok(reply);
         }
-        let mut guard = upstream.pool.lock().await;
-        if guard.as_ref().is_some_and(|c| c.id == tried_id)
-            && let Some(stale) = guard.take()
-        {
-            stale.conn.close(DOQ_NO_ERROR.into(), b"");
-        }
+        evict_h3_conn(upstream, tried_id);
     }
 
     let _dial_guard = upstream.dial_lock.lock().await;
     let dial_gen = upstream.generation.load(Ordering::Relaxed);
-    let existing = {
-        let mut guard = upstream.pool.lock().await;
+    let (existing_candidate, stale) = {
+        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = guard.as_mut()
             && conn.generation == dial_gen
             && pooled
@@ -2273,16 +2861,25 @@ async fn doh3_exchange(
                 .is_none_or(|(tried_id, _)| conn.id != *tried_id)
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
-            && (upstream.local || allow_udp(conn.peer).is_some())
         {
             conn.last_used = Instant::now();
-            Some(conn.sender.clone())
+            (Some((conn.id, conn.peer, conn.sender.clone())), None)
         } else {
-            if let Some(stale) = guard.take() {
-                stale.conn.close(DOQ_NO_ERROR.into(), b"");
-            }
+            (None, guard.take())
+        }
+    };
+    if let Some(stale) = stale {
+        stale.conn.close(DOQ_NO_ERROR.into(), b"");
+    }
+    let existing = if let Some((cid, peer, sender)) = existing_candidate {
+        if upstream.local || allow_udp(peer).is_some() {
+            Some(sender)
+        } else {
+            evict_h3_conn(upstream, cid);
             None
         }
+    } else {
+        None
     };
 
     if let Some(mut sender) = existing {
@@ -2291,40 +2888,28 @@ async fn doh3_exchange(
         return checked_reply(&answer, id, query);
     }
 
-    let addresses: Vec<SocketAddr> = if let Ok(ip) = upstream.host.parse::<IpAddr>() {
-        let addr = SocketAddr::new(ip, upstream.port);
-        if upstream.local || allow_udp(addr).is_some() {
-            vec![addr]
-        } else {
-            Vec::new()
-        }
-    } else {
-        lookup_host((upstream.host.as_str(), upstream.port))
-            .await?
-            .filter(|address| upstream.local || allow_udp(*address).is_some())
-            .collect()
-    };
+    let addresses: Vec<SocketAddr> = bootstrap_resolve(&upstream.host, upstream.port)
+        .await?
+        .into_iter()
+        .filter(|address| upstream.local || allow_udp(*address).is_some())
+        .collect();
     ensure!(!addresses.is_empty(), "DoH3 upstream is blocked by routing");
 
     let addresses = interleave_families(addresses);
-    let (peer, conn, endpoint, sender, driver, reply) = if addresses.len() == 1 {
+    let (peer, conn, mut sender, driver) = if addresses.len() == 1 {
         let peer = addresses[0];
-        let (conn, endpoint, sender, driver, reply) =
-            dial_and_exchange_doh3(upstream, config, peer, id, bytes, query).await?;
-        (peer, conn, endpoint, sender, driver, reply)
+        let (conn, sender, driver) = dial_doh3_conn(upstream, config, peer).await?;
+        (peer, conn, sender, driver)
     } else {
-        use futures_util::stream::{FuturesUnordered, StreamExt};
         let mut attempts = FuturesUnordered::new();
         for (idx, peer) in addresses.into_iter().take(4).enumerate() {
             attempts.push(async move {
                 if idx > 0 {
                     tokio::time::sleep(Duration::from_millis(50 * idx as u64)).await;
                 }
-                dial_and_exchange_doh3(upstream, config, peer, id, bytes, query)
+                dial_doh3_conn(upstream, config, peer)
                     .await
-                    .map(|(conn, endpoint, sender, driver, reply)| {
-                        (peer, conn, endpoint, sender, driver, reply)
-                    })
+                    .map(|(conn, sender, driver)| (peer, conn, sender, driver))
             });
         }
         let mut last_err = None;
@@ -2346,23 +2931,37 @@ async fn doh3_exchange(
         }
     };
 
+    let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
+    let mut local_driver = None;
     if conn.close_reason().is_none() && upstream.generation.load(Ordering::Relaxed) == dial_gen {
-        let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut guard = upstream.pool.lock().await;
-        if let Some(prev) = guard.replace(PooledH3 {
-            id: conn_id,
-            generation: dial_gen,
-            peer,
-            conn,
-            endpoint,
-            sender,
-            _driver: driver,
-            last_used: Instant::now(),
-        }) {
+        let prev = {
+            let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
+            guard.replace(PooledH3 {
+                id: conn_id,
+                generation: dial_gen,
+                peer,
+                conn,
+                sender: sender.clone(),
+                _driver: driver,
+                last_used: Instant::now(),
+            })
+        };
+        if let Some(prev) = prev {
             prev.conn.close(DOQ_NO_ERROR.into(), b"");
         }
+    } else {
+        local_driver = Some(driver);
     }
-    Ok(reply)
+    // Release dial_lock BEFORE the first DNS query RTT so concurrent queries share this H3 conn.
+    drop(_dial_guard);
+    let result = send_doh3_request(&mut sender, &upstream.uri, bytes)
+        .await
+        .and_then(|answer| checked_reply(&answer, id, query));
+    if result.is_err() {
+        evict_h3_conn(upstream, conn_id);
+    }
+    drop(local_driver);
+    result
 }
 
 async fn exchange(
@@ -2383,22 +2982,44 @@ async fn exchange(
     };
     let mut message = Message::new(id, MessageType::Query, OpCode::Query);
     message.metadata.recursion_desired = true;
-    message.add_query(query.clone());
+    message.add_query(query);
     if let Some(subnet) = client_subnet {
         let mut edns = Edns::new();
         edns.set_max_payload(1232);
         edns.options_mut().insert(EdnsOption::Subnet(subnet));
         message.set_edns(edns);
     }
-    let bytes = message.to_vec()?;
+    let bytes = bytes::Bytes::from(message.to_vec()?);
+    let query = message.queries.swap_remove(0);
+    drop(message);
     let reply = match transport {
-        QueryTransport::Udp(address, options) => {
-            udp_exchange(address, &options, &bytes, id, &query, allow_tcp).await?
+        QueryTransport::Udp(upstream, options) => {
+            udp_exchange_with_pool(
+                Some(upstream),
+                upstream.address,
+                &options,
+                &bytes,
+                id,
+                &query,
+                allow_tcp,
+            )
+            .await?
         }
-        QueryTransport::Tcp(address, options) => {
-            let mut socket =
-                crate::nodelay(crate::address::connect_tcp_with(address, &options).await?)?;
-            checked_reply(&tcp_exchange(&mut socket, &bytes).await?, id, &query)?
+        QueryTransport::Tcp(upstream, options) => {
+            if let Some(mut stream) = upstream.take_pooled(&options)
+                && let Ok(raw) = tcp_exchange(&mut stream, &bytes).await
+                && let Ok(reply) = checked_reply(&raw, id, &query)
+            {
+                upstream.put_pooled(options, stream);
+                reply
+            } else {
+                let mut socket = crate::nodelay(
+                    crate::address::connect_tcp_with(upstream.address, &options).await?,
+                )?;
+                let reply = checked_reply(&tcp_exchange(&mut socket, &bytes).await?, id, &query)?;
+                upstream.put_pooled(options, socket);
+                reply
+            }
         }
         QueryTransport::Tls(upstream, tls) => {
             if let Some((peer, options, mut stream)) = upstream.take_pooled(&allow_tcp)
@@ -2408,10 +3029,11 @@ async fn exchange(
                 upstream.put_pooled(peer, options, stream);
                 reply
             } else {
-                // Bootstrap with system DNS so resolving the DoT name never recurses into itself.
+                // Bootstrap with cached system DNS (or direct IP parse) so resolving DoT never recurses.
                 let targets: Vec<(SocketAddr, crate::address::Options)> =
-                    lookup_host((upstream.host.as_str(), upstream.port))
+                    bootstrap_resolve(&upstream.host, upstream.port)
                         .await?
+                        .into_iter()
                         .filter_map(|address| allow_tcp(address).map(|opts| (address, opts)))
                         .collect();
                 ensure!(!targets.is_empty(), "DoT upstream is blocked by routing");
@@ -2435,24 +3057,41 @@ async fn exchange(
         }
         QueryTransport::Https(upstream, tls) => {
             let current_gen = upstream.generation.load(Ordering::Relaxed);
-            let pooled = {
+            let candidate = {
                 let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(conn) = guard.as_mut()
                     && conn.generation == current_gen
                     && conn.last_used.elapsed() < POOL_IDLE_TTL
-                    && allow_tcp(conn.peer).as_ref() == Some(&conn.options)
                 {
                     conn.last_used = Instant::now();
-                    Some((conn.id, conn.sender.clone()))
+                    Some((
+                        conn.id,
+                        conn.peer,
+                        conn.options.clone(),
+                        conn.sender.clone(),
+                    ))
                 } else {
                     *guard = None;
                     None
                 }
             };
+            let pooled = if let Some((cid, peer, opts, sender)) = candidate {
+                if allow_tcp(peer).as_ref() == Some(&opts) {
+                    Some((cid, sender))
+                } else {
+                    let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|c| c.id == cid) {
+                        *guard = None;
+                    }
+                    None
+                }
+            } else {
+                None
+            };
             let pooled_reply = if let Some((tried_id, sender)) = &pooled {
                 // Evict the pooled connection if the request fails or is cancelled by timeout.
                 let mut evict = H2EvictGuard::new(upstream, *tried_id);
-                let result = send_doh_request(sender.clone(), &upstream.uri, &bytes)
+                let result = send_doh_request(sender.clone(), &upstream.uri, bytes.clone())
                     .await
                     .and_then(|answer| checked_reply(&answer, id, &query));
                 match result {
@@ -2471,28 +3110,51 @@ async fn exchange(
             if let Some(reply) = pooled_reply {
                 reply
             } else {
-                let existing = {
+                // Serialize cold dials so concurrent queries (e.g. A + AAAA) share one H2 connection.
+                let _dial_guard = upstream.dial_lock.lock().await;
+                let dial_gen = upstream.generation.load(Ordering::Relaxed);
+                let existing_candidate = {
                     let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
-                    let dial_gen = upstream.generation.load(Ordering::Relaxed);
                     if let Some(conn) = guard.as_mut()
                         && conn.generation == dial_gen
+                        && pooled
+                            .as_ref()
+                            .is_none_or(|(tried_id, _)| conn.id != *tried_id)
                         && conn.last_used.elapsed() < POOL_IDLE_TTL
-                        && allow_tcp(conn.peer).as_ref() == Some(&conn.options)
                     {
                         conn.last_used = Instant::now();
-                        Some((conn.id, conn.sender.clone()))
+                        Some((
+                            conn.id,
+                            conn.peer,
+                            conn.options.clone(),
+                            conn.sender.clone(),
+                        ))
                     } else {
                         None
                     }
                 };
+                let existing = if let Some((cid, peer, opts, sender)) = existing_candidate {
+                    if allow_tcp(peer).as_ref() == Some(&opts) {
+                        Some((cid, sender))
+                    } else {
+                        let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.as_ref().is_some_and(|c| c.id == cid) {
+                            *guard = None;
+                        }
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut local_driver = None;
                 let (conn_id, sender) = if let Some(existing) = existing {
                     existing
                 } else {
-                    let dial_gen = upstream.generation.load(Ordering::Relaxed);
-                    // Dial outside the pool mutex so slow upstreams cannot stall concurrent queries.
+                    // Bootstrap with cached system DNS (or direct IP parse) outside the pool mutex.
                     let targets: Vec<(SocketAddr, crate::address::Options)> =
-                        lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
+                        bootstrap_resolve(&upstream.tls.host, upstream.tls.port)
                             .await?
+                            .into_iter()
                             .filter_map(|address| allow_tcp(address).map(|opts| (address, opts)))
                             .collect();
                     ensure!(!targets.is_empty(), "DoH upstream is blocked by routing");
@@ -2512,34 +3174,32 @@ async fn exchange(
                     let mut builder = h2::client::Builder::new();
                     builder.enable_push(false).max_send_buffer_size(64 * 1024);
                     let (sender, connection) = builder.handshake::<_, bytes::Bytes>(stream).await?;
+                    let driver = AbortOnDrop(tokio::spawn(connection));
                     let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
                     let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(existing) = guard.as_mut()
-                        && existing.generation == dial_gen
-                        && allow_tcp(existing.peer).as_ref() == Some(&existing.options)
-                    {
-                        existing.last_used = Instant::now();
-                        (existing.id, existing.sender.clone())
-                    } else if upstream.generation.load(Ordering::Relaxed) == dial_gen {
+                    if upstream.generation.load(Ordering::Relaxed) == dial_gen {
                         *guard = Some(PooledH2 {
                             id: conn_id,
                             generation: dial_gen,
                             peer,
                             options,
                             sender: sender.clone(),
-                            _driver: AbortOnDrop(tokio::spawn(connection)),
+                            _driver: driver,
                             last_used: Instant::now(),
                         });
-                        (conn_id, sender)
                     } else {
-                        tokio::spawn(connection);
-                        (conn_id, sender)
+                        // Keep guarded driver alive for this single request; abort on completion/drop.
+                        local_driver = Some(driver);
                     }
+                    (conn_id, sender)
                 };
+                // Drop dial_lock BEFORE sending the DNS query so concurrent A/AAAA share this H2 conn.
+                drop(_dial_guard);
                 let mut evict = H2EvictGuard::new(upstream, conn_id);
-                let answer = send_doh_request(sender, &upstream.uri, &bytes).await?;
+                let answer = send_doh_request(sender, &upstream.uri, bytes).await?;
                 let reply = checked_reply(&answer, id, &query)?;
                 evict.disarm();
+                drop(local_driver);
                 reply
             }
         }
@@ -2547,7 +3207,7 @@ async fn exchange(
             doq_exchange(upstream, config, &bytes, &query, &allow_udp).await?
         }
         QueryTransport::H3(upstream, config) => {
-            doh3_exchange(upstream, config, id, &bytes, &query, &allow_udp).await?
+            doh3_exchange(upstream, config, id, bytes, &query, &allow_udp).await?
         }
     };
     ensure!(
@@ -2576,6 +3236,37 @@ fn is_local_name(name: &str) -> bool {
         })
 }
 
+/// Short-lived cache for bootstrapping DoT/DoH/DoQ/DoH3 upstream hostnames.
+static BOOTSTRAP_DNS_CACHE: std::sync::LazyLock<SystemCache> =
+    std::sync::LazyLock::new(SystemCache::default);
+
+async fn bootstrap_resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if let Some(ips) = BOOTSTRAP_DNS_CACHE.get(host) {
+        if !ips.is_empty() {
+            return Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect());
+        }
+        bail!("bootstrap DNS lookup failed for {host}");
+    }
+    match system_lookup(host, port, QUERY_TIMEOUT).await {
+        Ok(addrs) if !addrs.is_empty() => {
+            let ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
+            BOOTSTRAP_DNS_CACHE.insert(host, Some(&ips));
+            Ok(addrs)
+        }
+        Ok(_) => {
+            BOOTSTRAP_DNS_CACHE.insert(host, None);
+            bail!("bootstrap DNS returned no addresses for {host}");
+        }
+        Err(err) => {
+            BOOTSTRAP_DNS_CACHE.insert(host, None);
+            Err(err)
+        }
+    }
+}
+
 /// System (getaddrinfo) lookup bounded in time and in concurrent blocking threads.
 async fn system_lookup(host: &str, port: u16, limit: Duration) -> Result<Vec<SocketAddr>> {
     timeout(limit, async {
@@ -2585,14 +3276,10 @@ async fn system_lookup(host: &str, port: u16, limit: Duration) -> Result<Vec<Soc
     .await?
 }
 
-async fn udp_exchange(
+async fn bind_connected_udp(
     address: SocketAddr,
     options: &crate::address::Options,
-    bytes: &[u8],
-    id: u16,
-    query: &Query,
-    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
-) -> Result<Message> {
+) -> Result<tokio::net::UdpSocket> {
     let bind: SocketAddr = match options.bind {
         Some(source) if source.is_ipv4() != address.is_ipv4() => {
             bail!("UDP DNS destination does not match sendThrough address family");
@@ -2603,7 +3290,43 @@ async fn udp_exchange(
     };
     let socket = crate::address::bind_udp_with(bind, options.mark, &options.device).await?;
     socket.connect(address).await?;
-    socket.send(bytes).await?;
+    Ok(socket)
+}
+
+#[cfg(test)]
+async fn udp_exchange(
+    address: SocketAddr,
+    options: &crate::address::Options,
+    bytes: &[u8],
+    id: u16,
+    query: &Query,
+    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
+) -> Result<Message> {
+    udp_exchange_with_pool(None, address, options, bytes, id, query, allow_tcp).await
+}
+
+async fn udp_exchange_with_pool(
+    upstream: Option<&UdpUpstream>,
+    address: SocketAddr,
+    options: &crate::address::Options,
+    bytes: &[u8],
+    id: u16,
+    query: &Query,
+    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
+) -> Result<Message> {
+    let (mut socket, mut uses) = match upstream.and_then(|u| u.take_pooled(options)) {
+        Some(pooled) => pooled,
+        None => (bind_connected_udp(address, options).await?, 0),
+    };
+    if let Err(err) = socket.send(bytes).await {
+        if uses > 0 {
+            socket = bind_connected_udp(address, options).await?;
+            uses = 0;
+            socket.send(bytes).await?;
+        } else {
+            return Err(err.into());
+        }
+    }
     let mut buffer = [0u8; 4096];
     // The socket is connected, but datagrams with a wrong id/question (spoof attempts
     // or late replies) are ignored; the caller's timeout bounds the wait.
@@ -2614,8 +3337,15 @@ async fn udp_exchange(
         }
     };
     if !reply.metadata.truncation {
+        if let Some(upstream) = upstream {
+            let next_uses = uses.saturating_add(1);
+            if next_uses < UDP_SOCKET_MAX_USES {
+                upstream.put_pooled(options.clone(), socket, next_uses);
+            }
+        }
         return Ok(reply);
     }
+    drop(socket);
     let tcp_options = allow_tcp(address).context("DNS TCP fallback is blocked by routing")?;
     let mut stream =
         crate::nodelay(crate::address::connect_tcp_with(address, &tcp_options).await?)?;
@@ -2674,12 +3404,189 @@ fn rcode_from_u16(code: u16) -> ResponseCode {
     }
 }
 
+#[inline]
+fn rcode_u8(code: u16) -> u8 {
+    match code {
+        0..=5 => code as u8,
+        _ => 2,
+    }
+}
+
+struct FastIpQuery {
+    id: u16,
+    rd: bool,
+    qtype: u16,
+    q_end: usize,
+    name_buf: [u8; 256],
+    name_len: usize,
+}
+
+fn parse_fast_ip_query(raw: &[u8]) -> Option<FastIpQuery> {
+    if raw.len() < 17 {
+        return None;
+    }
+    // Standard query: QR == 0, OPCODE == 0, TC == 0.
+    if (raw[2] & 0xFA) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([raw[4], raw[5]]);
+    let ancount = u16::from_be_bytes([raw[6], raw[7]]);
+    let nscount = u16::from_be_bytes([raw[8], raw[9]]);
+    let arcount = u16::from_be_bytes([raw[10], raw[11]]);
+    if qdcount != 1 || ancount != 0 || nscount != 0 || arcount > 1 {
+        return None;
+    }
+
+    let mut pos = 12usize;
+    let mut name_buf = [0u8; 256];
+    let mut name_len = 0usize;
+
+    loop {
+        let label_len = usize::from(*raw.get(pos)?);
+        pos += 1;
+        if label_len == 0 {
+            break;
+        }
+        // Reject compression pointers (>= 0xC0) or reserved label types (> 63).
+        if label_len > 63 {
+            return None;
+        }
+        let label = raw.get(pos..pos + label_len)?;
+        if label.iter().any(|&b| b == b'.' || b < 0x21 || b > 0x7E) {
+            return None;
+        }
+        if name_len > 0 {
+            if name_len >= name_buf.len() {
+                return None;
+            }
+            name_buf[name_len] = b'.';
+            name_len += 1;
+        }
+        if name_len + label_len > name_buf.len() {
+            return None;
+        }
+        name_buf[name_len..name_len + label_len].copy_from_slice(label);
+        name_len += label_len;
+        pos += label_len;
+    }
+
+    if name_len == 0 || pos + 4 > raw.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
+    let qclass = u16::from_be_bytes([raw[pos + 2], raw[pos + 3]]);
+    if qclass != 1 || (qtype != 1 && qtype != 28) {
+        return None;
+    }
+    let q_end = pos + 4;
+
+    if arcount == 0 {
+        if q_end != raw.len() {
+            return None;
+        }
+    } else {
+        // Validate standard EDNS0 OPT record (root name 0x00, type 41).
+        if q_end + 11 > raw.len()
+            || raw[q_end] != 0
+            || u16::from_be_bytes([raw[q_end + 1], raw[q_end + 2]]) != 41
+        {
+            return None;
+        }
+        let rdlen = usize::from(u16::from_be_bytes([raw[q_end + 9], raw[q_end + 10]]));
+        if q_end + 11 + rdlen != raw.len() {
+            return None;
+        }
+    }
+
+    Some(FastIpQuery {
+        id: u16::from_be_bytes([raw[0], raw[1]]),
+        rd: (raw[2] & 0x01) != 0,
+        qtype,
+        q_end,
+        name_buf,
+        name_len,
+    })
+}
+
 /// Handles a single raw DNS wire query for Xray's `dns` outbound (`protocol: "dns"`).
 pub async fn handle_dns_packet(
     raw: &[u8],
     outbound: &crate::egress::DnsOutbound,
     resolver: Option<&Arc<Resolver>>,
 ) -> Result<Option<Vec<u8>>> {
+    if let Some(fq) = parse_fast_ip_query(raw)
+        && !outbound.blocks_type(fq.qtype)
+    {
+        let domain = std::str::from_utf8(&fq.name_buf[..fq.name_len])
+            .expect("fast DNS QNAME parser validates ASCII bytes");
+        let ipv4_only = fq.qtype == 1;
+        let mut rcode: u8 = 0;
+        let resolved: Arc<[IpAddr]> = if let Some(resolver) = resolver {
+            match resolver
+                .lookup_shared(
+                    domain,
+                    ipv4_only,
+                    true,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default()),
+                )
+                .await
+            {
+                Ok(ips) => ips,
+                Err(error) => {
+                    if let Some(DnsRcode(code)) = error.downcast_ref::<DnsRcode>() {
+                        rcode = rcode_u8(*code);
+                    }
+                    Arc::from([])
+                }
+            }
+        } else {
+            system_lookup(domain, 53, Duration::from_secs(4))
+                .await
+                .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect())
+                .unwrap_or_else(|_| Arc::from([]))
+        };
+        let rr_size = if fq.qtype == 1 { 16 } else { 28 };
+        let matched_count = resolved
+            .iter()
+            .filter(|ip| matches!((fq.qtype, ip), (1, IpAddr::V4(_)) | (28, IpAddr::V6(_))))
+            .count()
+            .min(usize::from(u16::MAX));
+        let mut out = Vec::with_capacity(fq.q_end + matched_count * rr_size);
+        out.extend_from_slice(&fq.id.to_be_bytes());
+        out.push(0x80 | if fq.rd { 0x01 } else { 0x00 });
+        out.push(0x80 | (rcode & 0x0F));
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(matched_count as u16).to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&raw[12..fq.q_end]);
+        let mut written = 0usize;
+        for &ip in resolved.iter() {
+            if written >= matched_count {
+                break;
+            }
+            match (fq.qtype, ip) {
+                (1, IpAddr::V4(v4)) => {
+                    out.extend_from_slice(&[
+                        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+                    ]);
+                    out.extend_from_slice(&v4.octets());
+                    written += 1;
+                }
+                (28, IpAddr::V6(v6)) => {
+                    out.extend_from_slice(&[
+                        0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x10,
+                    ]);
+                    out.extend_from_slice(&v6.octets());
+                    written += 1;
+                }
+                _ => {}
+            }
+        }
+        return Ok(Some(out));
+    }
+
     let request = Message::from_vec(raw)?;
     let Some(query) = request.queries.first().cloned() else {
         return Ok(None);
@@ -2716,10 +3623,9 @@ pub async fn handle_dns_packet(
                     let sock = crate::address::bind_udp(bind).await?;
                     sock.connect(addr).await?;
                     sock.send(raw).await?;
-                    let mut buf = vec![0u8; 4096];
+                    let mut buf = [0u8; 4096];
                     let n = timeout(Duration::from_secs(3), sock.recv(&mut buf)).await??;
-                    buf.truncate(n);
-                    return Ok(Some(buf));
+                    return Ok(Some(buf[..n].to_vec()));
                 }
                 let mut resp =
                     Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
@@ -3037,8 +3943,8 @@ mod order_tests {
         resolver
             .order(|server| server.domains.matches(name))
             .iter()
-            .map(|server| match server.address {
-                ServerAddress::Udp(address) => address.port(),
+            .map(|server| match &server.address {
+                ServerAddress::Udp(upstream) => upstream.address.port(),
                 _ => 0,
             })
             .collect()
@@ -4664,20 +5570,20 @@ mod audit_fix_tests {
             ]
         }))?;
         assert!(matches!(
-            resolver.servers[0].address,
-            ServerAddress::Udp(addr) if addr == "1.1.1.1:53".parse::<SocketAddr>().unwrap()
+            &resolver.servers[0].address,
+            ServerAddress::Udp(upstream) if upstream.address == "1.1.1.1:53".parse::<SocketAddr>().unwrap()
         ));
         assert!(matches!(
-            resolver.servers[1].address,
-            ServerAddress::Udp(addr) if addr == "8.8.8.8:53".parse::<SocketAddr>().unwrap()
+            &resolver.servers[1].address,
+            ServerAddress::Udp(upstream) if upstream.address == "8.8.8.8:53".parse::<SocketAddr>().unwrap()
         ));
         assert!(matches!(
-            resolver.servers[2].address,
-            ServerAddress::Udp(addr) if addr == "9.9.9.9:5353".parse::<SocketAddr>().unwrap()
+            &resolver.servers[2].address,
+            ServerAddress::Udp(upstream) if upstream.address == "9.9.9.9:5353".parse::<SocketAddr>().unwrap()
         ));
         assert!(matches!(
-            resolver.servers[3].address,
-            ServerAddress::Udp(addr) if addr == "1.0.0.1:5300".parse::<SocketAddr>().unwrap()
+            &resolver.servers[3].address,
+            ServerAddress::Udp(upstream) if upstream.address == "1.0.0.1:5300".parse::<SocketAddr>().unwrap()
         ));
         Ok(())
     }
