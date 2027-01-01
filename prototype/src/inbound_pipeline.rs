@@ -245,10 +245,34 @@ pub async fn read_finalmask_proxy_header(
     );
     let source = timeout(CONNECT_TIMEOUT, async {
         let mut parser = HeaderParser::new();
-        let mut byte = [0u8; 1];
+        let mut buf = [0u8; 536];
+        let mut fed = 0usize;
         while !parser.is_done() {
-            socket.read_exact(&mut byte).await?;
-            let _ = parser.feed(&byte)?;
+            let n = socket.peek(&mut buf).await?;
+            if n == 0 {
+                return Err(anyhow::anyhow!(std::io::Error::from(
+                    std::io::ErrorKind::UnexpectedEof
+                )));
+            }
+            if n > fed {
+                let slice = &buf[fed..n];
+                let rest = parser.feed(slice)?;
+                fed += slice.len() - rest.len();
+                if parser.is_done() {
+                    socket.read_exact(&mut buf[..fed]).await?;
+                    break;
+                }
+                if fed == buf.len() {
+                    socket.read_exact(&mut buf[..fed]).await?;
+                    fed = 0;
+                }
+            } else {
+                socket.read_exact(&mut buf[..fed]).await?;
+                fed = 0;
+                let mut byte = [0u8; 1];
+                socket.read_exact(&mut byte).await?;
+                let _ = parser.feed(&byte)?;
+            }
         }
         Ok::<_, anyhow::Error>(parser.source())
     })
@@ -266,6 +290,9 @@ pub fn log_inbound_event(
     level: Level,
     detail: &str,
 ) {
+    if !crate::log::enabled_for(tag, level) {
+        return;
+    }
     log::emit_inbound(
         tag,
         level,

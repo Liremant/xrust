@@ -1,8 +1,12 @@
 //! `limitFallbackUpload` / `limitFallbackDownload`: the throttle REALITY puts on
 //! connections it forwards to its target (XTLS/REALITY `RatelimitedConn`).
 
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::task::Poll;
+
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -34,28 +38,63 @@ pub async fn copy(
     to: &mut (impl AsyncWrite + Unpin),
     limit: Limit,
 ) -> std::io::Result<()> {
+    // io.Copy's buffer size, which is what upstream charges the bucket in.
+    const CHUNK: usize = 32 * 1024;
     let rate = limit.bytes_per_sec as f64;
     let capacity = limit.burst_bytes_per_sec.max(limit.bytes_per_sec) as f64;
     let (mut free, mut tokens, mut filled) = (limit.after_bytes as i64, capacity, Instant::now());
-    // io.Copy's buffer size, which is what upstream charges the bucket in.
-    let mut buffer = vec![0; 32 * 1024];
     loop {
-        let size = from.read(&mut buffer).await?;
+        // Acquire a pooled buffer only when data is actually ready, releasing it on Pending
+        // and before throttle sleeps so stalled probe floods hold 0 B of idle buffer RAM.
+        let (buffer, size) = poll_fn(|cx| {
+            let mut buffer = crate::half_close::take_buffer();
+            let mut read_buf = ReadBuf::new(&mut buffer[..CHUNK]);
+            match Pin::new(&mut *from).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let size = read_buf.filled().len();
+                    if size == 0 {
+                        crate::half_close::give_buffer(buffer);
+                        Poll::Ready(Ok((Vec::new(), 0)))
+                    } else {
+                        Poll::Ready(Ok((buffer, size)))
+                    }
+                }
+                Poll::Ready(Err(err)) => {
+                    crate::half_close::give_buffer(buffer);
+                    Poll::Ready(Err(err))
+                }
+                Poll::Pending => {
+                    crate::half_close::give_buffer(buffer);
+                    Poll::Pending
+                }
+            }
+        })
+        .await?;
         if size == 0 {
             return to.shutdown().await;
         }
-        if free > 0 {
+        let sleep_dur = if free > 0 {
             // As upstream, the read that crosses the boundary is free as a whole.
             free -= size as i64;
+            Duration::ZERO
         } else if rate != 0.0 {
             let now = Instant::now();
             tokens = capacity.min(tokens + (now - filled).as_secs_f64() * rate) - size as f64;
             filled = now;
             if tokens < 0.0 {
-                tokio::time::sleep(Duration::from_secs_f64(-tokens / rate)).await;
+                Duration::from_secs_f64(-tokens / rate)
+            } else {
+                Duration::ZERO
             }
+        } else {
+            Duration::ZERO
+        };
+        let write_res = to.write_all(&buffer[..size]).await;
+        crate::half_close::give_buffer(buffer);
+        write_res?;
+        if !sleep_dur.is_zero() {
+            tokio::time::sleep(sleep_dur).await;
         }
-        to.write_all(&buffer[..size]).await?;
     }
 }
 

@@ -4,14 +4,16 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use bytes::{Buf, Bytes};
-use futures_util::FutureExt;
 use h2::client::SendRequest;
 use h2::{RecvStream, SendStream};
 use http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HOST, TRANSFER_ENCODING};
@@ -72,23 +74,31 @@ pub struct Connections {
 #[derive(Default)]
 struct Connection {
     /// Empty while dialling; streams that picked this connection wait on it.
-    h2: OnceCell<(SendRequest<Bytes>, Arc<Received>)>,
-    /// Streams open or about to be. Changed only under `Connections::open`.
+    h2: OnceCell<(SendRequest<Bytes>, Arc<Received>, Arc<AtomicBool>)>,
+    /// Streams open or about to be. Incremented only under `Connections::open`;
+    /// decremented lock-free via CAS while `> 1`, and under `Connections::open`
+    /// on the `1 -> 0` transition.
     streams: AtomicUsize,
 }
 
 impl Connection {
     fn limit(&self) -> usize {
-        self.h2.get().map_or(H2_INITIAL_STREAMS, |(sender, _)| {
+        self.h2.get().map_or(H2_INITIAL_STREAMS, |(sender, _, _)| {
             sender.current_max_send_streams()
         })
     }
 
-    /// False once the connection has failed or the server has sent GOAWAY.
+    /// False once the H2 driver has exited/errored or a request saw a dead link.
     fn alive(&self) -> bool {
-        self.h2.get().is_none_or(|(sender, _)| {
-            !matches!(sender.clone().ready().now_or_never(), Some(Err(_)))
-        })
+        self.h2
+            .get()
+            .is_none_or(|(_, _, alive)| alive.load(Acquire))
+    }
+
+    fn mark_dead(&self) {
+        if let Some((_, _, alive)) = self.h2.get() {
+            alive.store(false, Release);
+        }
     }
 }
 
@@ -100,15 +110,28 @@ pub struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        // Lock-free fast path when other streams remain active on this connection.
+        let mut cur = self.on.streams.load(Relaxed);
+        while cur > 1 {
+            match self
+                .on
+                .streams
+                .compare_exchange_weak(cur, cur - 1, AcqRel, Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+        // Slow path: serialize the 1 -> 0 transition with `Connections::reserve`.
         let mut open = self.all.open.lock().unwrap();
-        if self.on.streams.fetch_sub(1, Relaxed) != 1 {
+        if self.on.streams.fetch_sub(1, AcqRel) != 1 {
             return;
         }
         // One idle connection stays as a spare; closing it too would redial
         // each time the load crosses a connection's limit.
         let spare = open
             .iter()
-            .any(|other| !Arc::ptr_eq(other, &self.on) && other.streams.load(Relaxed) == 0);
+            .any(|other| !Arc::ptr_eq(other, &self.on) && other.streams.load(Acquire) == 0);
         if spare || !self.on.h2.initialized() {
             // Dropping its last sender closes the connection.
             open.retain(|other| !Arc::ptr_eq(other, &self.on));
@@ -117,7 +140,7 @@ impl Drop for Slot {
 }
 
 impl Connections {
-    async fn connect(&self) -> Result<(SendRequest<Bytes>, Arc<Received>)> {
+    async fn connect(&self) -> Result<(SendRequest<Bytes>, Arc<Received>, Arc<AtomicBool>)> {
         crate::transport::connect_h2_with_budget(
             (self.dial)().await?,
             self.keep_alive,
@@ -133,7 +156,7 @@ impl Connections {
         open.retain(|connection| connection.alive());
         let free = open
             .iter()
-            .find(|connection| connection.streams.load(Relaxed) < connection.limit());
+            .find(|connection| connection.streams.load(Acquire) < connection.limit());
         let on = match free {
             Some(connection) => connection.clone(),
             None => {
@@ -142,7 +165,7 @@ impl Connections {
                 connection
             }
         };
-        on.streams.fetch_add(1, Relaxed);
+        on.streams.fetch_add(1, AcqRel);
         Slot {
             all: self.clone(),
             on,
@@ -153,7 +176,7 @@ impl Connections {
     async fn stream(self: &Arc<Self>) -> Result<(SendRequest<Bytes>, Arc<Received>, Slot)> {
         let slot = self.reserve();
         match slot.on.h2.get_or_try_init(|| self.connect()).await {
-            Ok((sender, received)) => Ok((sender.clone(), received.clone(), slot)),
+            Ok((sender, received, _)) => Ok((sender.clone(), received.clone(), slot)),
             Err(error) => {
                 self.open
                     .lock()
@@ -339,14 +362,17 @@ fn origin_form(request: Request<()>, body: Outgoing) -> Result<Request<Outgoing>
         .insert(HOST, HeaderValue::from_str(host.as_str())?);
     parts.uri = Uri::try_from(uri.path_and_query().map_or("/", |path| path.as_str()))?;
     // One Cookie header, as Go writes it.
-    let cookies: Vec<&[u8]> = parts
-        .headers
-        .get_all(COOKIE)
-        .iter()
-        .map(|v| v.as_bytes())
-        .collect();
-    if cookies.len() > 1 {
-        let joined = HeaderValue::from_bytes(&cookies.join(&b"; "[..]))?;
+    let mut cookies = parts.headers.get_all(COOKIE).iter();
+    if let (Some(first), Some(second)) = (cookies.next(), cookies.next()) {
+        let mut buf = Vec::with_capacity(first.len() + 2 + second.len());
+        buf.extend_from_slice(first.as_bytes());
+        buf.extend_from_slice(b"; ");
+        buf.extend_from_slice(second.as_bytes());
+        for extra in cookies {
+            buf.extend_from_slice(b"; ");
+            buf.extend_from_slice(extra.as_bytes());
+        }
+        let joined = HeaderValue::from_bytes(&buf)?;
         parts.headers.insert(COOKIE, joined);
     }
     parts.version = http::Version::HTTP_11;
@@ -378,6 +404,105 @@ async fn h1_connect(dial: &Dial) -> Result<http1::SendRequest<Outgoing>> {
     Ok(sender)
 }
 
+/// Direct HTTP/2 response reader for zero-duplex client XHTTP tunnels.
+pub(crate) struct H2Download {
+    state: H2DownloadState,
+    received: Arc<Received>,
+    #[expect(dead_code, reason = "held while the stream lives")]
+    slot: Arc<Slot>,
+    #[expect(dead_code, reason = "counts this stream in the window budget")]
+    guard: Arc<StreamGuard>,
+}
+
+enum H2DownloadState {
+    Waiting(h2::client::ResponseFuture),
+    Body(RecvStream, crate::bdp::StreamWindow),
+    Done,
+}
+
+impl H2Download {
+    pub(crate) fn poll_next_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        loop {
+            match &mut self.state {
+                H2DownloadState::Waiting(fut) => {
+                    let response = match ready!(Pin::new(fut).poll(cx)) {
+                        Ok(response) => response,
+                        Err(err) => {
+                            self.state = H2DownloadState::Done;
+                            return Poll::Ready(Err(io::Error::other(err)));
+                        }
+                    };
+                    if let Err(err) = accepted(response.status()) {
+                        self.state = H2DownloadState::Done;
+                        return Poll::Ready(Err(io::Error::other(err)));
+                    }
+                    let mut body = response.into_body();
+                    let window =
+                        crate::bdp::StreamWindow::open(body.flow_control(), &self.received);
+                    self.state = H2DownloadState::Body(body, window);
+                }
+                H2DownloadState::Body(body, _) => match ready!(body.poll_data(cx)) {
+                    Some(Ok(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        self.received.add(chunk.len());
+                        return Poll::Ready(Ok(Some(chunk)));
+                    }
+                    Some(Err(err)) => {
+                        self.state = H2DownloadState::Done;
+                        return Poll::Ready(Err(io::Error::other(err)));
+                    }
+                    None => {
+                        self.state = H2DownloadState::Done;
+                        return Poll::Ready(Ok(None));
+                    }
+                },
+                H2DownloadState::Done => return Poll::Ready(Ok(None)),
+            }
+        }
+    }
+
+    pub(crate) fn consumed(&mut self, length: usize) -> io::Result<()> {
+        if length != 0
+            && let H2DownloadState::Body(body, window) = &mut self.state
+        {
+            window
+                .release(body.flow_control(), length, self.received.window())
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn h2_open_direct(
+    connections: &Arc<Connections>,
+    request: Request<()>,
+    end: bool,
+) -> Result<(H2Download, SendStream<Bytes>, Arc<Slot>)> {
+    let (sender, received, slot) = connections.stream().await?;
+    let slot = Arc::new(slot);
+    let mut sender = match sender.ready().await {
+        Ok(sender) => sender,
+        Err(error) => {
+            slot.on.mark_dead();
+            return Err(error.into());
+        }
+    };
+    let (response, stream) = sender.send_request(request, end)?;
+    let guard = received.track_stream();
+    let download = H2Download {
+        state: H2DownloadState::Waiting(response),
+        received,
+        slot: slot.clone(),
+        guard,
+    };
+    Ok((download, stream, slot))
+}
+
 async fn h2_open(
     connections: &Arc<Connections>,
     request: Request<()>,
@@ -385,7 +510,13 @@ async fn h2_open(
 ) -> Result<(Answer, Upload)> {
     let (sender, received, slot) = connections.stream().await?;
     let slot = Arc::new(slot);
-    let mut sender = sender.ready().await?;
+    let mut sender = match sender.ready().await {
+        Ok(sender) => sender,
+        Err(error) => {
+            slot.on.mark_dead();
+            return Err(error.into());
+        }
+    };
     let (response, stream) = sender.send_request(request, end)?;
     let guard = received.track_stream();
     let upload = Upload::H2(stream, slot.clone());

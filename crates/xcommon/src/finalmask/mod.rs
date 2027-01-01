@@ -89,6 +89,44 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// AES-128 block encryption with a fixed key (for `xmc`'s CFB8).
 pub trait BlockCipher: Send + Sync {
     fn encrypt_block(&self, block: &mut [u8; 16]);
+
+    /// Applies CFB-8 in place, updating `iv` to the next 16-byte feedback register.
+    fn cfb8_apply(&self, iv: &mut [u8; 16], data: &mut [u8], encrypt: bool) {
+        if data.is_empty() {
+            return;
+        }
+        let mut window = [0u8; 32];
+        window[..16].copy_from_slice(iv);
+        let mut pos = 0usize;
+        if encrypt {
+            for b in data.iter_mut() {
+                let mut block: [u8; 16] = window[pos..pos + 16].try_into().unwrap();
+                self.encrypt_block(&mut block);
+                let out = *b ^ block[0];
+                *b = out;
+                window[pos + 16] = out;
+                pos += 1;
+                if pos == 16 {
+                    window.copy_within(16..32, 0);
+                    pos = 0;
+                }
+            }
+        } else {
+            for b in data.iter_mut() {
+                let mut block: [u8; 16] = window[pos..pos + 16].try_into().unwrap();
+                self.encrypt_block(&mut block);
+                let inp = *b;
+                *b = inp ^ block[0];
+                window[pos + 16] = inp;
+                pos += 1;
+                if pos == 16 {
+                    window.copy_within(16..32, 0);
+                    pos = 0;
+                }
+            }
+        }
+        iv.copy_from_slice(&window[pos..pos + 16]);
+    }
 }
 
 /// AES-128-GCM with a fixed key (for `mkcp-aes128gcm`).
@@ -116,15 +154,6 @@ pub(crate) fn rand_u64(c: CryptoRef) -> u64 {
     let mut bytes = [0; 8];
     c.fill(&mut bytes);
     u64::from_ne_bytes(bytes)
-}
-
-/// Uniform enough in `0..bound` (modulo, as Xray's `rand.Intn` users here do
-/// not need more); `0` for a bound of 0 or 1.
-pub(crate) fn rand_below(c: CryptoRef, bound: usize) -> usize {
-    if bound <= 1 {
-        return 0;
-    }
-    (rand_u64(c) % bound as u64) as usize
 }
 
 /// Xray's `Int32Range`: a number, `"1000"` or `"100-1000"`.

@@ -35,7 +35,7 @@ pub struct Inbound {
     pub addresses: Vec<SocketAddr>,
     pub unix: Option<UnixListen>,
     pub fallbacks: Vec<Fallback>,
-    pub fragment: Option<crate::finalmask::Fragment>,
+    pub fragment: Option<Arc<crate::finalmask::Fragment>>,
     pub transport: Transport,
     pub users: Arc<Users>,
     pub socket_options: SocketOptions,
@@ -3392,14 +3392,15 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
         .take()
         .map(crate::finalmask::FinalMask::compile)
         .transpose()?
-        .flatten();
+        .flatten()
+        .map(Arc::new);
     ensure!(
-        fragment.as_ref().is_none_or(|f| !f.requires_tls())
+        fragment.as_deref().is_none_or(|f| !f.requires_tls())
             || matches!(transport, Transport::Reality { .. } | Transport::Tls { .. }),
         "finalmask tlshello fragmentation requires a TLS or REALITY inbound"
     );
     if fragment
-        .as_ref()
+        .as_deref()
         .is_some_and(crate::finalmask::Fragment::has_proxy_protocol)
     {
         ensure!(
@@ -5562,7 +5563,7 @@ mod finalmask_proxy_tests {
         assert!(
             trusted.inbounds[0]
                 .fragment
-                .as_ref()
+                .as_deref()
                 .is_some_and(crate::finalmask::Fragment::has_proxy_protocol)
         );
 

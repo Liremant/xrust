@@ -8,9 +8,9 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{
     AtomicBool, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -23,10 +23,11 @@ use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at};
+use tokio_util::sync::PollSender;
 
 use crate::bdp;
 use crate::xhttp_config::{Config, Place};
@@ -49,10 +50,22 @@ const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_WINDOW: u32 = bdp::H2_BASE_WINDOW;
 
+const SESSION_SHARDS: usize = 16;
+
+fn session_shard_index(id: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in id.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (((h >> 32) ^ h) as usize) & (SESSION_SHARDS - 1)
+}
+
 struct SessionStore {
     /// Shared by every connection (and by split upload/download settings):
     /// packet uploads and downloads may arrive on different connections or listeners.
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: [RwLock<HashMap<String, Arc<Session>>>; SESSION_SHARDS],
+    session_count: AtomicUsize,
     reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
     buffered_bytes: Arc<AtomicUsize>,
@@ -61,7 +74,8 @@ struct SessionStore {
 impl SessionStore {
     fn new() -> Self {
         Self {
-            sessions: Mutex::default(),
+            sessions: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            session_count: AtomicUsize::new(0),
             reaper_running: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(4096)),
             buffered_bytes: Arc::new(AtomicUsize::new(0)),
@@ -216,6 +230,9 @@ struct Session {
     packets: mpsc::Sender<Packet>,
     /// Taken by the download request.
     queue: Mutex<Option<mpsc::Receiver<Packet>>>,
+    /// True once `queue` has been taken, letting the reaper skip active sessions
+    /// without acquiring `queue.lock()`.
+    queue_taken: AtomicBool,
     has_stream: AtomicBool,
     created_at: tokio::time::Instant,
     buffered_bytes: Arc<AtomicUsize>,
@@ -224,17 +241,33 @@ struct Session {
 
 impl Settings {
     fn session(self: &Arc<Self>, id: &str) -> Option<Arc<Session>> {
-        let mut sessions = self.store.sessions.lock().unwrap();
+        let shard = &self.store.sessions[session_shard_index(id)];
+        // Fast path: existing packet-up session under shared read lock.
+        if let Some(session) = shard.read().unwrap().get(id) {
+            return Some(session.clone());
+        }
+        if id.len() > 128 {
+            return None;
+        }
+        let mut sessions = shard.write().unwrap();
         if let Some(session) = sessions.get(id) {
             return Some(session.clone());
         }
-        if sessions.len() >= MAX_SESSIONS || id.len() > 128 {
+        if self
+            .store
+            .session_count
+            .try_update(AcqRel, Relaxed, |count| {
+                (count < MAX_SESSIONS).then_some(count + 1)
+            })
+            .is_err()
+        {
             return None;
         }
         let (packets, queue) = mpsc::channel(self.config.max_buffered);
         let session = Arc::new(Session {
             packets,
             queue: Mutex::new(Some(queue)),
+            queue_taken: AtomicBool::new(false),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(AtomicUsize::new(0)),
@@ -250,7 +283,7 @@ impl Settings {
         if self
             .store
             .reaper_running
-            .compare_exchange(false, true, Acquire, Relaxed)
+            .compare_exchange(false, true, AcqRel, Relaxed)
             .is_err()
         {
             return;
@@ -260,19 +293,62 @@ impl Settings {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
+            let mut expired = Vec::new();
             loop {
                 ticker.tick().await;
                 let Some(store) = weak.upgrade() else {
                     break;
                 };
                 let now = tokio::time::Instant::now();
-                let mut sessions = store.sessions.lock().unwrap();
-                sessions.retain(|_, session| {
-                    !(now.duration_since(session.created_at) >= SESSION_TTL
-                        && session.queue.lock().unwrap().take().is_some())
-                });
-                if sessions.is_empty() {
+                for shard in &store.sessions {
+                    expired.clear();
+                    {
+                        let sessions = shard.read().unwrap();
+                        for (id, session) in sessions.iter() {
+                            if !session.queue_taken.load(Acquire)
+                                && now.duration_since(session.created_at) >= SESSION_TTL
+                            {
+                                expired.push(id.clone());
+                            }
+                        }
+                    }
+                    if expired.is_empty() {
+                        continue;
+                    }
+                    let mut sessions = shard.write().unwrap();
+                    let mut removed = 0usize;
+                    for id in expired.drain(..) {
+                        let expired_now = sessions.get(&id).is_some_and(|session| {
+                            if !session.queue_taken.load(Acquire)
+                                && now.duration_since(session.created_at) >= SESSION_TTL
+                                && session.queue.lock().unwrap().take().is_some()
+                            {
+                                session.queue_taken.store(true, Release);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if expired_now {
+                            sessions.remove(&id);
+                            removed += 1;
+                        }
+                    }
+                    if removed > 0 {
+                        store.session_count.fetch_sub(removed, AcqRel);
+                    }
+                }
+                if store.session_count.load(Acquire) == 0 {
                     store.reaper_running.store(false, Release);
+                    // Re-check in case a session arrived right before we cleared `reaper_running`.
+                    if store.session_count.load(Acquire) != 0
+                        && store
+                            .reaper_running
+                            .compare_exchange(false, true, AcqRel, Relaxed)
+                            .is_ok()
+                    {
+                        continue;
+                    }
                     break;
                 }
             }
@@ -280,12 +356,14 @@ impl Settings {
     }
 
     fn forget(&self, id: &str, session: &Arc<Session>) {
-        let mut sessions = self.store.sessions.lock().unwrap();
+        let shard = &self.store.sessions[session_shard_index(id)];
+        let mut sessions = shard.write().unwrap();
         if sessions
             .get(id)
             .is_some_and(|old| Arc::ptr_eq(old, session))
         {
             sessions.remove(id);
+            self.store.session_count.fetch_sub(1, AcqRel);
         }
     }
 }
@@ -514,9 +592,9 @@ impl Queue {
             if let Some(stream) = &mut self.stream {
                 return stream.body.poll_data(cx);
             }
-            if let Some(budgeted) = self.early.remove(&self.next) {
+            if let Some(mut budgeted) = self.early.remove(&self.next) {
                 self.next += 1;
-                let data = budgeted.bytes.clone();
+                let data = std::mem::take(&mut budgeted.bytes);
                 drop(budgeted);
                 if data.is_empty() {
                     continue;
@@ -527,8 +605,17 @@ impl Queue {
                 return Poll::Ready(Some(Err(io::Error::other("packet queue is too large"))));
             }
             match ready!(self.packets.poll_recv(cx)) {
-                Some(Packet::Data(seq, data)) => {
-                    if seq >= self.next {
+                Some(Packet::Data(seq, mut data)) => {
+                    if seq == self.next {
+                        self.next += 1;
+                        let bytes = std::mem::take(&mut data.bytes);
+                        drop(data);
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(bytes)));
+                    }
+                    if seq > self.next {
                         self.early.insert(seq, data);
                     }
                 }
@@ -546,8 +633,8 @@ enum Source {
 
 enum Sink {
     H2(SendStream<Bytes>),
-    /// An HTTP/1.1 or HTTP/3 response body, and word that it was dropped.
-    Pipe(DuplexStream, oneshot::Receiver<()>),
+    /// An HTTP/1.1 or HTTP/3 response body channel, and word that it was dropped.
+    Channel(Option<PollSender<Bytes>>, oneshot::Receiver<()>),
 }
 
 /// One tunnel, whatever requests carry its two directions.
@@ -597,15 +684,20 @@ impl Stream {
     fn poll_gone(&mut self, cx: &mut Context<'_>) -> bool {
         match &mut self.sink {
             Sink::H2(send) => !self.writing && !self.closed && send.poll_reset(cx).is_ready(),
-            Sink::Pipe(_, gone) => Pin::new(gone).poll(cx).is_ready(),
+            Sink::Channel(_, gone) => Pin::new(gone).poll(cx).is_ready(),
         }
     }
 
     fn finish(&mut self) {
         if !self.closed {
             self.closed = true;
-            if let Sink::H2(send) = &mut self.sink {
-                let _ = send.send_data(Bytes::new(), true);
+            match &mut self.sink {
+                Sink::H2(send) => {
+                    let _ = send.send_data(Bytes::new(), true);
+                }
+                Sink::Channel(sender, _) => {
+                    *sender = None;
+                }
             }
         }
     }
@@ -697,7 +789,17 @@ impl AsyncWrite for Stream {
         }
         let stream = &mut *self;
         let send = match &mut stream.sink {
-            Sink::Pipe(pipe, _) => return Pin::new(pipe).poll_write(cx, buffer),
+            Sink::Channel(sender, _) => {
+                let Some(sender) = sender else {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                };
+                ready!(sender.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                let length = buffer.len().min(CHUNK);
+                sender
+                    .send_item(Bytes::copy_from_slice(&buffer[..length]))
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                return Poll::Ready(Ok(length));
+            }
             Sink::H2(send) => send,
         };
         let requested = buffer.len().min(CHUNK);
@@ -722,20 +824,12 @@ impl AsyncWrite for Stream {
         Poll::Ready(Ok(length))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.sink {
-            // The HTTP/2 connection drives queued frames independently of this stream.
-            Sink::H2(_) => Poll::Ready(Ok(())),
-            Sink::Pipe(pipe, _) => Pin::new(pipe).poll_flush(cx),
-        }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Queued frames are driven independently by the HTTP/2 connection or response body task.
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        if let Sink::Pipe(pipe, _) = &mut this.sink {
-            this.closed = true;
-            return Pin::new(pipe).poll_shutdown(cx);
-        }
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.finish();
         Poll::Ready(Ok(()))
     }
@@ -756,6 +850,7 @@ fn download_source(
         return Some((Source::Body(body), None));
     };
     let packets = session.queue.lock().unwrap().take()?;
+    session.queue_taken.store(true, Release);
     let queue = Queue {
         packets,
         early: BTreeMap::new(),
@@ -781,11 +876,11 @@ async fn receive_packet(
     seq: u64,
 ) -> Result<(StatusCode, bool)> {
     // Xray answers 400 to a bad header payload or an unreadable body.
-    let Ok(mut data) = config.header_payload(headers) else {
+    let Ok(header_data) = config.header_payload(headers) else {
         return Ok((StatusCode::BAD_REQUEST, false));
     };
     let wants_body = matches!(config.data_place, Place::Auto | Place::Body);
-    let before = data.len();
+    let before = header_data.len();
     if before > config.max_post {
         return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
     }
@@ -812,21 +907,28 @@ async fn receive_packet(
     if !reserve_budget(&mut reserved, before, session_limit, deadline).await {
         return Ok((StatusCode::TOO_MANY_REQUESTS, false));
     }
+    // Store the first non-empty body chunk zero-copy when there is no header
+    // payload; promote to `multi` only if a second chunk arrives.
+    let mut single: Option<Bytes> = None;
+    let mut multi = header_data;
+    let mut total_len = before;
     if wants_body {
         // Never reserve the full untrusted Content-Length upfront before bytes
         // arrive; cap pre-allocation and incremental budget reservations to CHUNK.
         let max_total = declared
             .map(|length| before.saturating_add(length as usize).min(config.max_post))
             .unwrap_or(config.max_post);
-        if let Some(length) = declared {
-            data.reserve((length as usize).min(CHUNK));
+        if !multi.is_empty()
+            && let Some(length) = declared
+        {
+            multi.reserve((length as usize).min(CHUNK));
         }
         let mut body = body;
         loop {
             // Make room for at most one bounded read chunk ahead before asking
             // the transport for it, so stalled uploads with large Content-Length
             // cannot exhaust the shared buffer budget before sending bytes.
-            let target = data.len().saturating_add(CHUNK).min(max_total);
+            let target = total_len.saturating_add(CHUNK).min(max_total);
             if target > reserved.len {
                 let extra = target - reserved.len;
                 if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
@@ -840,8 +942,10 @@ async fn receive_packet(
                 Ok(Some(Err(_))) => return Ok((StatusCode::BAD_REQUEST, false)),
                 Ok(Some(Ok(chunk))) => chunk,
             };
-            let Some(new_len) = data
-                .len()
+            if chunk.is_empty() {
+                continue;
+            }
+            let Some(new_len) = total_len
                 .checked_add(chunk.len())
                 .filter(|length| *length <= config.max_post)
             else {
@@ -850,23 +954,39 @@ async fn receive_packet(
             if new_len > reserved.len {
                 // A transport delivered a chunk larger than the reserved
                 // read-ahead window. Account for the difference before
-                // copying it into the packet buffer.
+                // retaining it in the packet buffer.
                 let extra = new_len - reserved.len;
                 if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
                     return Ok((StatusCode::TOO_MANY_REQUESTS, false));
                 }
             }
-            data.extend_from_slice(&chunk);
+            if total_len == 0 && single.is_none() {
+                single = Some(chunk);
+            } else {
+                if let Some(first) = single.take() {
+                    let cap = declared
+                        .map(|length| (length as usize).min(config.max_post))
+                        .unwrap_or(new_len)
+                        .min(first.len().saturating_add(CHUNK))
+                        .max(new_len);
+                    multi.reserve(cap);
+                    multi.extend_from_slice(&first);
+                }
+                multi.extend_from_slice(&chunk);
+            }
+            total_len = new_len;
         }
     }
-    let len = data.len();
-    if len > config.max_post {
+    if total_len > config.max_post {
         return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
     }
-    let empty_body = len == before;
-    reserved.release_excess(len);
-    debug_assert_eq!(reserved.len, len);
-    reserved.bytes = data.into();
+    let empty_body = total_len == before;
+    reserved.release_excess(total_len);
+    debug_assert_eq!(reserved.len, total_len);
+    reserved.bytes = match single {
+        Some(bytes) => bytes,
+        None => multi.into(),
+    };
     // Xray holds up to scMaxBufferedPosts packets per session and blocks the POST
     // when the queue is full; wait for the tunnel to drain instead of failing it.
     if session.has_stream.load(Relaxed)
@@ -1002,7 +1122,7 @@ where
     R: Future<Output = Result<()>> + Send + 'static,
 {
     // Cleartext inbounds speak both protocols, as Go's server does.
-    let mut prefix = Vec::new();
+    let mut prefix = Vec::with_capacity(256);
     timeout(crate::CONNECT_TIMEOUT, async {
         while prefix.len() < PREFACE.len() && PREFACE.starts_with(&prefix) {
             if stream.read_buf(&mut prefix).await? == 0 {
@@ -1184,18 +1304,16 @@ fn header_limit(config: &Config) -> usize {
     config.max_header.saturating_add(4096).max(16 * 1024)
 }
 
-/// A response body fed through a pipe.
+/// A response body fed through a bounded zero-copy `Bytes` channel.
 struct Reply {
-    pipe: Option<DuplexStream>,
-    buffer: BytesMut,
+    rx: Option<mpsc::Receiver<Bytes>>,
     _dropped: Option<oneshot::Sender<()>>,
 }
 
 impl Reply {
     fn empty() -> Self {
         Self {
-            pipe: None,
-            buffer: BytesMut::new(),
+            rx: None,
             _dropped: None,
         }
     }
@@ -1210,24 +1328,23 @@ impl Body for Reply {
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let this = &mut *self;
-        let Some(pipe) = &mut this.pipe else {
-            return Poll::Ready(None);
-        };
-        this.buffer.reserve(CHUNK);
-        let mut window = ReadBuf::uninit(this.buffer.spare_capacity_mut());
-        ready!(Pin::new(pipe).poll_read(cx, &mut window))?;
-        let filled = window.filled().len();
-        if filled == 0 {
-            this.pipe = None;
-            return Poll::Ready(None);
+        loop {
+            let Some(rx) = &mut this.rx else {
+                return Poll::Ready(None);
+            };
+            match ready!(rx.poll_recv(cx)) {
+                Some(bytes) if bytes.is_empty() => continue,
+                Some(bytes) => return Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                None => {
+                    this.rx = None;
+                    return Poll::Ready(None);
+                }
+            }
         }
-        // SAFETY: poll_read initialised that many bytes of the spare capacity.
-        unsafe { this.buffer.set_len(this.buffer.len() + filled) };
-        Poll::Ready(Some(Ok(Frame::data(this.buffer.split().freeze()))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.pipe.is_none()
+        self.rx.is_none()
     }
 }
 
@@ -1286,16 +1403,15 @@ where
         };
         Ok(builder.body(Reply::empty())?)
     };
-    // A response body and the pipe that fills it.
+    // A response body and the bounded channel that feeds it.
     let streamed = || {
-        let (near, far) = tokio::io::duplex(2 * CHUNK);
+        let (tx, rx) = mpsc::channel::<Bytes>(2);
         let (dropped, gone) = oneshot::channel();
         let reply = Reply {
-            pipe: Some(far),
-            buffer: BytesMut::new(),
+            rx: Some(rx),
             _dropped: Some(dropped),
         };
-        (near, gone, reply)
+        (tx, gone, reply)
     };
     match action {
         Action::Refuse(code) => refuse(code),
@@ -1314,24 +1430,15 @@ where
                 return refuse(StatusCode::CONFLICT);
             };
             let response = unbuffered(status(StatusCode::OK));
-            let (mut pipe, mut gone, reply) = streamed();
+            let (send, mut gone, reply) = streamed();
             let settings = settings.clone();
             tokio::spawn(async move {
-                let (send, mut padding) = mpsc::channel::<Bytes>(1);
-                let write = async {
-                    while let Some(bytes) = padding.recv().await {
-                        if pipe.write_all(&bytes).await.is_err() {
-                            return;
-                        }
-                    }
-                };
                 let wait = keep_answering(&settings.config, finished, keepalive, |bytes| {
                     let send = send.clone();
                     async move { send.send(bytes).await.is_ok() }
                 });
                 tokio::select! {
                     () = wait => {}
-                    () = write => {}
                     _ = &mut gone => {}
                 }
             });
@@ -1345,8 +1452,11 @@ where
                 return refuse(StatusCode::CONFLICT);
             };
             let response = download_headers(config, status(StatusCode::OK));
-            let (pipe, gone, reply) = streamed();
-            let run = tunnel(Stream::new(source, Sink::Pipe(pipe, gone)));
+            let (send, gone, reply) = streamed();
+            let run = tunnel(Stream::new(
+                source,
+                Sink::Channel(Some(PollSender::new(send)), gone),
+            ));
             tokio::spawn(async move {
                 let _held = (slot, forget);
                 if let Err(error) = run.await {
@@ -1383,6 +1493,7 @@ where
         .max_field_section_size(header_limit(&settings.config) as u64)
         .build(h3_quinn::Connection::new(connection))
         .await?;
+    let trusted: Arc<[String]> = Arc::from(trusted);
     let mut requests = JoinSet::new();
     loop {
         let resolver = tokio::select! {
@@ -1394,7 +1505,7 @@ where
                 Err(error) => return Err(error.into()),
             }
         };
-        let (settings, trusted, handle) = (settings.clone(), trusted.to_vec(), handle.clone());
+        let (settings, trusted, handle) = (settings.clone(), Arc::clone(&trusted), handle.clone());
         requests.spawn(async move {
             let served = async {
                 let (request, stream) = resolver.resolve_request().await?;
@@ -1604,9 +1715,12 @@ mod window_tests {
             limit: 4,
             stream: None,
         };
-        let (pipe, _far) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_dropped, gone) = oneshot::channel();
-        let mut stream = Stream::new(Source::Queue(Box::new(queue)), Sink::Pipe(pipe, gone));
+        let mut stream = Stream::new(
+            Source::Queue(Box::new(queue)),
+            Sink::Channel(Some(PollSender::new(tx)), gone),
+        );
         let mut byte = [0u8; 1];
         // The sender stays alive, as the session's does: nothing ends the read.
         assert!(
@@ -1645,9 +1759,12 @@ mod window_tests {
             packets.send(Packet::Data(seq, data)).await.unwrap();
         }
         drop(packets);
-        let (pipe, _far) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_dropped, gone) = oneshot::channel();
-        let mut stream = Stream::new(Source::Queue(Box::new(queue)), Sink::Pipe(pipe, gone));
+        let mut stream = Stream::new(
+            Source::Queue(Box::new(queue)),
+            Sink::Channel(Some(PollSender::new(tx)), gone),
+        );
         let mut buffer = [0u8; 2500];
         assert_eq!(stream.read(&mut buffer).await.unwrap(), 2500);
         assert!(buffer[..1000].iter().all(|&b| b == 0));
@@ -1664,6 +1781,7 @@ mod window_tests {
         let session = Session {
             packets,
             queue: Mutex::new(None),
+            queue_taken: AtomicBool::new(true),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1736,11 +1854,11 @@ mod window_tests {
             limit: 4,
             stream: None,
         }));
-        let (pipe, _peer) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let mut stream = Stream::with_first_read_timeout(
             source,
-            Sink::Pipe(pipe, gone_rx),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
             Duration::from_millis(40),
         );
         let mut buf = [0u8; 16];
@@ -1758,11 +1876,11 @@ mod window_tests {
             limit: 4,
             stream: None,
         }));
-        let (pipe, _peer) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let mut stream = Stream::with_first_read_timeout(
             source,
-            Sink::Pipe(pipe, gone_rx),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
             Duration::from_millis(50),
         );
 

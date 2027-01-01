@@ -276,6 +276,39 @@ impl NodeHint {
     }
 }
 
+/// Appends VLESS request `Addons` protobuf bytes to `out`.
+///
+/// - When `flow.is_empty()` and `hint_cap == 0`, appends nothing.
+/// - When `hint_cap == 0` and `flow == "xtls-rprx-vision"`, appends the exact
+///   18-byte `b"\x0a\x10xtls-rprx-vision"` used by stock Xray-core.
+/// - When `hint_cap != 0`, appends field 14 (`0x70`, varint `hint_cap`).
+pub fn encode_request_addons_into(out: &mut Vec<u8>, flow: &str, hint_cap: u8) {
+    let flow_len = if flow.is_empty() {
+        0
+    } else {
+        1 + varint_len(flow.len() as u64) + flow.len()
+    };
+    let cap_len = if hint_cap == 0 {
+        0
+    } else {
+        1 + if hint_cap < 0x80 { 1 } else { 2 }
+    };
+    let total = flow_len + cap_len;
+    if total == 0 {
+        return;
+    }
+    out.reserve(total);
+    if !flow.is_empty() {
+        out.push(((PROTO_FIELD_FLOW as u8) << 3) | 2);
+        push_varint(out, flow.len() as u64);
+        out.extend_from_slice(flow.as_bytes());
+    }
+    if hint_cap != 0 {
+        out.push((PROTO_FIELD_HINTS_CAP as u8) << 3);
+        push_varint(out, u64::from(hint_cap));
+    }
+}
+
 /// Encodes VLESS request `Addons` protobuf bytes.
 ///
 /// - When `flow.is_empty()` and `hint_cap == 0`, returns an empty `Vec`.
@@ -283,18 +316,8 @@ impl NodeHint {
 ///   18-byte `b"\x0a\x10xtls-rprx-vision"` used by stock Xray-core.
 /// - When `hint_cap != 0`, appends field 14 (`0x70`, varint `hint_cap`).
 pub fn encode_request_addons(flow: &str, hint_cap: u8) -> Vec<u8> {
-    let cap =
-        (if flow.is_empty() { 0 } else { 2 + flow.len() }) + if hint_cap == 0 { 0 } else { 2 };
-    let mut out = Vec::with_capacity(cap);
-    if !flow.is_empty() {
-        out.push(((PROTO_FIELD_FLOW as u8) << 3) | 2);
-        push_varint(&mut out, flow.len() as u64);
-        out.extend_from_slice(flow.as_bytes());
-    }
-    if hint_cap != 0 {
-        out.push((PROTO_FIELD_HINTS_CAP as u8) << 3);
-        push_varint(&mut out, u64::from(hint_cap));
-    }
+    let mut out = Vec::new();
+    encode_request_addons_into(&mut out, flow, hint_cap);
     out
 }
 
@@ -503,6 +526,16 @@ fn ratio_to_u8(v: f32) -> u8 {
     (clamp01(v) * 255.0).round() as u8
 }
 
+#[inline]
+fn varint_len(mut val: u64) -> usize {
+    let mut n = 1;
+    while val >= 0x80 {
+        val >>= 7;
+        n += 1;
+    }
+    n
+}
+
 fn push_varint(out: &mut Vec<u8>, mut val: u64) {
     loop {
         let mut byte = (val & 0x7f) as u8;
@@ -641,6 +674,48 @@ mod tests {
         // Malformed protobuf rejected.
         assert!(decode_request_addons(&[0x0a, 0x10, b'a']).is_err());
         assert!(decode_request_addons(&[0x0b]).is_err()); // wire type 3 (group)
+    }
+
+    #[test]
+    fn encode_request_addons_into_matches_allocating_encoder() {
+        let long_flow = "a".repeat(200);
+        let cases: &[(&str, u8)] = &[
+            ("", 0),
+            ("xtls-rprx-vision", 0),
+            ("", CAP_V1),
+            ("xtls-rprx-vision", CAP_V1),
+            (&long_flow, 0),
+            ("", 200),
+            (&long_flow, 200),
+        ];
+
+        for &(flow, cap) in cases {
+            let expected = encode_request_addons(flow, cap);
+
+            let mut fresh = Vec::new();
+            encode_request_addons_into(&mut fresh, flow, cap);
+            assert_eq!(
+                fresh,
+                expected,
+                "fresh buf flow_len={} cap={cap}",
+                flow.len()
+            );
+
+            // Appending onto an existing prefix must preserve the prefix and match byte-for-byte.
+            let prefix = [0xde, 0xad, 0xbe, 0xef];
+            let mut appended = prefix.to_vec();
+            encode_request_addons_into(&mut appended, flow, cap);
+            assert_eq!(&appended[..prefix.len()], &prefix);
+            assert_eq!(&appended[prefix.len()..], expected.as_slice());
+
+            assert_eq!(
+                decode_request_addons(&fresh).unwrap(),
+                RequestAddons {
+                    flow,
+                    hint_cap: cap,
+                }
+            );
+        }
     }
 
     #[test]

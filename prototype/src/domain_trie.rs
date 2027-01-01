@@ -89,10 +89,110 @@ struct BuildNode<T> {
     dot: Option<T>,
 }
 
+const EMPTY_BUCKET: u32 = u32::MAX;
+
+/// Single-arena label interner backed by a flat `Vec<u8>` + `(offset, len)` spans
+/// and an open-addressed hash table, eliminating per-label `Box<str>` allocations.
+struct LabelInterner {
+    arena: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+    buckets: Vec<u32>,
+}
+
+impl LabelInterner {
+    fn new() -> Self {
+        Self {
+            arena: Vec::new(),
+            spans: Vec::new(),
+            buckets: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline]
+    fn hash_bytes(bytes: &[u8]) -> usize {
+        let mut h = FastHasher::default();
+        h.write(bytes);
+        h.finish() as usize
+    }
+
+    #[inline]
+    fn get_bytes(&self, id: u32) -> &[u8] {
+        let (off, len) = self.spans[id as usize];
+        let start = off as usize;
+        &self.arena[start..start + len as usize]
+    }
+
+    #[inline]
+    fn get(&self, label: &[u8]) -> Option<u32> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = Self::hash_bytes(label) & mask;
+        loop {
+            let id = self.buckets[slot];
+            if id == EMPTY_BUCKET {
+                return None;
+            }
+            if self.get_bytes(id) == label {
+                return Some(id);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.buckets.is_empty() {
+            64
+        } else {
+            self.buckets.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut buckets = vec![EMPTY_BUCKET; new_cap];
+        for id in 0..self.spans.len() as u32 {
+            let mut slot = Self::hash_bytes(self.get_bytes(id)) & mask;
+            while buckets[slot] != EMPTY_BUCKET {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = id;
+        }
+        self.buckets = buckets;
+    }
+
+    fn intern(&mut self, label: &[u8]) -> u32 {
+        if let Some(id) = self.get(label) {
+            return id;
+        }
+        if self.buckets.is_empty() || (self.spans.len() + 1) * 10 >= self.buckets.len() * 7 {
+            self.grow();
+        }
+        let id = u32::try_from(self.spans.len()).expect("domain trie label id overflow");
+        let off = u32::try_from(self.arena.len()).expect("domain trie label arena overflow");
+        let len = u32::try_from(label.len()).expect("domain trie label length overflow");
+        self.arena.extend_from_slice(label);
+        self.spans.push((off, len));
+        let mask = self.buckets.len() - 1;
+        let mut slot = Self::hash_bytes(label) & mask;
+        while self.buckets[slot] != EMPTY_BUCKET {
+            slot = (slot + 1) & mask;
+        }
+        self.buckets[slot] = id;
+        id
+    }
+}
+
 struct Builder<T> {
     nodes: Vec<BuildNode<T>>,
     edges: HashMap<(u32, u32), u32, FastBuild>,
-    labels: HashMap<Box<str>, u32, FastBuild>,
+    labels: LabelInterner,
+    /// Optional duplicate-slot overflow values `(build_node_id, slot_mask) -> Vec<T>`
+    /// populated only by `insert_*_multi` when distinct values collide on a slot.
+    overflow: HashMap<(u32, u8), Vec<T>, FastBuild>,
 }
 
 impl<T> Builder<T> {
@@ -100,15 +200,17 @@ impl<T> Builder<T> {
         Self {
             nodes: Vec::new(),
             edges: HashMap::default(),
-            labels: HashMap::default(),
+            labels: LabelInterner::new(),
+            overflow: HashMap::default(),
         }
     }
 
     fn ensure_root(&mut self) {
         if self.nodes.is_empty() {
-            self.labels.insert(Box::from(""), 0);
+            let root_label = self.labels.intern(b"");
+            debug_assert_eq!(root_label, 0);
             self.nodes.push(BuildNode {
-                label: 0,
+                label: root_label,
                 exact: None,
                 dot: None,
             });
@@ -116,14 +218,7 @@ impl<T> Builder<T> {
     }
 
     fn child_or_insert(&mut self, parent: u32, label: &str) -> u32 {
-        let id = match self.labels.get(label) {
-            Some(&id) => id,
-            None => {
-                let id = u32::try_from(self.labels.len()).expect("domain trie label id overflow");
-                self.labels.insert(Box::from(label), id);
-                id
-            }
-        };
+        let id = self.labels.intern(label.as_bytes());
         match self.edges.entry((parent, id)) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
@@ -141,7 +236,7 @@ impl<T> Builder<T> {
 
     #[inline]
     fn child(&self, parent: u32, label: &str) -> Option<u32> {
-        let id = *self.labels.get(label)?;
+        let id = self.labels.get(label.as_bytes())?;
         self.edges.get(&(parent, id)).copied()
     }
 
@@ -172,16 +267,13 @@ impl<T> Builder<T> {
             start..bounds[p] as usize
         };
 
-        let mut label_by_id: Vec<&str> = vec![""; self.labels.len()];
-        for (label, &id) in &self.labels {
-            label_by_id[id as usize] = label;
-        }
         let nodes = &self.nodes;
+        let interner = &self.labels;
         for p in 0..n {
             let group = &mut children_old[run(p)];
             group.sort_unstable_by(|&a, &b| {
-                let la = label_by_id[nodes[a as usize].label as usize].as_bytes();
-                let lb = label_by_id[nodes[b as usize].label as usize].as_bytes();
+                let la = interner.get_bytes(nodes[a as usize].label);
+                let lb = interner.get_bytes(nodes[b as usize].label);
                 la.cmp(lb)
             });
         }
@@ -200,19 +292,43 @@ impl<T> Builder<T> {
         drop(children_old);
         drop(bounds);
 
-        let total_label_bytes: usize = label_by_id.iter().map(|l| l.len() + 1).sum();
+        // Emit unique labels in lexicographic order so binary search over sorted
+        // sibling nodes accesses `labels` with strong spatial locality.
+        let num_labels = self.labels.len();
+        let total_label_bytes = self.labels.arena.len() + num_labels;
         assert!(
             u32::try_from(total_label_bytes).is_ok(),
             "DomainTrie: label arena exceeds u32 range"
         );
-        let mut label_offset: Vec<u32> = Vec::with_capacity(label_by_id.len());
+        let mut sorted_ids: Vec<u32> = (0..num_labels as u32).collect();
+        sorted_ids
+            .sort_unstable_by(|&a, &b| self.labels.get_bytes(a).cmp(self.labels.get_bytes(b)));
+        let mut label_offset: Vec<u32> = vec![0u32; num_labels];
         let mut labels: Vec<u8> = Vec::with_capacity(total_label_bytes);
-        for label in &label_by_id {
-            label_offset.push(labels.len() as u32);
-            labels.extend_from_slice(label.as_bytes());
+        for id in sorted_ids {
+            label_offset[id as usize] = labels.len() as u32;
+            labels.extend_from_slice(self.labels.get_bytes(id));
             labels.push(b'.');
         }
-        drop(label_by_id);
+        self.labels = LabelInterner::new();
+
+        let overflow = if self.overflow.is_empty() {
+            HashMap::default()
+        } else {
+            let mut old_to_new = vec![0u32; n];
+            for (new_idx, &old) in order.iter().enumerate() {
+                old_to_new[old as usize] = new_idx as u32;
+            }
+            let mut mapped: HashMap<(u32, u8), Box<[T]>, FastBuild> =
+                HashMap::with_capacity_and_hasher(self.overflow.len(), FastBuild::default());
+            for ((old_node, slot_mask), vals) in self.overflow.drain() {
+                mapped.insert(
+                    (old_to_new[old_node as usize], slot_mask),
+                    vals.into_boxed_slice(),
+                );
+            }
+            mapped
+        };
 
         let is_zst = std::mem::size_of::<T>() == 0;
         let mut sealed_nodes: Vec<Node> = Vec::with_capacity(n + 1);
@@ -255,6 +371,7 @@ impl<T> Builder<T> {
             values: values.into_boxed_slice(),
             value_base: value_base.into_boxed_slice(),
             labels: labels.into_boxed_slice(),
+            overflow,
         }
     }
 }
@@ -282,6 +399,7 @@ struct Sealed<T> {
     values: Box<[T]>,
     value_base: Box<[u32]>,
     labels: Box<[u8]>,
+    overflow: HashMap<(u32, u8), Box<[T]>, FastBuild>,
 }
 
 impl<T> Sealed<T> {
@@ -414,6 +532,68 @@ impl<T> DomainTrie<T> {
         let slot = &mut builder.nodes[node as usize];
         slot.exact.get_or_insert(value);
         slot.dot.get_or_insert(value);
+    }
+
+    /// Insert an exact match (`full:lower_domain`), recording distinct duplicate
+    /// slot values in the overflow map so later removals can expose shadowed entries.
+    pub(crate) fn insert_exact_multi(&mut self, lower_domain: &str, value: T)
+    where
+        T: Copy + PartialEq,
+    {
+        debug_assert!(is_indexable(lower_domain));
+        let builder = self.builder_mut();
+        builder.ensure_root();
+        let mut node = 0u32;
+        for label in lower_domain.rsplit('.') {
+            node = builder.child_or_insert(node, label);
+        }
+        let slot = &mut builder.nodes[node as usize];
+        match slot.exact {
+            None => slot.exact = Some(value),
+            Some(existing) if existing != value => {
+                let entry = builder.overflow.entry((node, MASK_EXACT)).or_default();
+                if !entry.contains(&value) {
+                    entry.push(value);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Insert an Xray suffix match (`domain:lower_domain`), recording distinct
+    /// duplicate slot values in the overflow map for dynamic removal support.
+    pub(crate) fn insert_suffix_multi(&mut self, lower_domain: &str, value: T)
+    where
+        T: Copy + PartialEq,
+    {
+        debug_assert!(is_indexable(lower_domain));
+        let builder = self.builder_mut();
+        builder.ensure_root();
+        let mut node = 0u32;
+        for label in lower_domain.rsplit('.') {
+            node = builder.child_or_insert(node, label);
+        }
+        let slot = &mut builder.nodes[node as usize];
+        match slot.exact {
+            None => slot.exact = Some(value),
+            Some(existing) if existing != value => {
+                let entry = builder.overflow.entry((node, MASK_EXACT)).or_default();
+                if !entry.contains(&value) {
+                    entry.push(value);
+                }
+            }
+            Some(_) => {}
+        }
+        match slot.dot {
+            None => slot.dot = Some(value),
+            Some(existing) if existing != value => {
+                let entry = builder.overflow.entry((node, MASK_DOT)).or_default();
+                if !entry.contains(&value) {
+                    entry.push(value);
+                }
+            }
+            Some(_) => {}
+        }
     }
 
     /// Freeze into compact flat BFS layout. Idempotent.
@@ -589,6 +769,112 @@ impl<T> DomainTrie<T> {
         }
     }
 
+    /// Like [`Self::search_min_normalized`], but skips inactive (removed) values
+    /// and checks the slot overflow table when the primary value is inactive.
+    #[inline]
+    pub(crate) fn search_min_filtered(
+        &self,
+        lower_domain: &str,
+        mut is_active: impl FnMut(T) -> bool,
+    ) -> Option<T>
+    where
+        T: Copy + Ord,
+    {
+        if lower_domain.is_empty() {
+            return None;
+        }
+        let mut best: Option<T> = None;
+        match &self.state {
+            TrieState::Empty => None,
+            TrieState::Building(b) => {
+                let mut node = 0u32;
+                let mut remaining = lower_domain.as_bytes();
+                loop {
+                    let (label, is_last) = match remaining.iter().rposition(|&c| c == b'.') {
+                        Some(dot) => {
+                            let label = &remaining[dot + 1..];
+                            remaining = &remaining[..dot];
+                            (label, false)
+                        }
+                        None => (remaining, true),
+                    };
+                    let label_str = std::str::from_utf8(label).unwrap();
+                    let Some(child) = b.child(node, label_str) else {
+                        break;
+                    };
+                    node = child;
+                    let slot = &b.nodes[node as usize];
+                    let (cand, slot_mask) = if is_last {
+                        (slot.exact, MASK_EXACT)
+                    } else {
+                        (slot.dot, MASK_DOT)
+                    };
+                    if let Some(v) = cand {
+                        let chosen = if is_active(v) {
+                            Some(v)
+                        } else {
+                            b.overflow
+                                .get(&(node, slot_mask))
+                                .and_then(|vals| vals.iter().copied().find(|&ov| is_active(ov)))
+                        };
+                        if let Some(v) = chosen {
+                            best = Some(match best {
+                                Some(cur) => cur.min(v),
+                                None => v,
+                            });
+                        }
+                    }
+                    if is_last {
+                        break;
+                    }
+                }
+                best
+            }
+            TrieState::Sealed(s) => {
+                let mut node = 0usize;
+                let mut remaining = lower_domain.as_bytes();
+                loop {
+                    let (label, is_last) = match remaining.iter().rposition(|&c| c == b'.') {
+                        Some(dot) => {
+                            let label = &remaining[dot + 1..];
+                            remaining = &remaining[..dot];
+                            (label, false)
+                        }
+                        None => (remaining, true),
+                    };
+                    let Some(child) = s.find_child(node, label) else {
+                        break;
+                    };
+                    node = child;
+                    let (cand, slot_mask) = if is_last {
+                        (s.exact(node).copied(), MASK_EXACT)
+                    } else {
+                        (s.dot(node).copied(), MASK_DOT)
+                    };
+                    if let Some(v) = cand {
+                        let chosen = if is_active(v) {
+                            Some(v)
+                        } else {
+                            s.overflow
+                                .get(&(node as u32, slot_mask))
+                                .and_then(|vals| vals.iter().copied().find(|&ov| is_active(ov)))
+                        };
+                        if let Some(v) = chosen {
+                            best = Some(match best {
+                                Some(cur) => cur.min(v),
+                                None => v,
+                            });
+                        }
+                    }
+                    if is_last {
+                        break;
+                    }
+                }
+                best
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn heap_bytes(&self) -> usize {
         match &self.state {
@@ -708,5 +994,56 @@ mod tests {
                 "mismatch for query {q:?}"
             );
         }
+    }
+
+    #[test]
+    fn sealed_labels_are_lexicographically_sorted_and_multi_filter_works() {
+        let mut trie = DomainTrie::<u32>::new();
+        trie.insert_suffix_multi("zeta.com", 1);
+        trie.insert_suffix_multi("alpha.com", 2);
+        trie.insert_suffix_multi("zeta.com", 5);
+        trie.insert_exact_multi("sub.zeta.com", 7);
+        trie.insert_exact_multi("sub.zeta.com", 9);
+        trie.insert_exact_multi("beta.org", 3);
+        trie.seal();
+
+        // Verify labels arena is in strictly ascending lexicographic order.
+        if let TrieState::Sealed(ref s) = trie.state {
+            let mut prev: Option<&[u8]> = None;
+            let mut start = 0usize;
+            for (i, &b) in s.labels.iter().enumerate() {
+                if b == b'.' {
+                    let lbl = &s.labels[start..i];
+                    if let Some(p) = prev {
+                        assert!(p < lbl, "labels out of order: {:?} >= {:?}", p, lbl);
+                    }
+                    prev = Some(lbl);
+                    start = i + 1;
+                }
+            }
+            assert_eq!(start, s.labels.len());
+        } else {
+            panic!("expected sealed trie");
+        }
+
+        // All active -> rule 1 wins for sub.zeta.com.
+        assert_eq!(trie.search_min_filtered("sub.zeta.com", |_| true), Some(1));
+        // Remove rule 1 -> shadowed suffix rule 5 wins over exact rule 7.
+        assert_eq!(
+            trie.search_min_filtered("sub.zeta.com", |id| id != 1),
+            Some(5)
+        );
+        // Remove rules 1 and 5 -> exact rule 7 wins.
+        assert_eq!(
+            trie.search_min_filtered("sub.zeta.com", |id| id != 1 && id != 5),
+            Some(7)
+        );
+        // Remove rules 1, 5, 7 -> shadowed exact rule 9 wins.
+        assert_eq!(
+            trie.search_min_filtered("sub.zeta.com", |id| id == 9),
+            Some(9)
+        );
+        // Remove all matching -> None.
+        assert_eq!(trie.search_min_filtered("sub.zeta.com", |_| false), None);
     }
 }

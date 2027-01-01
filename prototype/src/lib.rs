@@ -333,12 +333,14 @@ mod remnanode_api_socket_tests {
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// Freed pages go back within a tenth of a second, so idle memory stays low.
+/// Tuned for high-throughput proxy relays: per-CPU arenas scale with core count
+/// without bloating small VMs, tcache_max=131072 caches 64-128 KiB relay/TLS
+/// buffers thread-locally, and 500 ms decay avoids burst page-fault churn.
 #[cfg(target_env = "musl")]
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static malloc_conf: &[u8] =
-    b"background_thread:true,narenas:4,dirty_decay_ms:100,muzzy_decay_ms:0,thp:never,metadata_thp:disabled,tcache_max:32768\0";
+    b"background_thread:true,percpu_arena:percpu,dirty_decay_ms:500,muzzy_decay_ms:500,thp:never,metadata_thp:disabled,tcache_max:131072\0";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -553,6 +555,69 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     })
 }
 
+/// Executes purely synchronous CLI subcommands without spinning up a
+/// multi-threaded Tokio runtime. Returns `None` when the command requires async.
+pub fn try_run_sync_cli() -> Option<Result<()>> {
+    i18n::init_from_env();
+    let (cli_lang, raw_args) = match strip_lang_flag(std::env::args().skip(1)) {
+        Ok(pair) => pair,
+        Err(err) => return Some(Err(err)),
+    };
+    if let Some(lang) = cli_lang {
+        i18n::set_cli_language(lang);
+    }
+    let action = match parse_cli(raw_args) {
+        Ok(action) => action,
+        Err(_) => return None,
+    };
+    match action {
+        CliAction::Version => {
+            cli::allow_sigpipe();
+            println!("{}", version::banner());
+            println!("{}", i18n::t(i18n::Msg::VersionTagline));
+            Some(Ok(()))
+        }
+        CliAction::Help(topic) => {
+            cli::allow_sigpipe();
+            cli::print_help_for(topic.as_deref());
+            Some(Ok(()))
+        }
+        CliAction::Uuid(args) => {
+            cli::allow_sigpipe();
+            Some(cli::run_uuid(&args))
+        }
+        CliAction::X25519 { args, std_encoding } => {
+            cli::allow_sigpipe();
+            Some(cli::run_x25519(&args, std_encoding))
+        }
+        CliAction::Ed25519(args) => {
+            cli::allow_sigpipe();
+            Some(cli::run_ed25519(&args))
+        }
+        CliAction::Mldsa65(args) => {
+            cli::allow_sigpipe();
+            Some(cli::run_mldsa65(&args))
+        }
+        CliAction::Mlkem768(args) => {
+            cli::allow_sigpipe();
+            Some(cli::run_mlkem768(&args))
+        }
+        CliAction::VlessEnc => {
+            cli::allow_sigpipe();
+            Some(cli::run_vlessenc())
+        }
+        CliAction::Base64(args) => {
+            cli::allow_sigpipe();
+            Some(cli::run_base64(&args))
+        }
+        CliAction::Convert(args) => {
+            cli::allow_sigpipe();
+            Some(cli::run_convert(&args))
+        }
+        _ => None,
+    }
+}
+
 pub async fn run_cli() -> Result<()> {
     i18n::init_from_env();
     let (cli_lang, raw_args) = strip_lang_flag(std::env::args().skip(1))?;
@@ -753,68 +818,61 @@ pub async fn run_cli() -> Result<()> {
     for inbound_cfg in std::mem::take(&mut config.anytls) {
         let addr = parse_tcp_inbound_addr(inbound_cfg.listen.as_deref(), inbound_cfg.port)?;
         let inbound = Arc::new(anytls::AnyTlsInbound::new(inbound_cfg)?);
-        let listener = TcpListener::bind(addr)
-            .await
+        let listener = bind_tcp_listener(addr, &SocketOptions::default())
             .with_context(|| format!("bind anytls inbound on {addr}"))?;
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
-        let mut shutdown = shutdown_rx.clone();
-        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
+        let traffic = config.state.stats.clone();
+        let mut acceptor = inbound_pipeline::TcpAcceptor::new(
+            listener,
+            "anytls".to_owned(),
+            "anytls",
+            traffic.clone(),
+            shutdown_rx.clone(),
+        );
         services.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    accepted = accept_tcp(&listener) => {
-                        let (tcp, peer) = match accepted {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                log::warn("proxy/anytls", &format!("accept failed: {err}"));
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                continue;
-                            }
-                        };
-                        let Ok(slot) = slots.clone().try_acquire_owned() else {
-                            drop(tcp);
-                            continue;
-                        };
-                        let inbound = inbound.clone();
-                        let backend = backend.clone();
-                        tokio::spawn(async move {
-                            let _slot = slot;
-                            match inbound.accept(tcp).await {
-                                Ok((user_name, session)) => {
-                                    if let Some(mut accept_rx) = session.take_accept_rx() {
-                                        while let Some((target, stream)) = accept_rx.recv().await {
-                                            let backend = backend.clone();
-                                            let user_name = user_name.clone();
-                                            tokio::spawn(async move {
-                                                if let Err(err) = forward_tcp_stream(
-                                                    backend,
-                                                    "anytls",
-                                                    &user_name,
-                                                    peer,
-                                                    local_addr,
-                                                    target,
-                                                    stream,
-                                                )
-                                                .await
-                                                {
-                                                    log::warn(
-                                                        "proxy/anytls",
-                                                        &format!("forward failed: {err}"),
-                                                    );
-                                                }
-                                            });
+            while let Some(accepted) = acceptor.next().await? {
+                let inbound = inbound.clone();
+                let backend = backend.clone();
+                let traffic = traffic.clone();
+                tokio::spawn(async move {
+                    let _slot = accepted._slot;
+                    let _active = accepted._active;
+                    match inbound.accept(accepted.socket).await {
+                        Ok((user_name, session)) => {
+                            let user_name: Arc<str> = Arc::from(user_name);
+                            if let Some(mut accept_rx) = session.take_accept_rx() {
+                                while let Some((target, stream)) = accept_rx.recv().await {
+                                    let backend = backend.clone();
+                                    let traffic = traffic.clone();
+                                    let user_name = Arc::clone(&user_name);
+                                    tokio::spawn(async move {
+                                        if let Err(err) = forward_tcp_stream(
+                                            backend,
+                                            traffic,
+                                            "anytls",
+                                            &user_name,
+                                            accepted.peer,
+                                            local_addr,
+                                            target,
+                                            stream,
+                                        )
+                                        .await
+                                        {
+                                            log::warn(
+                                                "proxy/anytls",
+                                                &format!("forward failed: {err}"),
+                                            );
                                         }
-                                    }
-                                }
-                                Err(err) => {
-                                    log::warn("proxy/anytls", &format!("handshake failed: {err}"));
+                                    });
                                 }
                             }
-                        });
+                        }
+                        Err(err) => {
+                            log::warn("proxy/anytls", &format!("handshake failed: {err}"));
+                        }
                     }
-                }
+                });
             }
             Ok(())
         });
@@ -822,146 +880,118 @@ pub async fn run_cli() -> Result<()> {
     for inbound_cfg in std::mem::take(&mut config.shadowtls) {
         let addr = parse_tcp_inbound_addr(inbound_cfg.listen.as_deref(), inbound_cfg.port)?;
         let inbound = Arc::new(shadowtls::ShadowTlsInbound::new(inbound_cfg));
-        let listener = TcpListener::bind(addr)
-            .await
+        let listener = bind_tcp_listener(addr, &SocketOptions::default())
             .with_context(|| format!("bind shadowtls inbound on {addr}"))?;
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
-        let mut shutdown = shutdown_rx.clone();
-        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
+        let traffic = config.state.stats.clone();
+        let mut acceptor = inbound_pipeline::TcpAcceptor::new(
+            listener,
+            "shadowtls".to_owned(),
+            "shadowtls",
+            traffic.clone(),
+            shutdown_rx.clone(),
+        );
         services.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    accepted = accept_tcp(&listener) => {
-                        let (tcp, peer) = match accepted {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                log::warn("proxy/shadowtls", &format!("accept failed: {err}"));
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                continue;
+            while let Some(accepted) = acceptor.next().await? {
+                let inbound = inbound.clone();
+                let backend = backend.clone();
+                let traffic = traffic.clone();
+                tokio::spawn(async move {
+                    let _slot = accepted._slot;
+                    let _active = accepted._active;
+                    match inbound.accept(accepted.socket).await {
+                        Ok(shadowtls::ShadowTlsAcceptResult::Authenticated { user, stream }) => {
+                            let hs = &inbound.config().handshake;
+                            let host = match hs.server.parse::<std::net::IpAddr>() {
+                                Ok(ip) => routing::Host::Ip(ip),
+                                Err(_) => routing::Host::Name(hs.server.clone()),
+                            };
+                            let target = routing::Target {
+                                host,
+                                port: hs.port,
+                            };
+                            if let Err(err) = forward_tcp_stream(
+                                backend,
+                                traffic,
+                                "shadowtls",
+                                &user.name,
+                                accepted.peer,
+                                local_addr,
+                                target,
+                                stream,
+                            )
+                            .await
+                            {
+                                log::warn(
+                                    "proxy/shadowtls",
+                                    &format!("forward failed: {err}"),
+                                );
                             }
-                        };
-                        let Ok(slot) = slots.clone().try_acquire_owned() else {
-                            drop(tcp);
-                            continue;
-                        };
-                        let inbound = inbound.clone();
-                        let backend = backend.clone();
-                        tokio::spawn(async move {
-                            let _slot = slot;
-                            match inbound.accept(tcp).await {
-                                Ok(shadowtls::ShadowTlsAcceptResult::Authenticated {
-                                    user,
-                                    stream,
-                                }) => {
-                                    let hs = &inbound.config().handshake;
-                                    let host = match hs.server.parse::<std::net::IpAddr>() {
-                                        Ok(ip) => routing::Host::Ip(ip),
-                                        Err(_) => routing::Host::Name(hs.server.clone()),
-                                    };
-                                    let target = routing::Target {
-                                        host,
-                                        port: hs.port,
-                                    };
-                                    if let Err(err) = forward_tcp_stream(
-                                        backend,
-                                        "shadowtls",
-                                        &user.name,
-                                        peer,
-                                        local_addr,
-                                        target,
-                                        stream,
-                                    )
-                                    .await
-                                    {
-                                        log::warn(
-                                            "proxy/shadowtls",
-                                            &format!("forward failed: {err}"),
-                                        );
-                                    }
-                                }
-                                Ok(shadowtls::ShadowTlsAcceptResult::FallbackCompleted) => {}
-                                Err(err) => {
-                                    log::warn(
-                                        "proxy/shadowtls",
-                                        &format!("handshake failed: {err}"),
-                                    );
-                                }
-                            }
-                        });
+                        }
+                        Ok(shadowtls::ShadowTlsAcceptResult::FallbackCompleted) => {}
+                        Err(err) => {
+                            log::warn("proxy/shadowtls", &format!("handshake failed: {err}"));
+                        }
                     }
-                }
+                });
             }
             Ok(())
         });
     }
     for inbound_cfg in std::mem::take(&mut config.naive) {
         let addr = parse_tcp_inbound_addr(inbound_cfg.listen.as_deref(), inbound_cfg.port)?;
-        let tag = if inbound_cfg.tag.is_empty() {
+        let tag_str = if inbound_cfg.tag.is_empty() {
             "naive".to_owned()
         } else {
             inbound_cfg.tag.clone()
         };
+        let tag: Arc<str> = Arc::from(tag_str.as_str());
         let inbound = Arc::new(naive::NaiveInbound::new(inbound_cfg));
-        let listener = TcpListener::bind(addr)
-            .await
+        let listener = bind_tcp_listener(addr, &SocketOptions::default())
             .with_context(|| format!("bind naive inbound on {addr}"))?;
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
-        let mut shutdown = shutdown_rx.clone();
-        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
+        let traffic = config.state.stats.clone();
+        let mut acceptor = inbound_pipeline::TcpAcceptor::new(
+            listener,
+            tag_str,
+            "naive",
+            traffic.clone(),
+            shutdown_rx.clone(),
+        );
         services.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    accepted = accept_tcp(&listener) => {
-                        let (tcp, peer) = match accepted {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                log::warn("proxy/naive", &format!("accept failed: {err}"));
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                continue;
+            while let Some(accepted) = acceptor.next().await? {
+                let inbound = inbound.clone();
+                let backend = backend.clone();
+                let traffic = traffic.clone();
+                let tag = Arc::clone(&tag);
+                tokio::spawn(async move {
+                    let _slot = accepted._slot;
+                    let _active = accepted._active;
+                    let peer = accepted.peer;
+                    let res = inbound
+                        .accept_h2(accepted.socket, move |target_str, user, stream| {
+                            let backend = backend.clone();
+                            let traffic = traffic.clone();
+                            let tag = Arc::clone(&tag);
+                            async move {
+                                let target = parse_target_authority(&target_str)?;
+                                let email = user
+                                    .as_ref()
+                                    .map(|u| u.username.as_str())
+                                    .unwrap_or("");
+                                forward_tcp_stream(
+                                    backend, traffic, &tag, email, peer, local_addr, target, stream,
+                                )
+                                .await
                             }
-                        };
-                        let Ok(slot) = slots.clone().try_acquire_owned() else {
-                            drop(tcp);
-                            continue;
-                        };
-                        let inbound = inbound.clone();
-                        let backend = backend.clone();
-                        let tag = tag.clone();
-                        tokio::spawn(async move {
-                            let _slot = slot;
-                            let res = inbound
-                                .accept_h2(tcp, move |target_str, user, stream| {
-                                    let backend = backend.clone();
-                                    let tag = tag.clone();
-                                    async move {
-                                        let target = parse_target_authority(&target_str)?;
-                                        let email = user
-                                            .as_ref()
-                                            .map(|u| u.username.as_str())
-                                            .unwrap_or("");
-                                        forward_tcp_stream(
-                                            backend,
-                                            &tag,
-                                            email,
-                                            peer,
-                                            local_addr,
-                                            target,
-                                            stream,
-                                        )
-                                        .await
-                                    }
-                                })
-                                .await;
-                            if let Err(err) = res {
-                                log::warn("proxy/naive", &format!("connection failed: {err}"));
-                            }
-                        });
+                        })
+                        .await;
+                    if let Err(err) = res {
+                        log::warn("proxy/naive", &format!("connection failed: {err}"));
                     }
-                }
+                });
             }
             Ok(())
         });
@@ -969,67 +999,59 @@ pub async fn run_cli() -> Result<()> {
     for inbound_cfg in std::mem::take(&mut config.mieru) {
         let addr = parse_tcp_inbound_addr(inbound_cfg.listen.as_deref(), inbound_cfg.port)?;
         let inbound = Arc::new(mieru::MieruInbound::new(inbound_cfg));
-        let listener = TcpListener::bind(addr)
-            .await
+        let listener = bind_tcp_listener(addr, &SocketOptions::default())
             .with_context(|| format!("bind mieru inbound on {addr}"))?;
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
-        let mut shutdown = shutdown_rx.clone();
-        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
+        let traffic = config.state.stats.clone();
+        let mut acceptor = inbound_pipeline::TcpAcceptor::new(
+            listener,
+            "mieru".to_owned(),
+            "mieru",
+            traffic.clone(),
+            shutdown_rx.clone(),
+        );
         services.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    accepted = accept_tcp(&listener) => {
-                        let (tcp, peer) = match accepted {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                log::warn("proxy/mieru", &format!("accept failed: {err}"));
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                continue;
-                            }
-                        };
-                        let Ok(slot) = slots.clone().try_acquire_owned() else {
-                            drop(tcp);
-                            continue;
-                        };
-                        let inbound = inbound.clone();
-                        let backend = backend.clone();
-                        tokio::spawn(async move {
-                            let _slot = slot;
-                            match inbound.accept(tcp).await {
-                                Ok((user, session)) => {
-                                    while let Some((target, stream)) = session.accept_stream().await
+            while let Some(accepted) = acceptor.next().await? {
+                let inbound = inbound.clone();
+                let backend = backend.clone();
+                let traffic = traffic.clone();
+                tokio::spawn(async move {
+                    let _slot = accepted._slot;
+                    let _active = accepted._active;
+                    match inbound.accept(accepted.socket).await {
+                        Ok((user, session)) => {
+                            let user_name: Arc<str> = Arc::from(user.name);
+                            while let Some((target, stream)) = session.accept_stream().await {
+                                let backend = backend.clone();
+                                let traffic = traffic.clone();
+                                let user_name = Arc::clone(&user_name);
+                                tokio::spawn(async move {
+                                    if let Err(err) = forward_tcp_stream(
+                                        backend,
+                                        traffic,
+                                        "mieru",
+                                        &user_name,
+                                        accepted.peer,
+                                        local_addr,
+                                        target,
+                                        stream,
+                                    )
+                                    .await
                                     {
-                                        let backend = backend.clone();
-                                        let user_name = user.name.clone();
-                                        tokio::spawn(async move {
-                                            if let Err(err) = forward_tcp_stream(
-                                                backend,
-                                                "mieru",
-                                                &user_name,
-                                                peer,
-                                                local_addr,
-                                                target,
-                                                stream,
-                                            )
-                                            .await
-                                            {
-                                                log::warn(
-                                                    "proxy/mieru",
-                                                    &format!("forward failed: {err}"),
-                                                );
-                                            }
-                                        });
+                                        log::warn(
+                                            "proxy/mieru",
+                                            &format!("forward failed: {err}"),
+                                        );
                                     }
-                                }
-                                Err(err) => {
-                                    log::warn("proxy/mieru", &format!("handshake failed: {err}"));
-                                }
+                                });
                             }
-                        });
+                        }
+                        Err(err) => {
+                            log::warn("proxy/mieru", &format!("handshake failed: {err}"));
+                        }
                     }
-                }
+                });
             }
             Ok(())
         });
@@ -1155,17 +1177,19 @@ fn parse_target_authority(authority: &str) -> Result<routing::Target> {
     Ok(routing::Target { host, port })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_tcp_stream<S>(
     backend: Arc<Backend>,
+    traffic: Arc<Traffic>,
     inbound_tag: &str,
     email: &str,
     peer: SocketAddr,
     listener: SocketAddr,
     target: routing::Target,
-    mut stream: S,
+    stream: S,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: Tunnel,
 {
     let flow = Flow {
         inbound: inbound_tag,
@@ -1175,16 +1199,17 @@ where
         peer,
         listener,
     };
-    let (mut tunnel, _) = backend
-        .open_tcp(
-            flow,
-            &target,
-            &sniff::Sniffing::default(),
-            &sniff::Detected::default(),
-        )
-        .await?;
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tunnel).await;
-    Ok(())
+    let origin = open_metered_tcp_level(
+        &backend,
+        &target,
+        &sniff::Sniffing::default(),
+        flow,
+        traffic,
+        &sniff::Detected::default(),
+        0,
+    )
+    .await?;
+    relay_plain_tcp_with_reply(stream, origin, ReplyHeader::Empty, Vec::new()).await
 }
 
 pub(crate) fn bind(inbound: &Inbound, address: SocketAddr) -> Result<TcpListener> {
@@ -1597,12 +1622,19 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     traffic: Arc<Traffic>,
     handshake_done: std::time::Instant,
 ) -> Result<()> {
+    let mut prefetched_user: Option<(Uuid, state::User)> = None;
     if !inbound.fallbacks.is_empty() {
         // Anchor the header/fallback read timeout to TLS handshake completion
         // rather than restarting it after the first data byte.
         let header_budget = CONNECT_TIMEOUT.saturating_sub(handshake_done.elapsed());
-        let head = match timeout(header_budget, stream.peek()).await {
-            Ok(result) => result?.to_vec(),
+        let mut head_buf = [0u8; 280];
+        let head_len = match timeout(header_budget, stream.peek()).await {
+            Ok(result) => {
+                let slice = result?;
+                let len = slice.len().min(head_buf.len());
+                head_buf[..len].copy_from_slice(&slice[..len]);
+                len
+            }
             Err(_elapsed) => {
                 // On idle h2 timeout before first client bytes, send GOAWAY (NO_ERROR).
                 if stream.alpn().eq_ignore_ascii_case("h2") {
@@ -1615,6 +1647,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 return Ok(());
             }
         };
+        let head = &head_buf[..head_len];
         // Closed without a word: Xray does not fall back either.
         if head.is_empty() {
             return Ok(());
@@ -1628,17 +1661,21 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         } else {
             false
         };
-        let ours = head.len() >= 18
-            && head[0] == 0
-            && valid_command
-            && Uuid::from_slice(&head[1..17]).is_ok_and(|id| {
-                inbound
-                    .users
-                    .read()
-                    .unwrap()
-                    .contains_key(&state::user_key(id))
-            });
-        if retired::opens_as_trojan(&head) {
+        let ours = if head.len() >= 18 && head[0] == 0 && valid_command {
+            if let Ok(id) = Uuid::from_slice(&head[1..17]) {
+                if let Some(u) = inbound.users.read().unwrap().get(&state::user_key(id)).cloned() {
+                    prefetched_user = Some((id, u));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if retired::opens_as_trojan(head) {
             // Logged only: the client is answered like any stranger.
             log::warn(
                 "proxy/vless/inbound",
@@ -1649,7 +1686,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             // When ALPN negotiated h2 and the client did not send the HTTP/2
             // connection preface, respond with GOAWAY (PROTOCOL_ERROR) instead
             // of forwarding non-h2 bytes to an h2c backend.
-            if stream.alpn().eq_ignore_ascii_case("h2") && !fallback::is_h2_preface(&head) {
+            if stream.alpn().eq_ignore_ascii_case("h2") && !fallback::is_h2_preface(head) {
                 let _ = stream
                     .write_all(&fallback::h2_goaway_frame(fallback::H2_PROTOCOL_ERROR))
                     .await;
@@ -1661,7 +1698,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 &inbound.fallbacks,
                 stream.server_name(),
                 stream.alpn(),
-                &head,
+                head,
             )
             .context("no fallback matches this connection")?;
             let site = RealitySite {
@@ -1680,14 +1717,14 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let (mut target_read, mut target_write) = tokio::io::split(target.io());
             let progress = half_close::Progress::default();
             let up = async {
-                let mut reader = progress.reader(&mut client_read);
-                half_close::copy(&mut reader, &mut target_write).await?;
+                half_close::copy_progress(&mut client_read, &mut target_write, progress.clone())
+                    .await?;
                 let _ = target_write.shutdown().await;
                 Ok::<_, anyhow::Error>(())
             };
             let down = async {
-                let mut reader = progress.reader(&mut target_read);
-                half_close::copy(&mut reader, &mut client_write).await?;
+                half_close::copy_progress(&mut target_read, &mut client_write, progress.clone())
+                    .await?;
                 let _ = client_write.shutdown().await;
                 Ok::<_, anyhow::Error>(())
             };
@@ -1707,7 +1744,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let direct = stream.direct_read_control();
-    vless_session(
+    vless_session_with_user(
         stream,
         peer,
         listener,
@@ -1715,6 +1752,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         backend,
         traffic,
         Some(direct),
+        prefetched_user,
     )
     .await
 }
@@ -1732,11 +1770,12 @@ pub(crate) async fn serve(
     };
     let mut acceptor =
         inbound_pipeline::TcpAcceptor::new(listener, tag, label, traffic.clone(), shutdown);
+    let acceptor_addr = acceptor.local_addr()?;
     log::info(
         "transport/internet/tcp",
         &format!(
             "listening tcp on {} [{}, {}]",
-            acceptor.local_addr()?,
+            acceptor_addr,
             acceptor.tag(),
             acceptor.protocol(),
         ),
@@ -1748,8 +1787,15 @@ pub(crate) async fn serve(
         tokio::spawn(async move {
             let _slot = accepted._slot;
             let _active = accepted._active;
-            if let Err(error) =
-                session(accepted.socket, accepted.peer, &inbound, &backend, traffic).await
+            if let Err(error) = session(
+                accepted.socket,
+                accepted.peer,
+                acceptor_addr,
+                &inbound,
+                &backend,
+                traffic,
+            )
+            .await
             {
                 inbound_pipeline::log_inbound_error(
                     &inbound.tag,
@@ -1787,6 +1833,20 @@ fn is_fd_exhaustion(error: &std::io::Error) -> bool {
 /// Go ignores the `SetNoDelay` error; a peer that already reset must not kill the listener.
 fn enable_nodelay(socket: &TcpStream) {
     let _ = socket.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                (&raw const one).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
 }
 
 async fn accept_tcp(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -1827,6 +1887,7 @@ fn canonical_address(address: SocketAddr) -> SocketAddr {
 async fn session(
     mut socket: TcpStream,
     peer: SocketAddr,
+    acceptor_addr: SocketAddr,
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
@@ -1836,7 +1897,11 @@ async fn session(
         u64::try_from(inbound.socket_options.tcp_keep_alive_idle).unwrap_or(0),
         u64::try_from(inbound.socket_options.tcp_keep_alive_interval).unwrap_or(0),
     )?;
-    let local_listener = canonical_address(socket.local_addr()?);
+    let local_listener = if acceptor_addr.ip().is_unspecified() {
+        canonical_address(socket.local_addr()?)
+    } else {
+        canonical_address(acceptor_addr)
+    };
     // Trust is decided by the configured listener, not by the accepted
     // socket's local address: a wildcard 0.0.0.0 listener must not trust a
     // loopback peer just because this connection arrived on loopback.
@@ -1849,7 +1914,7 @@ async fn session(
         .unwrap_or(local_listener);
     let finalmask_proxy = inbound
         .fragment
-        .as_ref()
+        .as_deref()
         .is_some_and(finalmask::Fragment::has_proxy_protocol);
     ensure!(
         !(finalmask_proxy && inbound.socket_options.accept_proxy_protocol),
@@ -1888,10 +1953,9 @@ async fn session(
         .as_ref()
         .filter(|m| m.needs_stream_wrapper())
     {
-        let masked =
-            Arc::new(mask.clone())
-                .wrap_tcp(socket, true)
-                .with_addrs(local_listener, peer, None);
+        let masked = Arc::clone(mask)
+            .wrap_tcp(socket, true)
+            .with_addrs(local_listener, peer, None);
         let masked = match proxy_source {
             Some(source) => masked.with_proxy_source(source),
             None => masked,
@@ -1928,7 +1992,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Some(destination) => {
                     let site = RealitySite {
                         target: destination,
-                        fragment: inbound.fragment.as_ref(),
+                        fragment: inbound.fragment.as_deref(),
                         proxy_version: *fallback_proxy_version,
                         limits: *fallback_limits,
                         peer,
@@ -1976,7 +2040,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             socket,
                             tls.clone(),
                             Vec::new(),
-                            inbound.fragment.as_ref(),
+                            inbound.fragment.as_deref(),
                         ),
                     )
                     .await;
@@ -2055,7 +2119,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     socket,
                     tls.current(),
                     Vec::new(),
-                    inbound.fragment.as_ref(),
+                    inbound.fragment.as_deref(),
                 ),
             )
             .await??;
@@ -2087,7 +2151,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     socket,
                     tls.current(),
                     Vec::new(),
-                    inbound.fragment.as_ref(),
+                    inbound.fragment.as_deref(),
                 ),
             )
             .await??;
@@ -2104,7 +2168,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     socket,
                     tls.current(),
                     Vec::new(),
-                    inbound.fragment.as_ref(),
+                    inbound.fragment.as_deref(),
                 ),
             )
             .await??;
@@ -2231,11 +2295,13 @@ impl RealitySite<'_> {
 
     /// Sends the PROXY header, if configured, and what the client has sent so far.
     async fn forward(&self, site: &mut RealityConnection, preface: &[u8]) -> Result<()> {
-        let mut hello = if self.proxy_version != 0 {
-            proxy_protocol::encode(self.proxy_version, self.peer, self.listener)?
-        } else {
-            Vec::new()
-        };
+        if self.proxy_version == 0 {
+            if !preface.is_empty() {
+                timeout(CONNECT_TIMEOUT, site.io().write_all(preface)).await??;
+            }
+            return Ok(());
+        }
+        let mut hello = proxy_protocol::encode(self.proxy_version, self.peer, self.listener)?;
         hello.extend_from_slice(preface);
         timeout(CONNECT_TIMEOUT, site.io().write_all(&hello)).await??;
         Ok(())
@@ -2320,23 +2386,29 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .try_acquire()
         .map_err(|_| anyhow::anyhow!("fallback connection limit reached"))?;
     if let (Some(fragment), false) = (fragment, limits.enabled()) {
-        let (mut client_read, mut client_write) = tokio::io::split(socket);
+        let (mut client_read, mut client_write) = split_stream(socket);
         let (mut site_read, mut site_write) = tokio::io::split(site.io());
         let progress = half_close::Progress::default();
         let up = async {
-            let mut reader = progress.reader(&mut client_read);
-            half_close::copy(&mut reader, &mut site_write).await?;
+            half_close::copy_progress(&mut client_read, &mut site_write, progress.clone()).await?;
             let _ = site_write.shutdown().await;
             Ok::<_, anyhow::Error>(())
         };
         let down = async {
-            let mut first = vec![0; 16 * 1024];
-            let length = site_read.read(&mut first).await?;
+            let mut first = half_close::take_buffer();
+            let read_res = site_read.read(&mut first[..16 * 1024]).await;
+            let length = match read_res {
+                Ok(n) => n,
+                Err(err) => {
+                    half_close::give_buffer(first);
+                    return Err(err.into());
+                }
+            };
             progress.add(length);
-            fragment.write(&mut client_write, &first[..length]).await?;
-            drop(first);
-            let mut reader = progress.reader(&mut site_read);
-            half_close::copy(&mut reader, &mut client_write).await?;
+            let write_res = fragment.write(&mut client_write, &first[..length]).await;
+            half_close::give_buffer(first);
+            write_res?;
+            half_close::copy_progress(&mut site_read, &mut client_write, progress.clone()).await?;
             let _ = client_write.shutdown().await;
             Ok::<_, anyhow::Error>(())
         };
@@ -2355,41 +2427,61 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return Ok(());
     }
     if limits.enabled() {
-        let (mut client_read, mut client_write) = tokio::io::split(socket);
-        let (mut site_read, mut site_write) = match site {
-            RealityConnection::Tcp(site) => {
-                let (read, write) = site.into_split();
-                (Box::new(read) as SiteRead, Box::new(write) as SiteWrite)
+        let (mut client_read, mut client_write) = split_stream(socket);
+        let progress = half_close::Progress::default();
+        match site {
+            RealityConnection::Tcp(mut site) => {
+                let (mut site_read, mut site_write) = site.split();
+                let up = async {
+                    let mut reader = progress.reader(&mut client_read);
+                    fallback_limit::copy(&mut reader, &mut site_write, limits.upload).await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let down = async {
+                    let mut reader = progress.reader(&mut site_read);
+                    fallback_limit::copy(&mut reader, &mut client_write, limits.download).await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                half_close::until_idle(
+                    half_close::join_with_timeouts(
+                        up,
+                        down,
+                        progress.clone(),
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                    ),
+                    progress.clone(),
+                    FALLBACK_CONN_IDLE,
+                )
+                .await?;
             }
             #[cfg(unix)]
-            RealityConnection::Unix(site) => {
-                let (read, write) = site.into_split();
-                (Box::new(read) as SiteRead, Box::new(write) as SiteWrite)
+            RealityConnection::Unix(mut site) => {
+                let (mut site_read, mut site_write) = site.split();
+                let up = async {
+                    let mut reader = progress.reader(&mut client_read);
+                    fallback_limit::copy(&mut reader, &mut site_write, limits.upload).await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let down = async {
+                    let mut reader = progress.reader(&mut site_read);
+                    fallback_limit::copy(&mut reader, &mut client_write, limits.download).await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                half_close::until_idle(
+                    half_close::join_with_timeouts(
+                        up,
+                        down,
+                        progress.clone(),
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                    ),
+                    progress.clone(),
+                    FALLBACK_CONN_IDLE,
+                )
+                .await?;
             }
-        };
-        let progress = half_close::Progress::default();
-        let up = async {
-            let mut reader = progress.reader(&mut client_read);
-            fallback_limit::copy(&mut reader, &mut site_write, limits.upload).await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let down = async {
-            let mut reader = progress.reader(&mut site_read);
-            fallback_limit::copy(&mut reader, &mut client_write, limits.download).await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        half_close::until_idle(
-            half_close::join_with_timeouts(
-                up,
-                down,
-                progress.clone(),
-                FALLBACK_HALF_CLOSE_TIMEOUT,
-                FALLBACK_HALF_CLOSE_TIMEOUT,
-            ),
-            progress.clone(),
-            FALLBACK_CONN_IDLE,
-        )
-        .await?;
+        }
         return Ok(());
     }
     match site {
@@ -2406,18 +2498,16 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 )
                 .await?;
             } else {
-                let (mut cr, mut cw) = tokio::io::split(socket);
+                let (mut cr, mut cw) = split_stream(socket);
                 let (mut sr, mut sw) = site.split();
                 let progress = half_close::Progress::default();
                 let up = async {
-                    let mut reader = progress.reader(&mut cr);
-                    half_close::copy(&mut reader, &mut sw).await?;
+                    half_close::copy_progress(&mut cr, &mut sw, progress.clone()).await?;
                     let _ = sw.shutdown().await;
                     Ok::<_, anyhow::Error>(())
                 };
                 let down = async {
-                    let mut reader = progress.reader(&mut sr);
-                    half_close::copy(&mut reader, &mut cw).await?;
+                    half_close::copy_progress(&mut sr, &mut cw, progress.clone()).await?;
                     let _ = cw.shutdown().await;
                     Ok::<_, anyhow::Error>(())
                 };
@@ -2437,18 +2527,16 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         #[cfg(unix)]
         RealityConnection::Unix(mut site) => {
-            let (mut cr, mut cw) = tokio::io::split(socket);
+            let (mut cr, mut cw) = split_stream(socket);
             let (mut sr, mut sw) = site.split();
             let progress = half_close::Progress::default();
             let up = async {
-                let mut reader = progress.reader(&mut cr);
-                half_close::copy(&mut reader, &mut sw).await?;
+                half_close::copy_progress(&mut cr, &mut sw, progress.clone()).await?;
                 let _ = sw.shutdown().await;
                 Ok::<_, anyhow::Error>(())
             };
             let down = async {
-                let mut reader = progress.reader(&mut sr);
-                half_close::copy(&mut reader, &mut cw).await?;
+                half_close::copy_progress(&mut sr, &mut cw, progress.clone()).await?;
                 let _ = cw.shutdown().await;
                 Ok::<_, anyhow::Error>(())
             };
@@ -2613,6 +2701,35 @@ impl RealityConnection {
     }
 }
 
+async fn resolve_reality_domain_cached(
+    target: &routing::Target,
+) -> Result<Arc<[SocketAddr]>> {
+    const REALITY_DNS_TTL: Duration = Duration::from_secs(30);
+    static CACHE: std::sync::OnceLock<
+        tokio::sync::RwLock<std::collections::HashMap<routing::Target, (Instant, Arc<[SocketAddr]>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()));
+    let now = Instant::now();
+    {
+        let guard = cache.read().await;
+        if let Some((expires, addrs)) = guard.get(target)
+            && now < *expires
+        {
+            return Ok(Arc::clone(addrs));
+        }
+    }
+    let resolved = target.addresses().await?;
+    let addrs: Arc<[SocketAddr]> = resolved.into();
+    {
+        let mut guard = cache.write().await;
+        if guard.len() > 256 {
+            guard.retain(|_, (exp, _)| *exp > now);
+        }
+        guard.insert(target.clone(), (now + REALITY_DNS_TTL, Arc::clone(&addrs)));
+    }
+    Ok(addrs)
+}
+
 async fn connect_reality_target(
     target: &RealityTarget,
     listener: SocketAddr,
@@ -2622,10 +2739,14 @@ async fn connect_reality_target(
             TcpStream::connect(address).await?,
         )?)),
         RealityTarget::Domain(target) => {
-            let mut addresses = target.addresses().await?;
-            addresses.retain(|address| {
-                !RealityTarget::Address(canonical_address(*address)).points_to(listener)
-            });
+            let cached = resolve_reality_domain_cached(target).await?;
+            let addresses: Vec<SocketAddr> = cached
+                .iter()
+                .copied()
+                .filter(|address| {
+                    !RealityTarget::Address(canonical_address(*address)).points_to(listener)
+                })
+                .collect();
             ensure!(
                 !addresses.is_empty(),
                 "REALITY fallback has no usable address"
@@ -2793,18 +2914,50 @@ pub(crate) async fn vless_session(
     traffic: Arc<Traffic>,
     direct: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
+    vless_session_with_user(stream, peer, listener, inbound, backend, traffic, direct, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn vless_session_with_user(
+    stream: impl Tunnel,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    inbound: &Arc<Inbound>,
+    backend: &Arc<Backend>,
+    traffic: Arc<Traffic>,
+    direct: Option<Arc<AtomicBool>>,
+    prefetched_user: Option<(Uuid, state::User)>,
+) -> Result<()> {
     if let Some(decryption) = &inbound.decryption {
         let deadline = request_timeout(&inbound.transport, &traffic.policy)
             .map(|limit| Instant::now() + limit);
         let encrypted = Box::pin(before(deadline, decryption.handshake(stream))).await??;
         return Box::pin(vless_session_inner(
-            encrypted, peer, listener, inbound, backend, traffic, None,
+            encrypted,
+            peer,
+            listener,
+            inbound,
+            backend,
+            traffic,
+            None,
+            prefetched_user,
         ))
         .await;
     }
-    vless_session_inner(stream, peer, listener, inbound, backend, traffic, direct).await
+    vless_session_inner(
+        stream,
+        peer,
+        listener,
+        inbound,
+        backend,
+        traffic,
+        direct,
+        prefetched_user,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn vless_session_inner(
     mut stream: impl Tunnel,
     peer: SocketAddr,
@@ -2813,8 +2966,10 @@ async fn vless_session_inner(
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
     direct: Option<Arc<AtomicBool>>,
+    prefetched_user: Option<(Uuid, state::User)>,
 ) -> Result<()> {
     // One deadline for the whole request, the target included.
+    // Boxed so the 512 B handshake buffer drops before the long-lived relay starts.
     let deadline =
         request_timeout(&inbound.transport, &traffic.policy).map(|limit| Instant::now() + limit);
     let ParsedVlessRequest {
@@ -2824,19 +2979,22 @@ async fn vless_session_inner(
         hint_cap,
         target,
         pending,
-    } = before(deadline, request_header(&mut stream)).await??;
+    } = Box::pin(before(deadline, request_header(&mut stream))).await??;
     let server_hint = if hint_cap >= crate::hints::CAP_V1 {
         traffic.load_sampler.current_hint()
     } else {
         None
     };
-    let user = inbound
-        .users
-        .read()
-        .unwrap()
-        .get(&state::user_key(id))
-        .cloned()
-        .context("invalid VLESS UUID")?;
+    let user = match prefetched_user {
+        Some((uid, u)) if uid == id => u,
+        _ => inbound
+            .users
+            .read()
+            .unwrap()
+            .get(&state::user_key(id))
+            .cloned()
+            .context("invalid VLESS UUID")?,
+    };
     // Subscribe to revocation now: `revoked()` only snapshots the generation on its
     // first poll, so a kick between lookup and the final select would be missed.
     let mut revoked = Box::pin(user.revoked());
@@ -2911,6 +3069,7 @@ async fn vless_session_inner(
         listener,
     };
     let proxy = async {
+        let reply = reply_header(server_hint);
         if let Some(ref reverse_tag) = user.reverse_tag {
             let portal = match backend.as_ref() {
                 Backend::Native(router) => {
@@ -2919,8 +3078,7 @@ async fn vless_session_inner(
                 Backend::Go(_) => None,
             }
             .with_context(|| format!("VLESS reverse portal {reverse_tag:?} not found"))?;
-            let stream = CoalescingReply::new(stream, reply_header(server_hint));
-            let mut bridge = Metered::new(
+            let bridge = Metered::new(
                 portal.accept_bridge().await?,
                 Meter::new_with_id_level(
                     traffic.clone(),
@@ -2933,39 +3091,26 @@ async fn vless_session_inner(
                 ),
             );
             return if vision {
-                if pending.is_empty() {
-                    Box::pin(relay_vision_tcp(
-                        stream,
-                        bridge,
-                        id,
-                        direct.as_deref(),
-                        None,
-                        None,
-                    ))
-                    .await
-                } else {
-                    Box::pin(relay_vision_tcp(
-                        PrefixedStream::new(pending, stream),
-                        bridge,
-                        id,
-                        direct.as_deref(),
-                        None,
-                        None,
-                    ))
-                    .await
-                }
+                Box::pin(relay_vision_tcp(
+                    stream,
+                    bridge,
+                    id,
+                    direct.as_deref(),
+                    None,
+                    None,
+                    reply,
+                    pending,
+                ))
+                .await
             } else {
-                if !pending.is_empty() {
-                    bridge.write_all(&pending).await?;
-                }
-                Box::pin(relay_plain_tcp(stream, bridge)).await
+                Box::pin(relay_plain_tcp_with_reply(stream, bridge, reply, pending)).await
             };
         }
         let sing = command == 1 && target.as_ref().is_some_and(smux::sentinel);
         if sing {
             let bans = tblocker::registry();
             ensure!(
-                !bans.is_ip_banned(peer.ip()) && !bans.is_user_banned(&user.email, id),
+                !bans.is_banned(peer.ip(), &user.email, id),
                 "client is temporarily banned"
             );
         }
@@ -2989,24 +3134,8 @@ async fn vless_session_inner(
                 })
                 .flatten();
             if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
-                let stream = CoalescingReply::new(stream, reply_header(server_hint));
-                if pending.is_empty() {
-                    return Box::pin(relay_sniffed_tcp_level(
-                        stream,
-                        backend,
-                        &target,
-                        &inbound.sniffing,
-                        flow,
-                        traffic,
-                        direct.filter(|_| vision),
-                        raw_reader,
-                        direct_write,
-                        user.level,
-                    ))
-                    .await;
-                }
                 return Box::pin(relay_sniffed_tcp_level(
-                    PrefixedStream::new(pending, stream),
+                    stream,
                     backend,
                     &target,
                     &inbound.sniffing,
@@ -3016,10 +3145,12 @@ async fn vless_session_inner(
                     raw_reader,
                     direct_write,
                     user.level,
+                    reply,
+                    pending,
                 ))
                 .await;
             }
-            let mut origin = open_metered_tcp_level(
+            let origin = open_metered_tcp_level(
                 backend,
                 &target,
                 &inbound.sniffing,
@@ -3029,37 +3160,22 @@ async fn vless_session_inner(
                 user.level,
             )
             .await?;
-            let stream = CoalescingReply::new(stream, reply_header(server_hint));
             if vision {
-                if pending.is_empty() {
-                    Box::pin(relay_vision_tcp(
-                        stream,
-                        origin,
-                        id,
-                        direct.as_deref(),
-                        raw_reader,
-                        direct_write,
-                    ))
-                    .await
-                } else {
-                    Box::pin(relay_vision_tcp(
-                        PrefixedStream::new(pending, stream),
-                        origin,
-                        id,
-                        direct.as_deref(),
-                        raw_reader,
-                        direct_write,
-                    ))
-                    .await
-                }
+                Box::pin(relay_vision_tcp(
+                    stream,
+                    origin,
+                    id,
+                    direct.as_deref(),
+                    raw_reader,
+                    direct_write,
+                    reply,
+                    pending,
+                ))
+                .await
             } else {
-                if !pending.is_empty() {
-                    origin.write_all(&pending).await?;
-                }
-                Box::pin(relay_plain_tcp(stream, origin)).await
+                Box::pin(relay_plain_tcp_with_reply(stream, origin, reply, pending)).await
             }
         } else if command == 2 {
-            let stream = CoalescingReply::new(stream, reply_header(server_hint));
             let ctx = udp::ContextInfo {
                 backend,
                 traffic,
@@ -3070,11 +3186,10 @@ async fn vless_session_inner(
             let read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
                 read
             } else {
-                Box::new(tokio::io::AsyncReadExt::chain(
-                    std::io::Cursor::new(pending),
-                    read,
-                ))
+                Box::new(PrefixedReader::new(pending, read))
             };
+            let write: Box<dyn AsyncWrite + Unpin + Send> =
+                Box::new(CoalescingWriter::new(write, reply));
             Box::pin(udp::USER_LEVEL.scope(user.level, udp::relay(read, write, target, ctx, None)))
                 .await
         } else {
@@ -3097,38 +3212,29 @@ async fn vless_session_inner(
             } else {
                 None
             };
-            let mut stream = CoalescingReply::new(stream, reply_header(server_hint));
-            if sing {
-                stream.flush().await?;
-            }
             let (read, write) = split_stream(stream);
-            let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
+            let read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
                 read
             } else {
-                Box::new(tokio::io::AsyncReadExt::chain(
-                    std::io::Cursor::new(pending),
-                    read,
-                ))
+                Box::new(PrefixedReader::new(pending, read))
+            };
+            let mut write = CoalescingWriter::new(write, reply);
+            if sing {
+                write.flush().await?;
+            }
+            let write: Box<dyn AsyncWrite + Unpin + Send> = Box::new(write);
+            let input: Box<dyn AsyncRead + Unpin + Send> = if vision {
+                Box::new(VisionStreamReader::new_mux(read, id))
+            } else {
+                read
             };
             Box::pin(async move {
-                let relay = |input: Box<dyn AsyncRead + Unpin + Send>| async move {
-                    let first = vision.then_some(id);
-                    if sing {
-                        let smux_cfg = context.inbound.smux;
-                        smux::relay_with_config(input, write, context, first, smux_cfg, socket)
-                            .await
-                    } else {
-                        mux::relay(input, write, context, first).await
-                    }
-                };
-                if vision {
-                    let (mut unpacked, input) = tokio::io::duplex(128 * 1024);
-                    tokio::select! {
-                        result = strip_vision(&mut read, &mut unpacked, id, None) => result,
-                        result = relay(Box::new(input)) => result,
-                    }
+                let first = vision.then_some(id);
+                if sing {
+                    let smux_cfg = context.inbound.smux;
+                    smux::relay_with_config(input, write, context, first, smux_cfg, socket).await
                 } else {
-                    relay(read).await
+                    mux::relay(input, write, context, first).await
                 }
             })
             .await
@@ -3173,19 +3279,21 @@ async fn open_metered_tcp_level(
     detected: &sniff::Detected,
     level: u32,
 ) -> Result<Metered<Box<dyn Tunnel>>> {
-    let (origin, tag) = Box::pin(backend.open_tcp(flow, target, sniffing, detected)).await?;
-    Ok(Metered::new(
-        origin,
-        Meter::new_with_id_level(
-            traffic,
-            flow.inbound,
-            tag.as_deref(),
-            flow.email,
-            flow.id,
-            flow.peer.ip(),
-            level,
-        ),
-    ))
+    let (origin, tag, clash_handle) =
+        Box::pin(backend.open_tcp_metered(flow, target, sniffing, detected)).await?;
+    let mut meter = Meter::new_with_id_level(
+        traffic,
+        flow.inbound,
+        tag.as_deref(),
+        flow.email,
+        flow.id,
+        flow.peer.ip(),
+        level,
+    );
+    if let Some(handle) = clash_handle {
+        meter = meter.with_clash_tracker(handle);
+    }
+    Ok(Metered::new(origin, meter))
 }
 
 async fn open_sniffed_tcp(
@@ -3286,23 +3394,35 @@ async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Result<F::Ou
     })
 }
 
-struct PrefixedStream<S> {
+struct PrefixedReader<R> {
     prefix: Vec<u8>,
     pos: usize,
-    inner: S,
+    inner: R,
 }
 
-impl<S> PrefixedStream<S> {
-    fn new(prefix: Vec<u8>, inner: S) -> Self {
+impl<R> PrefixedReader<R> {
+    fn new(prefix: Vec<u8>, inner: R) -> Self {
         Self {
             prefix,
             pos: 0,
             inner,
         }
     }
+
+    fn take_remaining(&mut self) -> Vec<u8> {
+        if self.pos >= self.prefix.len() {
+            self.prefix = Vec::new();
+            self.pos = 0;
+            return Vec::new();
+        }
+        let rem = self.prefix[self.pos..].to_vec();
+        self.prefix = Vec::new();
+        self.pos = 0;
+        rem
+    }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -3313,33 +3433,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
             let to_copy = remaining.len().min(buf.remaining());
             buf.put_slice(&remaining[..to_copy]);
             self.pos += to_copy;
+            if self.pos >= self.prefix.len() {
+                self.prefix = Vec::new();
+                self.pos = 0;
+            }
             return std::task::Poll::Ready(Ok(()));
         }
         std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -3442,96 +3542,170 @@ async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<ParsedV
     })
 }
 
-fn reply_header(hint: Option<crate::hints::NodeHint>) -> Vec<u8> {
+enum ReplyHeader {
+    Empty,
+    Default([u8; 2]),
+    Addons(Vec<u8>),
+}
+
+impl ReplyHeader {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Default(bytes) => bytes,
+            Self::Addons(bytes) => bytes,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+}
+
+fn reply_header(hint: Option<crate::hints::NodeHint>) -> ReplyHeader {
     if let Some(hint) = hint {
         let addons = crate::hints::encode_response_addons(&hint);
         let mut header = Vec::with_capacity(2 + addons.len());
         header.push(0);
         header.push(addons.len() as u8);
         header.extend_from_slice(&addons);
-        header
+        ReplyHeader::Addons(header)
     } else {
-        vec![0, 0]
+        ReplyHeader::Default([0, 0])
     }
 }
 
 /// Coalesces the VLESS response header (`[0, 0]` or with addons) into the first
-/// outgoing payload write so it is not emitted as a separate 24-byte TLS / 26-byte
-/// WS record. Still flushes the header on explicit flush or shutdown.
-struct CoalescingReply<S> {
-    inner: S,
-    header: Vec<u8>,
+/// outgoing payload write without wrapping the underlying `Tunnel` prior to
+/// `splice(2)` / `into_split()` dispatch. Uses `poll_write_vectored` when
+/// supported and forwards vectored writes cleanly once the header is sent.
+struct CoalescingWriter<W> {
+    inner: W,
+    header: ReplyHeader,
     header_pos: usize,
 }
 
-impl<S> CoalescingReply<S> {
-    fn new(inner: S, header: Vec<u8>) -> Self {
+impl<W> CoalescingWriter<W> {
+    fn new(inner: W, header: ReplyHeader) -> Self {
         Self {
             inner,
             header,
             header_pos: 0,
         }
     }
-}
 
-impl<S: AsyncRead + Unpin> AsyncRead for CoalescingReply<S> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    #[inline]
+    fn header_done(&self) -> bool {
+        self.header_pos >= self.header.as_slice().len()
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for CoalescingReply<S> {
+impl<W: AsyncWrite + Unpin> AsyncWrite for CoalescingWriter<W> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        if self.header_pos >= self.header.len() {
+        if self.header_done() {
             return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         }
         if buf.is_empty() {
             return std::task::Poll::Ready(Ok(0));
         }
+        let this = self.as_mut().get_mut();
         loop {
-            let rem_header = &self.header[self.header_pos..];
+            let rem_header = &this.header.as_slice()[this.header_pos..];
             if rem_header.is_empty() {
-                self.header = Vec::new();
-                return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+                this.header.clear();
+                this.header_pos = 0;
+                return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
             }
-            let mut combined = [0u8; 4096];
             let header_len = rem_header.len();
-            let take = buf.len().min(combined.len().saturating_sub(header_len));
-            combined[..header_len].copy_from_slice(rem_header);
-            combined[header_len..header_len + take].copy_from_slice(&buf[..take]);
-            let total = header_len + take;
-            match std::pin::Pin::new(&mut self.inner).poll_write(cx, &combined[..total]) {
+            let poll = if this.inner.is_write_vectored() {
+                let slices = [std::io::IoSlice::new(rem_header), std::io::IoSlice::new(buf)];
+                std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, &slices)
+            } else {
+                let mut combined = [0u8; 4096];
+                let take = buf.len().min(combined.len().saturating_sub(header_len));
+                combined[..header_len].copy_from_slice(rem_header);
+                combined[header_len..header_len + take].copy_from_slice(&buf[..take]);
+                std::pin::Pin::new(&mut this.inner).poll_write(cx, &combined[..header_len + take])
+            };
+            match poll {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
                 std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
                 std::task::Poll::Ready(Ok(0)) => return std::task::Poll::Ready(Ok(0)),
                 std::task::Poll::Ready(Ok(n)) => {
                     if n <= header_len {
-                        self.header_pos += n;
+                        this.header_pos += n;
                         continue;
                     }
-                    self.header_pos = self.header.len();
-                    self.header = Vec::new();
+                    this.header.clear();
+                    this.header_pos = 0;
                     return std::task::Poll::Ready(Ok(n - header_len));
                 }
             }
         }
     }
 
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.header_done() {
+            return std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        }
+        let first_non_empty = bufs.iter().find(|b| !b.is_empty()).map(|b| &**b);
+        let Some(first) = first_non_empty else {
+            return std::task::Poll::Ready(Ok(0));
+        };
+        if !self.inner.is_write_vectored() {
+            return self.poll_write(cx, first);
+        }
+        let this = self.as_mut().get_mut();
+        loop {
+            let rem_header = &this.header.as_slice()[this.header_pos..];
+            if rem_header.is_empty() {
+                this.header.clear();
+                this.header_pos = 0;
+                return std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+            }
+            let header_len = rem_header.len();
+            let mut slices = [std::io::IoSlice::new(&[]); 17];
+            slices[0] = std::io::IoSlice::new(rem_header);
+            let count = bufs.len().min(16);
+            slices[1..1 + count].copy_from_slice(&bufs[..count]);
+            match std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, &slices[..1 + count]) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Ready(Ok(0)) => return std::task::Poll::Ready(Ok(0)),
+                std::task::Poll::Ready(Ok(n)) => {
+                    if n <= header_len {
+                        this.header_pos += n;
+                        continue;
+                    }
+                    this.header.clear();
+                    this.header_pos = 0;
+                    return std::task::Poll::Ready(Ok(n - header_len));
+                }
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        while self.header_pos < self.header.len() {
+        while !self.header_done() {
             let this = self.as_mut().get_mut();
-            let rem = &this.header[this.header_pos..];
+            let rem = &this.header.as_slice()[this.header_pos..];
             match std::pin::Pin::new(&mut this.inner).poll_write(cx, rem) {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
                 std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
@@ -3543,7 +3717,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CoalescingReply<S> {
                 }
             }
         }
-        self.header = Vec::new();
+        self.header.clear();
+        self.header_pos = 0;
         std::pin::Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -3551,9 +3726,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CoalescingReply<S> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        while self.header_pos < self.header.len() {
+        while !self.header_done() {
             let this = self.as_mut().get_mut();
-            let rem = &this.header[this.header_pos..];
+            let rem = &this.header.as_slice()[this.header_pos..];
             match std::pin::Pin::new(&mut this.inner).poll_write(cx, rem) {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
                 std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
@@ -3565,7 +3740,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CoalescingReply<S> {
                 }
             }
         }
-        self.header = Vec::new();
+        self.header.clear();
+        self.header_pos = 0;
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -3615,7 +3791,7 @@ async fn read_vision_prefix(
             direct
                 .context("direct Vision is only supported for TCP")?
                 .store(true, Ordering::Relaxed);
-            crate::log::debug("proxy/proxy", "Vision uplink switched to direct");
+            crate::log_debug!("proxy/proxy", "Vision uplink switched to direct");
         }
         if command != 0 {
             batch.flush(writer).await?;
@@ -3826,17 +4002,21 @@ async fn drain_read_ahead(
     write: &mut (impl AsyncWrite + Unpin),
     reader: &SpliceReader,
 ) -> Result<()> {
-    let mut buffer = Vec::new();
-    while !reader.at_boundary() {
-        buffer.resize(half_close::COPY_BUFFER, 0);
-        let size = read.read(&mut buffer).await?;
-        if size == 0 {
-            break;
+    let mut buffer = half_close::take_buffer();
+    let res = async {
+        while !reader.at_boundary() {
+            let size = read.read(&mut buffer[..half_close::COPY_BUFFER]).await?;
+            if size == 0 {
+                break;
+            }
+            write.write_all(&buffer[..size]).await?;
         }
-        write.write_all(&buffer[..size]).await?;
+        write.flush().await?;
+        Ok::<_, anyhow::Error>(())
     }
-    write.flush().await?;
-    Ok(())
+    .await;
+    half_close::give_buffer(buffer);
+    res
 }
 
 async fn relay_raw_uplink(
@@ -3864,8 +4044,14 @@ async fn relay_raw_uplink(
             }
         }
     }
-    let mut read = progress.reader(read);
-    half_close::copy(&mut read, write).await?;
+    let mut read = read;
+    half_close::copy_with_capacity_progress(
+        &mut read,
+        write,
+        RELAY_BUFFER,
+        Some(progress.clone()),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3874,6 +4060,15 @@ async fn relay_raw_uplink(
 const RELAY_BUFFER: usize = half_close::RELAY_BUFFER_LEN;
 
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
+    relay_plain_tcp_with_reply(stream, origin, ReplyHeader::Empty, Vec::new()).await
+}
+
+async fn relay_plain_tcp_with_reply(
+    stream: impl Tunnel,
+    mut origin: Metered<Box<dyn Tunnel>>,
+    reply: ReplyHeader,
+    pending: Vec<u8>,
+) -> Result<()> {
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
     if splice::enabled()
@@ -3884,10 +4079,19 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
             .downcast::<TcpStream>()
             .unwrap();
         let (boxed_origin, meter) = origin.into_parts();
-        let remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
+        let mut remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
             .downcast::<TcpStream>()
             .unwrap();
-        return Box::pin(relay_spliced_tcp(client, remote, meter, policy, progress)).await;
+        if !pending.is_empty() {
+            remote.write_all(&pending).await?;
+            meter.add(pending.len(), true);
+            progress.add(pending.len());
+            meter.shape(pending.len(), true).await;
+        }
+        return Box::pin(relay_spliced_tcp(
+            client, remote, meter, policy, progress, reply,
+        ))
+        .await;
     }
     let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
         grpc::HUNK_DATA
@@ -3897,17 +4101,33 @@ async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) 
     } else {
         RELAY_BUFFER
     };
-    let (read, mut write) = split_stream(stream);
-    let (source, mut destination) = origin.into_split();
-    let mut read = progress.reader(read);
-    let mut source = progress.reader(source);
+    if !pending.is_empty() {
+        origin.write_all(&pending).await?;
+    }
+    let (mut read, write) = split_stream(stream);
+    let mut write = CoalescingWriter::new(write, reply);
+    let (mut source, mut destination) = origin.into_split();
+    let up_progress = progress.clone();
+    let down_progress = progress.clone();
     let uplink = async {
-        half_close::copy_with_capacity(&mut read, &mut destination, RELAY_BUFFER).await?;
+        half_close::copy_with_capacity_progress(
+            &mut read,
+            &mut destination,
+            RELAY_BUFFER,
+            Some(up_progress),
+        )
+        .await?;
         destination.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
-        half_close::copy_with_capacity(&mut source, &mut write, downlink_cap).await?;
+        half_close::copy_with_capacity_progress(
+            &mut source,
+            &mut write,
+            downlink_cap,
+            Some(down_progress),
+        )
+        .await?;
         write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -3927,9 +4147,10 @@ async fn relay_spliced_tcp(
     meter: Meter,
     policy: Arc<state::RuntimePolicy>,
     progress: half_close::Progress,
+    reply: ReplyHeader,
 ) -> Result<()> {
     progress.spliced();
-    let (c_read, mut c_write) = client.split();
+    let (mut c_read, mut c_write) = client.split();
     let (r_read, mut r_write) = remote.split();
     let up_meter = meter.clone();
     let down_meter = meter;
@@ -3954,9 +4175,14 @@ async fn relay_spliced_tcp(
                 up_progress.add(leftover.len());
                 up_meter.shape(leftover.len(), true).await;
             }
-            let mut r = up_progress.reader(c_read);
             let mut w = Metered::new(r_write, up_meter.clone());
-            half_close::copy(&mut r, &mut w).await?;
+            half_close::copy_with_capacity_progress(
+                &mut c_read,
+                &mut w,
+                RELAY_BUFFER,
+                Some(up_progress),
+            )
+            .await?;
             w.shutdown().await?;
             return Ok::<_, anyhow::Error>(());
         }
@@ -3964,6 +4190,10 @@ async fn relay_spliced_tcp(
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
+        if !reply.as_slice().is_empty() {
+            let _ = r_read.as_ref().readable().await;
+            c_write.write_all(reply.as_slice()).await?;
+        }
         if let splice::Transfer::Buffered(leftover) = splice::copy_shaped(
             r_read.as_ref(),
             c_write.as_ref(),
@@ -3982,8 +4212,14 @@ async fn relay_spliced_tcp(
                 down_progress.add(leftover.len());
                 down_meter.shape(leftover.len(), false).await;
             }
-            let mut r = down_progress.reader(Metered::new(r_read, down_meter.clone()));
-            half_close::copy(&mut r, &mut c_write).await?;
+            let mut r = Metered::new(r_read, down_meter.clone());
+            half_close::copy_with_capacity_progress(
+                &mut r,
+                &mut c_write,
+                RELAY_BUFFER,
+                Some(down_progress),
+            )
+            .await?;
         }
         c_write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
@@ -4006,15 +4242,15 @@ async fn relay_vision_downlink(
     origin: Option<SharedSocket>,
     progress: &half_close::Progress,
 ) -> Result<()> {
-    let encoder = std::sync::Mutex::new(vision::Encoder::new(user, direct.is_some()));
-    relay_vision_padded(source, write, &encoder, direct, origin, progress).await
+    let mut encoder = vision::Encoder::new(user, direct.is_some());
+    relay_vision_padded(source, write, &mut encoder, direct, origin, progress).await
 }
 
 /// Pads `source` into `write` until Vision stops, then copies, directly if it may.
 async fn relay_vision_padded(
     source: &mut (impl AsyncRead + Unpin),
     write: &mut (impl AsyncWrite + Unpin),
-    encoder: &std::sync::Mutex<vision::Encoder>,
+    encoder: &mut vision::Encoder,
     mut direct: Option<DirectWrite>,
     mut origin: Option<SharedSocket>,
     progress: &half_close::Progress,
@@ -4022,7 +4258,9 @@ async fn relay_vision_padded(
     // Held only while a read returns data: a flow idle in its padded phase,
     // which may be its whole life, holds no buffer.
     let mut buffer = Vec::new();
-    while !encoder.lock().unwrap().finished() {
+    let mut out = Vec::new();
+    let mut dirty = false;
+    while !encoder.finished() {
         let length = std::future::poll_fn(|cx| {
             if buffer.is_empty() {
                 buffer = half_close::take_buffer();
@@ -4031,6 +4269,12 @@ async fn relay_vision_padded(
             match std::pin::Pin::new(&mut *source).poll_read(cx, &mut read) {
                 std::task::Poll::Pending => {
                     half_close::give_buffer(std::mem::take(&mut buffer));
+                    if out.capacity() == half_close::RELAY_BUFFER_LEN {
+                        out.resize(half_close::RELAY_BUFFER_LEN, 0);
+                        half_close::give_buffer(std::mem::take(&mut out));
+                    } else if !out.is_empty() || out.capacity() > 0 {
+                        out = Vec::new();
+                    }
                     std::task::Poll::Pending
                 }
                 std::task::Poll::Ready(result) => {
@@ -4041,22 +4285,30 @@ async fn relay_vision_padded(
         .await?;
         if length == 0 {
             half_close::give_buffer(buffer);
+            if dirty {
+                write.flush().await?;
+            }
             return Ok(write.shutdown().await?);
         }
-        let output = encoder.lock().unwrap().encode(&buffer[..length]);
-        write.write_all(&output.bytes).await?;
-        write.flush().await?;
-        if let Some(direct) = direct.take_if(|_| output.switch_to_direct) {
+        progress.add(length);
+        if out.capacity() == 0 {
+            out = half_close::take_buffer();
+        }
+        out.clear();
+        let res = encoder.encode_into(&buffer[..length], &mut out);
+        write.write_all(&out).await?;
+        dirty = true;
+        if let Some(direct) = direct.take_if(|_| res.switch_to_direct) {
+            write.flush().await?;
+            dirty = false;
             direct.switch.store(true, Ordering::Relaxed);
-            crate::log::debug("proxy/proxy", "Vision padded stream switched to direct");
-            if output.raw_tail_start < length {
-                write
-                    .write_all(&buffer[output.raw_tail_start..length])
-                    .await?;
+            crate::log_debug!("proxy/proxy", "Vision padded stream switched to direct");
+            if res.raw_tail_start < length {
+                write.write_all(&buffer[res.raw_tail_start..length]).await?;
             }
             // Neither allocation is needed after the raw tail. Splice may
             // stay pending for the rest of the connection.
-            drop(output);
+            out = Vec::new();
             half_close::give_buffer(std::mem::take(&mut buffer));
             // Both descriptors join the reactor only now, as this flow splices.
             let spliced = match (splice::enabled(), direct.socket, origin.take()) {
@@ -4089,11 +4341,17 @@ async fn relay_vision_padded(
         }
     }
     half_close::give_buffer(buffer);
-    half_close::copy_with_capacity(source, write, RELAY_BUFFER).await?;
+    drop(out);
+    if dirty {
+        write.flush().await?;
+    }
+    half_close::copy_with_capacity_progress(source, write, RELAY_BUFFER, Some(progress.clone()))
+        .await?;
     write.shutdown().await?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_vision_tcp(
     stream: impl Tunnel,
     origin: Metered<Box<dyn Tunnel>>,
@@ -4101,19 +4359,28 @@ async fn relay_vision_tcp(
     direct: Option<&AtomicBool>,
     raw_reader: Option<SpliceReader>,
     direct_write: Option<DirectWrite>,
+    reply: ReplyHeader,
+    pending: Vec<u8>,
 ) -> Result<()> {
     let progress = half_close::Progress::default();
     let policy = origin.meter().policy().clone();
     let idle = policy.conn_idle_timeout();
     let (raw_target, raw_source) =
         splice_targets(&origin, raw_reader.is_some(), direct_write.as_ref());
-    let (read, mut write) = split_stream(stream);
-    let (source, mut destination) = origin.into_split();
-    let mut read = progress.reader(read);
-    let mut source = progress.reader(source);
+    let (read, write) = split_stream(stream);
+    let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
+        read
+    } else {
+        Box::new(PrefixedReader::new(pending, read))
+    };
+    let mut write = CoalescingWriter::new(write, reply);
+    let (mut source, mut destination) = origin.into_split();
     let uplink_progress = progress.clone();
     let uplink = async {
-        let raw = read_vision_prefix(&mut read, &mut destination, id, direct).await?;
+        let raw = {
+            let mut metered = uplink_progress.reader(&mut read);
+            read_vision_prefix(&mut metered, &mut destination, id, direct).await?
+        };
         let raw_reader = raw_reader.filter(|_| raw);
         if let Some(reader) = &raw_reader {
             drain_read_ahead(&mut read, &mut destination, reader).await?;
@@ -4121,7 +4388,13 @@ async fn relay_vision_tcp(
         if let Some(socket) = raw_reader.and_then(SpliceReader::into_socket) {
             relay_raw_uplink(socket, &mut destination, raw_target, &uplink_progress).await?;
         } else {
-            half_close::copy_with_capacity(&mut read, &mut destination, RELAY_BUFFER).await?;
+            half_close::copy_with_capacity_progress(
+                &mut read,
+                &mut destination,
+                RELAY_BUFFER,
+                Some(uplink_progress),
+            )
+            .await?;
         }
         destination.shutdown().await?;
         Ok::<_, anyhow::Error>(())
@@ -4171,7 +4444,7 @@ enum VisionReadState {
 struct VisionStreamReader<R> {
     inner: R,
     user: Uuid,
-    direct: Arc<AtomicBool>,
+    direct: Option<Arc<AtomicBool>>,
     state: VisionReadState,
     stop_on_direct: bool,
     switched_direct: bool,
@@ -4182,7 +4455,21 @@ impl<R> VisionStreamReader<R> {
         Self {
             inner,
             user,
-            direct,
+            direct: Some(direct),
+            state: VisionReadState::Uuid {
+                buf: [0; 16],
+                pos: 0,
+            },
+            stop_on_direct: false,
+            switched_direct: false,
+        }
+    }
+
+    fn new_mux(inner: R, user: Uuid) -> Self {
+        Self {
+            inner,
+            user,
+            direct: None,
             state: VisionReadState::Uuid {
                 buf: [0; 16],
                 pos: 0,
@@ -4196,10 +4483,16 @@ impl<R> VisionStreamReader<R> {
         self.inner
     }
 
-    fn finish_frame(&mut self, cmd: u8) {
+    fn finish_frame(&mut self, cmd: u8) -> std::io::Result<()> {
         if cmd == 2 {
-            self.direct.store(true, Ordering::Relaxed);
-            crate::log::debug("proxy/proxy", "Vision uplink switched to direct");
+            let Some(direct) = &self.direct else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "direct Vision is only supported for TCP",
+                ));
+            };
+            direct.store(true, Ordering::Relaxed);
+            crate::log_debug!("proxy/proxy", "Vision uplink switched to direct");
             self.switched_direct = true;
             self.state = if self.stop_on_direct {
                 VisionReadState::Stopped
@@ -4214,6 +4507,7 @@ impl<R> VisionStreamReader<R> {
                 pos: 0,
             };
         }
+        Ok(())
     }
 }
 
@@ -4284,27 +4578,30 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                         } else if padding > 0 {
                             this.state = VisionReadState::Padding { cmd, left: padding };
                         } else {
-                            this.finish_frame(cmd);
+                            this.finish_frame(cmd)?;
                         }
                     }
                 }
                 VisionReadState::Content { cmd, left, padding } => {
                     let limit = (*left).min(dst.remaining());
-                    let unfilled = dst.initialize_unfilled_to(limit);
-                    let mut rb = tokio::io::ReadBuf::new(unfilled);
-                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                    let n = rb.filled().len();
+                    let mut limited = dst.take(limit);
+                    ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut limited))?;
+                    let n = limited.filled().len();
+                    let init = limited.initialized().len();
+                    drop(limited);
+                    // SAFETY: `limited` initialized `init` bytes in `dst`'s unfilled region.
+                    unsafe { dst.assume_init(init) };
+                    dst.advance(n);
                     if n == 0 {
                         return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
                     }
-                    dst.advance(n);
                     *left -= n;
                     if *left == 0 {
                         let (cmd, padding) = (*cmd, *padding);
                         if padding > 0 {
                             this.state = VisionReadState::Padding { cmd, left: padding };
                         } else {
-                            this.finish_frame(cmd);
+                            this.finish_frame(cmd)?;
                         }
                     }
                     return Poll::Ready(Ok(()));
@@ -4321,7 +4618,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
                     *left -= n;
                     if *left == 0 {
                         let cmd = *cmd;
-                        this.finish_frame(cmd);
+                        this.finish_frame(cmd)?;
                     }
                 }
                 VisionReadState::Passthrough => {
@@ -4333,6 +4630,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for VisionStreamReader<R> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_sniffed_tcp(
     stream: impl Tunnel,
     backend: &Backend,
@@ -4355,10 +4653,13 @@ async fn relay_sniffed_tcp(
         raw_reader,
         direct_write,
         0,
+        ReplyHeader::Empty,
+        Vec::new(),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_sniffed_tcp_level(
     stream: impl Tunnel,
     backend: &Backend,
@@ -4370,9 +4671,17 @@ async fn relay_sniffed_tcp_level(
     raw_reader: Option<SpliceReader>,
     direct_write: Option<DirectWrite>,
     level: u32,
+    reply: ReplyHeader,
+    pending: Vec<u8>,
 ) -> Result<()> {
-    let (read, mut write) = split_stream(stream);
     if let Some(direct) = direct {
+        let (read, write) = split_stream(stream);
+        let read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
+            read
+        } else {
+            Box::new(PrefixedReader::new(pending, read))
+        };
+        let mut write = CoalescingWriter::new(write, reply);
         let mut vision = VisionStreamReader::new(read, flow.id, direct);
         let progress = half_close::Progress::default();
         let origin = {
@@ -4395,14 +4704,16 @@ async fn relay_sniffed_tcp_level(
         let idle = policy.conn_idle_timeout();
         let (raw_target, raw_source) =
             splice_targets(&origin, raw_reader.is_some(), direct_write.as_ref());
-        let (source, mut destination) = origin.into_split();
-        let mut source = progress.reader(source);
+        let (mut source, mut destination) = origin.into_split();
         let uplink_progress = progress.clone();
         let up = async {
-            {
-                let mut metered = uplink_progress.reader(&mut vision);
-                half_close::copy(&mut metered, &mut destination).await?;
-            }
+            half_close::copy_with_capacity_progress(
+                &mut vision,
+                &mut destination,
+                RELAY_BUFFER,
+                Some(uplink_progress.clone()),
+            )
+            .await?;
             let switched = vision.switched_direct;
             let mut read = vision.into_inner();
             if switched && let Some(reader) = raw_reader {
@@ -4413,9 +4724,13 @@ async fn relay_sniffed_tcp_level(
                 } else {
                     // No socket of its own (it could not be registered): the stream,
                     // switched to direct, reads the raw socket just as well.
-                    let mut read = uplink_progress.reader(read);
-                    half_close::copy_with_capacity(&mut read, &mut destination, RELAY_BUFFER)
-                        .await?;
+                    half_close::copy_with_capacity_progress(
+                        &mut read,
+                        &mut destination,
+                        RELAY_BUFFER,
+                        Some(uplink_progress),
+                    )
+                    .await?;
                 }
             }
             destination.shutdown().await?;
@@ -4438,23 +4753,137 @@ async fn relay_sniffed_tcp_level(
             policy.uplink_only_timeout(),
         );
         half_close::until_idle(relay, progress, idle).await
-    } else {
+    } else if splice::enabled() && (&stream as &dyn std::any::Any).is::<TcpStream>() {
+        let mut client: TcpStream = *(Box::new(stream) as Box<dyn std::any::Any>)
+            .downcast::<TcpStream>()
+            .unwrap();
         let progress = half_close::Progress::default();
-        let mut read = progress.reader(read);
-        let origin =
-            open_sniffed_tcp_level(&mut read, backend, target, sniffing, flow, traffic, level)
-                .await?;
+        let (mut origin, leftover_pending) = {
+            let (c_read, _) = client.split();
+            let mut prefixed = PrefixedReader::new(pending, c_read);
+            let mut metered = progress.reader(&mut prefixed);
+            let origin = open_sniffed_tcp_level(
+                &mut metered,
+                backend,
+                target,
+                sniffing,
+                flow,
+                traffic,
+                level,
+            )
+            .await?;
+            let leftover = prefixed.take_remaining();
+            (origin, leftover)
+        };
         let policy = origin.meter().policy().clone();
+        if (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>() {
+            let (boxed_origin, meter) = origin.into_parts();
+            let mut remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
+                .downcast::<TcpStream>()
+                .unwrap();
+            if !leftover_pending.is_empty() {
+                remote.write_all(&leftover_pending).await?;
+                meter.add(leftover_pending.len(), true);
+                progress.add(leftover_pending.len());
+                meter.shape(leftover_pending.len(), true).await;
+            }
+            return Box::pin(relay_spliced_tcp(
+                client, remote, meter, policy, progress, reply,
+            ))
+            .await;
+        }
+        if !leftover_pending.is_empty() {
+            origin.write_all(&leftover_pending).await?;
+        }
         let idle = policy.conn_idle_timeout();
-        let (source, mut destination) = origin.into_split();
-        let mut source = progress.reader(source);
+        let (mut c_read, c_write) = client.into_split();
+        let mut write = CoalescingWriter::new(c_write, reply);
+        let (mut source, mut destination) = origin.into_split();
+        let up_progress = progress.clone();
+        let down_progress = progress.clone();
         let up = async {
-            half_close::copy(&mut read, &mut destination).await?;
+            half_close::copy_with_capacity_progress(
+                &mut c_read,
+                &mut destination,
+                RELAY_BUFFER,
+                Some(up_progress),
+            )
+            .await?;
             destination.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
         let down = async {
-            half_close::copy(&mut source, &mut write).await?;
+            half_close::copy_with_capacity_progress(
+                &mut source,
+                &mut write,
+                RELAY_BUFFER,
+                Some(down_progress),
+            )
+            .await?;
+            write.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let relay = half_close::join_with_timeouts(
+            up,
+            down,
+            progress.clone(),
+            policy.downlink_only_timeout(),
+            policy.uplink_only_timeout(),
+        );
+        half_close::until_idle(relay, progress, idle).await
+    } else {
+        let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
+            grpc::HUNK_DATA
+        } else if (&stream as &dyn std::any::Any).is::<ws::ServerWs<TcpStream>>() {
+            ws::WRITE_CHUNK
+        } else {
+            RELAY_BUFFER
+        };
+        let (read, write) = split_stream(stream);
+        let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
+            read
+        } else {
+            Box::new(PrefixedReader::new(pending, read))
+        };
+        let mut write = CoalescingWriter::new(write, reply);
+        let progress = half_close::Progress::default();
+        let origin = {
+            let mut metered = progress.reader(&mut read);
+            open_sniffed_tcp_level(
+                &mut metered,
+                backend,
+                target,
+                sniffing,
+                flow,
+                traffic,
+                level,
+            )
+            .await?
+        };
+        let policy = origin.meter().policy().clone();
+        let idle = policy.conn_idle_timeout();
+        let (mut source, mut destination) = origin.into_split();
+        let up_progress = progress.clone();
+        let down_progress = progress.clone();
+        let up = async {
+            half_close::copy_with_capacity_progress(
+                &mut read,
+                &mut destination,
+                RELAY_BUFFER,
+                Some(up_progress),
+            )
+            .await?;
+            destination.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let down = async {
+            half_close::copy_with_capacity_progress(
+                &mut source,
+                &mut write,
+                downlink_cap,
+                Some(down_progress),
+            )
+            .await?;
             write.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
@@ -4696,7 +5125,7 @@ mod stealth_resilience_tests {
 
     #[tokio::test]
     async fn coalescing_reply_merges_vless_header_with_first_payload() {
-        let mut writer = CoalescingReply::new(RecordingWriter::new(), reply_header(None));
+        let mut writer = CoalescingWriter::new(RecordingWriter::new(), reply_header(None));
         writer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
         writer.write_all(b"body").await.unwrap();
         assert_eq!(writer.inner.writes.len(), 2);
@@ -4706,7 +5135,7 @@ mod stealth_resilience_tests {
 
     #[tokio::test]
     async fn coalescing_reply_flushes_header_on_shutdown_without_payload() {
-        let mut writer = CoalescingReply::new(RecordingWriter::new(), reply_header(None));
+        let mut writer = CoalescingWriter::new(RecordingWriter::new(), reply_header(None));
         writer.shutdown().await.unwrap();
         assert!(writer.inner.shutdown);
         assert_eq!(writer.inner.writes, vec![vec![0, 0]]);

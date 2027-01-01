@@ -12,8 +12,8 @@
 //!   copying and `ech_outer_extensions` (`0xfd00`) expansion) with safe
 //!   fallback to `ClientHelloOuter` on GREASE or unknown `config_id`.
 
-use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -75,12 +75,89 @@ pub struct EchConfigEntry {
     pub raw_ech_config: Vec<u8>,
 }
 
-/// An `ECHConfig` paired with its corresponding X25519 private key.
+/// Precomputed HPKE Base-mode key-schedule constants for a single cipher suite.
+#[derive(Clone)]
+struct PrecomputedHpkeSuite {
+    suite_id: [u8; 10],
+    /// Constant key-schedule context: `[HPKE_MODE_BASE (1) || psk_id_hash (32) || info_hash (32)]`.
+    ks_context: [u8; 65],
+}
+
+impl PrecomputedHpkeSuite {
+    fn new(suite: HpkeCipherSuite, info: &[u8]) -> Self {
+        let suite_id = hpke_suite_id(suite);
+        let psk_id_hash = labeled_extract(&suite_id, b"", b"psk_id_hash", b"");
+        let info_hash = labeled_extract(&suite_id, b"", b"info_hash", info);
+        let mut ks_context = [0u8; 65];
+        ks_context[0] = HPKE_MODE_BASE;
+        ks_context[1..33].copy_from_slice(&psk_id_hash);
+        ks_context[33..65].copy_from_slice(&info_hash);
+        Self {
+            suite_id,
+            ks_context,
+        }
+    }
+}
+
+/// An `ECHConfig` paired with its corresponding X25519 private key and
+/// precomputed HPKE key-schedule state.
 #[derive(Clone)]
 pub struct EchKeyEntry {
     pub config: EchConfigEntry,
-    private_key: [u8; 32],
+    private_key: Arc<PrivateKey>,
     public_key: [u8; 32],
+    /// Precomputed HPKE `info` (`"tls ech\0" || raw_ech_config`).
+    info: Vec<u8>,
+    suite_aes128: PrecomputedHpkeSuite,
+    suite_chacha20: PrecomputedHpkeSuite,
+}
+
+impl EchKeyEntry {
+    fn new(config: EchConfigEntry, private_key: Arc<PrivateKey>, public_key: [u8; 32]) -> Self {
+        let mut info = Vec::with_capacity(ECH_INFO_PREFIX.len() + config.raw_ech_config.len());
+        info.extend_from_slice(ECH_INFO_PREFIX);
+        info.extend_from_slice(&config.raw_ech_config);
+
+        let suite_aes128 = PrecomputedHpkeSuite::new(
+            HpkeCipherSuite {
+                kdf_id: KDF_HKDF_SHA256,
+                aead_id: AEAD_AES_128_GCM,
+            },
+            &info,
+        );
+        let suite_chacha20 = PrecomputedHpkeSuite::new(
+            HpkeCipherSuite {
+                kdf_id: KDF_HKDF_SHA256,
+                aead_id: AEAD_CHACHA20_POLY1305,
+            },
+            &info,
+        );
+
+        Self {
+            config,
+            private_key,
+            public_key,
+            info,
+            suite_aes128,
+            suite_chacha20,
+        }
+    }
+
+    /// Returns the precomputed HPKE `info` bytes (`"tls ech\0" || raw_ech_config`).
+    pub fn hpke_info(&self) -> &[u8] {
+        &self.info
+    }
+
+    fn precomputed_suite(&self, suite: HpkeCipherSuite) -> Option<&PrecomputedHpkeSuite> {
+        if suite.kdf_id != KDF_HKDF_SHA256 {
+            return None;
+        }
+        match suite.aead_id {
+            AEAD_AES_128_GCM => Some(&self.suite_aes128),
+            AEAD_CHACHA20_POLY1305 => Some(&self.suite_chacha20),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for EchKeyEntry {
@@ -155,18 +232,14 @@ impl EchServerConfig {
         private_key_bytes: &[u8],
     ) -> Result<Self> {
         let sk = parse_x25519_private_key(private_key_bytes)?;
-        let pk = derive_x25519_public_key(&sk)?;
+        let (priv_key, pk) = build_x25519_keypair(&sk)?;
         let configs = parse_ech_config_list(ech_config_list)?;
         ensure!(!configs.is_empty(), "ECHConfigList contains no entries");
 
         let mut entries = Vec::new();
         for cfg in configs {
             if cfg.kem_id == KEM_X25519_HKDF_SHA256 && cfg.public_key.as_slice() == pk.as_slice() {
-                entries.push(EchKeyEntry {
-                    config: cfg,
-                    private_key: sk,
-                    public_key: pk,
-                });
+                entries.push(EchKeyEntry::new(cfg, Arc::clone(&priv_key), pk));
             }
         }
         ensure!(
@@ -235,16 +308,12 @@ impl EchServerConfig {
 
         let mut entries = Vec::new();
         for sk in keys {
-            let pk = derive_x25519_public_key(&sk)?;
+            let (priv_key, pk) = build_x25519_keypair(&sk)?;
             for cfg in &configs {
                 if cfg.kem_id == KEM_X25519_HKDF_SHA256
                     && cfg.public_key.as_slice() == pk.as_slice()
                 {
-                    entries.push(EchKeyEntry {
-                        config: cfg.clone(),
-                        private_key: sk,
-                        public_key: pk,
-                    });
+                    entries.push(EchKeyEntry::new(cfg.clone(), Arc::clone(&priv_key), pk));
                 }
             }
         }
@@ -267,17 +336,13 @@ impl EchServerConfig {
             let priv_bytes = read_u16_vec(&mut data).context("truncated ECH private key length")?;
             let cfg_bytes = read_u16_vec(&mut data).context("truncated ECHConfig length")?;
             let sk = parse_x25519_private_key(priv_bytes)?;
-            let pk = derive_x25519_public_key(&sk)?;
+            let (priv_key, pk) = build_x25519_keypair(&sk)?;
             let cfg = parse_single_ech_config(cfg_bytes)?;
             ensure!(
                 cfg.kem_id == KEM_X25519_HKDF_SHA256 && cfg.public_key.as_slice() == pk.as_slice(),
                 "ECHConfig public key does not match bundled private key"
             );
-            entries.push(EchKeyEntry {
-                config: cfg,
-                private_key: sk,
-                public_key: pk,
-            });
+            entries.push(EchKeyEntry::new(cfg, priv_key, pk));
         }
         ensure!(!entries.is_empty(), "empty ECH binary key bundle");
         let public_name = entries[0].config.public_name.clone();
@@ -327,35 +392,72 @@ impl EchServerConfig {
     /// - Returns [`EchDecryptOutcome::FallbackToOuter`] on unknown `config_id`, unsupported suite,
     ///   or HPKE decryption failure (GREASE).
     pub fn process_client_hello(&self, input: &[u8]) -> Result<EchDecryptOutcome> {
-        let handshake = extract_client_hello_handshake(input)?;
-        ensure!(
-            handshake.len() >= 4 && handshake[0] == 0x01,
-            "expected TLS ClientHello handshake message"
-        );
-        let msg_len = ((handshake[1] as usize) << 16)
-            | ((handshake[2] as usize) << 8)
-            | (handshake[3] as usize);
-        ensure!(
-            handshake.len() >= 4 + msg_len,
-            "truncated ClientHello handshake message"
-        );
-        let ch_body = &handshake[4..4 + msg_len];
+        let ch_body = extract_client_hello_body(input)?;
         self.process_client_hello_body(ch_body)
+    }
+
+    /// Fast-path ECH decryption returning only the reconstructed `ClientHelloInner`
+    /// TLS record (`0x16 0x03 0x01 ...`) in a single allocation, skipping
+    /// `inner_client_hello` and `inner_sni` extraction.
+    ///
+    /// Returns `Ok(Some(inner_tls_record))` on successful ECH decryption, or
+    /// `Ok(None)` when the ClientHello has no ECH extension or falls back to outer.
+    pub fn process_client_hello_for_tls_record(&self, input: &[u8]) -> Result<Option<Vec<u8>>> {
+        let ch_body = extract_client_hello_body(input)?;
+        let outer = parse_client_hello_header(ch_body)?;
+        let Some((ech_ext_data, ech_data_offset)) =
+            scan_outer_extensions_for_ech(ch_body, outer.extensions_raw)?
+        else {
+            return Ok(None);
+        };
+
+        let Some(outer_ech) = parse_ech_outer_extension_borrowed(ech_ext_data)? else {
+            return Ok(None);
+        };
+
+        let Some(entry) = self.lookup_config(outer_ech.config_id) else {
+            return Ok(None);
+        };
+
+        let Some(precomputed) = entry
+            .precomputed_suite(outer_ech.cipher_suite)
+            .filter(|_| entry.config.cipher_suites.contains(&outer_ech.cipher_suite))
+        else {
+            return Ok(None);
+        };
+
+        let aad = build_client_hello_outer_aad_buf(ch_body, ech_data_offset, ech_ext_data.len())?;
+        let mut pt_buf = SmallBuf::from_slice(outer_ech.payload);
+        let Ok(pt_len) = hpke_open_in_place(
+            &entry.private_key,
+            &entry.public_key,
+            outer_ech.cipher_suite,
+            precomputed,
+            outer_ech.enc,
+            aad.as_slice(),
+            pt_buf.as_mut_slice(),
+        ) else {
+            return Ok(None);
+        };
+
+        match reconstruct_client_hello_inner_record(&pt_buf.as_slice()[..pt_len], &outer, false) {
+            Ok((inner_tls_record, _)) => Ok(Some(inner_tls_record)),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Processes a raw `ClientHello` body (starting at `legacy_version`, without the 4-byte
     /// handshake header).
     pub fn process_client_hello_body(&self, ch_body: &[u8]) -> Result<EchDecryptOutcome> {
-        let outer = parse_client_hello_body(ch_body)?;
-        let Some(ech_ext) = outer
-            .extensions
-            .iter()
-            .find(|ext| ext.ext_type == EXT_ENCRYPTED_CLIENT_HELLO)
+        // Zero-allocation fast scan for extension 0xfe0d before any heap work.
+        let outer = parse_client_hello_header(ch_body)?;
+        let Some((ech_ext_data, ech_data_offset)) =
+            scan_outer_extensions_for_ech(ch_body, outer.extensions_raw)?
         else {
             return Ok(EchDecryptOutcome::NotEch);
         };
 
-        let Some(outer_ech) = parse_ech_outer_extension(ech_ext.data)? else {
+        let Some(outer_ech) = parse_ech_outer_extension_borrowed(ech_ext_data)? else {
             // `ech_type == inner (1)` in an outer ClientHello: treat as non-outer / invalid.
             return Ok(EchDecryptOutcome::FallbackToOuter {
                 public_name: self.public_name.clone(),
@@ -372,34 +474,30 @@ impl EchServerConfig {
             });
         };
 
-        if !outer_ech.cipher_suite.is_supported()
-            || !entry.config.cipher_suites.contains(&outer_ech.cipher_suite)
-        {
+        let Some(precomputed) = entry
+            .precomputed_suite(outer_ech.cipher_suite)
+            .filter(|_| entry.config.cipher_suites.contains(&outer_ech.cipher_suite))
+        else {
             return Ok(EchDecryptOutcome::FallbackToOuter {
                 public_name: entry.config.public_name.clone(),
                 reason: EchFallbackReason::UnsupportedCipherSuite(outer_ech.cipher_suite),
             });
-        }
+        };
 
         // Build ClientHelloOuterAAD: ClientHello body with ECH `payload` bytes zeroed.
-        let aad = build_client_hello_outer_aad(ch_body, ech_ext.data_offset, ech_ext.data.len())?;
+        let aad = build_client_hello_outer_aad_buf(ch_body, ech_data_offset, ech_ext_data.len())?;
 
-        // Build HPKE info: "tls ech\0" || raw_ech_config.
-        let mut info =
-            Vec::with_capacity(ECH_INFO_PREFIX.len() + entry.config.raw_ech_config.len());
-        info.extend_from_slice(ECH_INFO_PREFIX);
-        info.extend_from_slice(&entry.config.raw_ech_config);
-
-        let plaintext = match hpke_open_single_shot(
+        let mut pt_buf = SmallBuf::from_slice(outer_ech.payload);
+        let pt_len = match hpke_open_in_place(
             &entry.private_key,
             &entry.public_key,
             outer_ech.cipher_suite,
-            &outer_ech.enc,
-            &info,
-            &aad,
-            &outer_ech.payload,
+            precomputed,
+            outer_ech.enc,
+            aad.as_slice(),
+            pt_buf.as_mut_slice(),
         ) {
-            Ok(pt) => pt,
+            Ok(len) => len,
             Err(_) => {
                 return Ok(EchDecryptOutcome::FallbackToOuter {
                     public_name: entry.config.public_name.clone(),
@@ -408,10 +506,9 @@ impl EchServerConfig {
             }
         };
 
-        match reconstruct_client_hello_inner(&plaintext, &outer) {
-            Ok((inner_body, inner_sni)) => {
-                let inner_client_hello = wrap_handshake_client_hello(&inner_body)?;
-                let inner_tls_record = wrap_tls_handshake_record(&inner_client_hello)?;
+        match reconstruct_client_hello_inner_record(&pt_buf.as_slice()[..pt_len], &outer, true) {
+            Ok((inner_tls_record, inner_sni)) => {
+                let inner_client_hello = inner_tls_record[5..].to_vec();
                 Ok(EchDecryptOutcome::Decrypted {
                     inner_client_hello,
                     inner_tls_record,
@@ -503,11 +600,14 @@ pub fn parse_single_ech_config(raw: &[u8]) -> Result<EchConfigEntry> {
     })
 }
 
-/// Parses the value of TLS extension `0xfe0d` (`encrypted_client_hello`).
-///
-/// Returns `Ok(Some(EchOuterPayload))` for `ech_type == outer (0)`,
-/// or `Ok(None)` for `ech_type == inner (1)`.
-pub fn parse_ech_outer_extension(mut data: &[u8]) -> Result<Option<EchOuterPayload>> {
+struct EchOuterPayloadRef<'a> {
+    cipher_suite: HpkeCipherSuite,
+    config_id: u8,
+    enc: &'a [u8],
+    payload: &'a [u8],
+}
+
+fn parse_ech_outer_extension_borrowed(mut data: &[u8]) -> Result<Option<EchOuterPayloadRef<'_>>> {
     let ech_type = read_u8(&mut data).context("empty encrypted_client_hello extension")?;
     match ech_type {
         ECH_TYPE_INNER => {
@@ -521,12 +621,10 @@ pub fn parse_ech_outer_extension(mut data: &[u8]) -> Result<Option<EchOuterPaylo
             let kdf_id = read_u16(&mut data).context("missing ECH kdf_id")?;
             let aead_id = read_u16(&mut data).context("missing ECH aead_id")?;
             let config_id = read_u8(&mut data).context("missing ECH config_id")?;
-            let enc = read_u16_vec(&mut data).context("missing ECH enc")?.to_vec();
-            let payload = read_u16_vec(&mut data)
-                .context("missing ECH payload")?
-                .to_vec();
+            let enc = read_u16_vec(&mut data).context("missing ECH enc")?;
+            let payload = read_u16_vec(&mut data).context("missing ECH payload")?;
             ensure!(data.is_empty(), "trailing bytes in ECH outer extension");
-            Ok(Some(EchOuterPayload {
+            Ok(Some(EchOuterPayloadRef {
                 cipher_suite: HpkeCipherSuite { kdf_id, aead_id },
                 config_id,
                 enc,
@@ -537,68 +635,89 @@ pub fn parse_ech_outer_extension(mut data: &[u8]) -> Result<Option<EchOuterPaylo
     }
 }
 
+/// Parses the value of TLS extension `0xfe0d` (`encrypted_client_hello`).
+///
+/// Returns `Ok(Some(EchOuterPayload))` for `ech_type == outer (0)`,
+/// or `Ok(None)` for `ech_type == inner (1)`.
+pub fn parse_ech_outer_extension(data: &[u8]) -> Result<Option<EchOuterPayload>> {
+    Ok(
+        parse_ech_outer_extension_borrowed(data)?.map(|p| EchOuterPayload {
+            cipher_suite: p.cipher_suite,
+            config_id: p.config_id,
+            enc: p.enc.to_vec(),
+            payload: p.payload.to_vec(),
+        }),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // RFC 9180 HPKE (DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 + AES-128-GCM / ChaCha20Poly1305)
 // ---------------------------------------------------------------------------
 
-fn hkdf_extract_sha256(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    let zero_salt = [0u8; 32];
+fn labeled_extract(suite_id: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> [u8; 32] {
+    const ZERO_SALT: [u8; 32] = [0u8; 32];
     let key = hmac::Key::new(
         hmac::HMAC_SHA256,
-        if salt.is_empty() { &zero_salt } else { salt },
+        if salt.is_empty() { &ZERO_SALT } else { salt },
     );
-    let tag = hmac::sign(&key, ikm);
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(b"HPKE-v1");
+    ctx.update(suite_id);
+    ctx.update(label);
+    ctx.update(ikm);
+    let tag = ctx.sign();
     let mut out = [0u8; 32];
     out.copy_from_slice(tag.as_ref());
     out
 }
 
-fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], len: usize) -> Result<Vec<u8>> {
+fn labeled_expand_with_key_into(
+    suite_id: &[u8],
+    key: &hmac::Key,
+    label: &[u8],
+    info: &[u8],
+    out: &mut [u8],
+) -> Result<()> {
+    let len = out.len();
     ensure!(len <= 255 * 32, "HKDF-Expand output length too large");
-    let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
-    let mut out = Vec::with_capacity(len);
-    let mut prev: &[u8] = &[];
+    let len_u16 = u16::try_from(len).context("HPKE LabeledExpand length overflow")?;
+    let len_bytes = len_u16.to_be_bytes();
+
+    let mut written = 0usize;
     let mut prev_buf = [0u8; 32];
+    let mut has_prev = false;
     let mut counter: u8 = 1;
-    while out.len() < len {
-        let mut ctx = hmac::Context::with_key(&key);
-        ctx.update(prev);
+    while written < len {
+        let mut ctx = hmac::Context::with_key(key);
+        if has_prev {
+            ctx.update(&prev_buf);
+        }
+        ctx.update(&len_bytes);
+        ctx.update(b"HPKE-v1");
+        ctx.update(suite_id);
+        ctx.update(label);
         ctx.update(info);
         ctx.update(&[counter]);
         let tag = ctx.sign();
         prev_buf.copy_from_slice(tag.as_ref());
-        prev = &prev_buf;
-        let take = (len - out.len()).min(32);
-        out.extend_from_slice(&prev_buf[..take]);
+        has_prev = true;
+        let take = (len - written).min(32);
+        out[written..written + take].copy_from_slice(&prev_buf[..take]);
+        written += take;
         counter = counter.wrapping_add(1);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn labeled_extract(suite_id: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> [u8; 32] {
-    let mut labeled = Vec::with_capacity(7 + suite_id.len() + label.len() + ikm.len());
-    labeled.extend_from_slice(b"HPKE-v1");
-    labeled.extend_from_slice(suite_id);
-    labeled.extend_from_slice(label);
-    labeled.extend_from_slice(ikm);
-    hkdf_extract_sha256(salt, &labeled)
-}
-
-fn labeled_expand(
+fn labeled_expand_into(
     suite_id: &[u8],
     prk: &[u8; 32],
     label: &[u8],
     info: &[u8],
-    len: usize,
-) -> Result<Vec<u8>> {
-    let len_u16 = u16::try_from(len).context("HPKE LabeledExpand length overflow")?;
-    let mut labeled = Vec::with_capacity(2 + 7 + suite_id.len() + label.len() + info.len());
-    labeled.extend_from_slice(&len_u16.to_be_bytes());
-    labeled.extend_from_slice(b"HPKE-v1");
-    labeled.extend_from_slice(suite_id);
-    labeled.extend_from_slice(label);
-    labeled.extend_from_slice(info);
-    hkdf_expand_sha256(prk, &labeled, len)
+    out: &mut [u8],
+) -> Result<()> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
+    labeled_expand_with_key_into(suite_id, &key, label, info, out)
 }
 
 fn kem_suite_id() -> [u8; 5] {
@@ -617,52 +736,103 @@ fn hpke_suite_id(suite: HpkeCipherSuite) -> [u8; 10] {
     id
 }
 
-fn dhkem_x25519_decap(sk_r: &[u8; 32], pk_r: &[u8; 32], enc: &[u8]) -> Result<[u8; 32]> {
+fn dhkem_x25519_decap_with_key(
+    priv_key: &PrivateKey,
+    pk_r: &[u8; 32],
+    enc: &[u8],
+) -> Result<[u8; 32]> {
     ensure!(enc.len() == 32, "invalid X25519 enc length: {}", enc.len());
-    let priv_key = PrivateKey::from_private_key(&X25519, sk_r)
-        .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
     let peer_pub = UnparsedPublicKey::new(&X25519, enc);
-    let dh = agreement::agree(&priv_key, &peer_pub, (), |shared| Ok(shared.to_vec()))
-        .map_err(|_| anyhow::anyhow!("X25519 key agreement failed"))?;
+    let suite_id = kem_suite_id();
+    let eae_prk = agreement::agree(priv_key, &peer_pub, (), |shared| {
+        Ok(labeled_extract(&suite_id, b"", b"eae_prk", shared))
+    })
+    .map_err(|_| anyhow::anyhow!("X25519 key agreement failed"))?;
 
     let mut kem_context = [0u8; 64];
     kem_context[..32].copy_from_slice(enc);
     kem_context[32..].copy_from_slice(pk_r);
 
-    let suite_id = kem_suite_id();
-    let eae_prk = labeled_extract(&suite_id, b"", b"eae_prk", &dh);
-    let shared = labeled_expand(&suite_id, &eae_prk, b"shared_secret", &kem_context, 32)?;
     let mut out = [0u8; 32];
-    out.copy_from_slice(&shared);
+    labeled_expand_into(
+        &suite_id,
+        &eae_prk,
+        b"shared_secret",
+        &kem_context,
+        &mut out,
+    )?;
     Ok(out)
 }
 
-fn hpke_key_schedule_base(
+fn hpke_key_schedule_with_context(
     suite: HpkeCipherSuite,
+    precomputed: &PrecomputedHpkeSuite,
     shared_secret: &[u8; 32],
-    info: &[u8],
-) -> Result<(Vec<u8>, [u8; 12])> {
-    ensure!(suite.is_supported(), "unsupported HPKE cipher suite");
-    let suite_id = hpke_suite_id(suite);
-    let psk_id_hash = labeled_extract(&suite_id, b"", b"psk_id_hash", b"");
-    let info_hash = labeled_extract(&suite_id, b"", b"info_hash", info);
-
-    let mut ks_context = [0u8; 65];
-    ks_context[0] = HPKE_MODE_BASE;
-    ks_context[1..33].copy_from_slice(&psk_id_hash);
-    ks_context[33..65].copy_from_slice(&info_hash);
-
-    let secret = labeled_extract(&suite_id, shared_secret, b"secret", b"");
+) -> Result<([u8; 32], usize, [u8; 12])> {
     let key_len = match suite.aead_id {
         AEAD_AES_128_GCM => 16,
         AEAD_CHACHA20_POLY1305 => 32,
         other => bail!("unsupported HPKE AEAD: 0x{other:04x}"),
     };
-    let key = labeled_expand(&suite_id, &secret, b"key", &ks_context, key_len)?;
-    let nonce_vec = labeled_expand(&suite_id, &secret, b"base_nonce", &ks_context, 12)?;
+    let secret = labeled_extract(&precomputed.suite_id, shared_secret, b"secret", b"");
+    let secret_key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
+    let mut key = [0u8; 32];
+    labeled_expand_with_key_into(
+        &precomputed.suite_id,
+        &secret_key,
+        b"key",
+        &precomputed.ks_context,
+        &mut key[..key_len],
+    )?;
     let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&nonce_vec);
-    Ok((key, nonce))
+    labeled_expand_with_key_into(
+        &precomputed.suite_id,
+        &secret_key,
+        b"base_nonce",
+        &precomputed.ks_context,
+        &mut nonce,
+    )?;
+    Ok((key, key_len, nonce))
+}
+
+#[cfg(test)]
+fn hpke_key_schedule_base(
+    suite: HpkeCipherSuite,
+    shared_secret: &[u8; 32],
+    info: &[u8],
+) -> Result<([u8; 32], usize, [u8; 12])> {
+    ensure!(suite.is_supported(), "unsupported HPKE cipher suite");
+    let precomputed = PrecomputedHpkeSuite::new(suite, info);
+    hpke_key_schedule_with_context(suite, &precomputed, shared_secret)
+}
+
+fn hpke_open_in_place(
+    priv_key: &PrivateKey,
+    pk_r: &[u8; 32],
+    suite: HpkeCipherSuite,
+    precomputed: &PrecomputedHpkeSuite,
+    enc: &[u8],
+    aad: &[u8],
+    in_out: &mut [u8],
+) -> Result<usize> {
+    let shared_secret = dhkem_x25519_decap_with_key(priv_key, pk_r, enc)?;
+    let (key_buf, key_len, nonce_bytes) =
+        hpke_key_schedule_with_context(suite, precomputed, &shared_secret)?;
+
+    let alg = match suite.aead_id {
+        AEAD_AES_128_GCM => &AES_128_GCM,
+        AEAD_CHACHA20_POLY1305 => &CHACHA20_POLY1305,
+        other => bail!("unsupported HPKE AEAD: 0x{other:04x}"),
+    };
+    let unbound = UnboundKey::new(alg, &key_buf[..key_len])
+        .map_err(|_| anyhow::anyhow!("failed to initialize HPKE AEAD key"))?;
+    let key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+    let plaintext = key
+        .open_in_place(nonce, Aad::from(aad), in_out)
+        .map_err(|_| anyhow::anyhow!("HPKE AEAD decryption failed"))?;
+    Ok(plaintext.len())
 }
 
 /// Single-shot HPKE Base-mode decryption (`OpenBase` at sequence number 0).
@@ -675,24 +845,12 @@ pub fn hpke_open_single_shot(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>> {
-    let shared_secret = dhkem_x25519_decap(sk_r, pk_r, enc)?;
-    let (key_bytes, nonce_bytes) = hpke_key_schedule_base(suite, &shared_secret, info)?;
-
-    let alg = match suite.aead_id {
-        AEAD_AES_128_GCM => &AES_128_GCM,
-        AEAD_CHACHA20_POLY1305 => &CHACHA20_POLY1305,
-        other => bail!("unsupported HPKE AEAD: 0x{other:04x}"),
-    };
-    let unbound = UnboundKey::new(alg, &key_bytes)
-        .map_err(|_| anyhow::anyhow!("failed to initialize HPKE AEAD key"))?;
-    let key = LessSafeKey::new(unbound);
-    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-
+    ensure!(suite.is_supported(), "unsupported HPKE cipher suite");
+    let priv_key = PrivateKey::from_private_key(&X25519, sk_r)
+        .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
+    let precomputed = PrecomputedHpkeSuite::new(suite, info);
     let mut buf = ciphertext.to_vec();
-    let plaintext = key
-        .open_in_place(nonce, Aad::from(aad), &mut buf)
-        .map_err(|_| anyhow::anyhow!("HPKE AEAD decryption failed"))?;
-    let pt_len = plaintext.len();
+    let pt_len = hpke_open_in_place(&priv_key, pk_r, suite, &precomputed, enc, aad, &mut buf)?;
     buf.truncate(pt_len);
     Ok(buf)
 }
@@ -701,19 +859,133 @@ pub fn hpke_open_single_shot(
 // TLS ClientHello parsing & ClientHelloInner reconstruction
 // ---------------------------------------------------------------------------
 
-struct ParsedExtension<'a> {
-    ext_type: u16,
-    data: &'a [u8],
-    /// Byte offset of `data` within the `ClientHello` body.
-    data_offset: usize,
+/// Stack-backed byte buffer for sync ECH hot paths (AAD & AEAD decryption),
+/// falling back to heap allocation only for unusually large (> 2 KiB) messages.
+enum SmallBuf {
+    Stack([u8; 2048], usize),
+    Heap(Vec<u8>),
 }
 
-struct ParsedClientHello<'a> {
+impl SmallBuf {
+    fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= 2048 {
+            let mut arr = [0u8; 2048];
+            arr[..src.len()].copy_from_slice(src);
+            Self::Stack(arr, src.len())
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Stack(arr, len) => &mut arr[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
+/// Inline set of up to 32 `u16` extension types with heap overflow fallback.
+struct SmallU16Set {
+    inline: [u16; 32],
+    len: usize,
+    overflow: Option<Vec<u16>>,
+}
+
+impl SmallU16Set {
+    fn new() -> Self {
+        Self {
+            inline: [0; 32],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    /// Inserts `val`, returning `true` if it was not already present.
+    fn insert(&mut self, val: u16) -> bool {
+        if self.inline[..self.len].contains(&val) {
+            return false;
+        }
+        if let Some(ref mut vec) = self.overflow {
+            if vec.contains(&val) {
+                return false;
+            }
+            vec.push(val);
+            return true;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = val;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(16);
+            vec.push(val);
+            self.overflow = Some(vec);
+        }
+        true
+    }
+}
+
+/// Inline list of up to 32 TLS extensions `(type, data)` with heap overflow fallback.
+struct SmallExtList<'a> {
+    inline: [(u16, &'a [u8]); 32],
+    len: usize,
+    overflow: Option<Vec<(u16, &'a [u8])>>,
+}
+
+impl<'a> SmallExtList<'a> {
+    fn new() -> Self {
+        Self {
+            inline: [(0, &[]); 32],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    fn push(&mut self, ext: (u16, &'a [u8])) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = ext;
+            self.len += 1;
+        } else {
+            self.overflow
+                .get_or_insert_with(|| Vec::with_capacity(16))
+                .push(ext);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(u16, &'a [u8])> {
+        self.inline[..self.len]
+            .iter()
+            .chain(self.overflow.iter().flat_map(|v| v.iter()))
+    }
+}
+
+/// Zero-allocation parsed view of a TLS `ClientHello` body.
+struct ClientHelloHeader<'a> {
     legacy_version: [u8; 2],
-    random: [u8; 32],
+    random: &'a [u8],
     legacy_session_id: &'a [u8],
     cipher_suites: &'a [u8],
     legacy_compression_methods: &'a [u8],
+    extensions_raw: Option<&'a [u8]>,
+    consumed_len: usize,
+}
+
+#[cfg(test)]
+struct ParsedExtension<'a> {
+    ext_type: u16,
+    data: &'a [u8],
+}
+
+#[cfg(test)]
+struct ParsedClientHello<'a> {
+    legacy_session_id: &'a [u8],
     extensions: Vec<ParsedExtension<'a>>,
 }
 
@@ -738,14 +1010,27 @@ fn extract_client_hello_handshake(input: &[u8]) -> Result<&[u8]> {
     }
 }
 
-fn parse_client_hello_body(body: &[u8]) -> Result<ParsedClientHello<'_>> {
-    let base_ptr = body.as_ptr() as usize;
+fn extract_client_hello_body(input: &[u8]) -> Result<&[u8]> {
+    let handshake = extract_client_hello_handshake(input)?;
+    ensure!(
+        handshake.len() >= 4 && handshake[0] == 0x01,
+        "expected TLS ClientHello handshake message"
+    );
+    let msg_len =
+        ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | (handshake[3] as usize);
+    ensure!(
+        handshake.len() >= 4 + msg_len,
+        "truncated ClientHello handshake message"
+    );
+    Ok(&handshake[4..4 + msg_len])
+}
+
+fn parse_client_hello_header(body: &[u8]) -> Result<ClientHelloHeader<'_>> {
     let mut cur = body;
 
     ensure!(cur.len() >= 34, "ClientHello too short");
     let legacy_version = [cur[0], cur[1]];
-    let mut random = [0u8; 32];
-    random.copy_from_slice(&cur[2..34]);
+    let random = &cur[2..34];
     cur = &cur[34..];
 
     let legacy_session_id = read_u8_vec(&mut cur).context("truncated legacy_session_id")?;
@@ -753,38 +1038,92 @@ fn parse_client_hello_body(body: &[u8]) -> Result<ParsedClientHello<'_>> {
     let legacy_compression_methods =
         read_u8_vec(&mut cur).context("truncated legacy_compression_methods")?;
 
-    let mut extensions = Vec::new();
-    if !cur.is_empty() {
-        let mut ext_buf = read_u16_vec(&mut cur).context("truncated ClientHello extensions")?;
-        while !ext_buf.is_empty() {
-            let ext_type = read_u16(&mut ext_buf).context("truncated extension type")?;
-            let ext_data = read_u16_vec(&mut ext_buf).context("truncated extension data")?;
-            let data_offset = (ext_data.as_ptr() as usize) - base_ptr;
-            extensions.push(ParsedExtension {
-                ext_type,
-                data: ext_data,
-                data_offset,
-            });
-        }
-    }
+    let extensions_raw = if !cur.is_empty() {
+        Some(read_u16_vec(&mut cur).context("truncated ClientHello extensions")?)
+    } else {
+        None
+    };
+    let consumed_len = body.len() - cur.len();
 
-    Ok(ParsedClientHello {
+    Ok(ClientHelloHeader {
         legacy_version,
         random,
         legacy_session_id,
         cipher_suites,
         legacy_compression_methods,
+        extensions_raw,
+        consumed_len,
+    })
+}
+
+/// Validates all extensions in `extensions_raw` and locates the first
+/// `encrypted_client_hello` (`0xfe0d`) extension without allocating.
+fn scan_outer_extensions_for_ech<'a>(
+    ch_body: &'a [u8],
+    extensions_raw: Option<&'a [u8]>,
+) -> Result<Option<(&'a [u8], usize)>> {
+    let Some(mut ext_buf) = extensions_raw else {
+        return Ok(None);
+    };
+    let base_ptr = ch_body.as_ptr() as usize;
+    let mut found = None;
+    while !ext_buf.is_empty() {
+        let ext_type = read_u16(&mut ext_buf).context("truncated extension type")?;
+        let ext_data = read_u16_vec(&mut ext_buf).context("truncated extension data")?;
+        if ext_type == EXT_ENCRYPTED_CLIENT_HELLO && found.is_none() {
+            let data_offset = (ext_data.as_ptr() as usize) - base_ptr;
+            found = Some((ext_data, data_offset));
+        }
+    }
+    Ok(found)
+}
+
+/// Scans a pre-validated raw ClientHello extensions slice for the first
+/// extension matching `target_type`.
+fn find_extension_in_raw(mut ext_buf: &[u8], target_type: u16) -> Option<&[u8]> {
+    while ext_buf.len() >= 4 {
+        let ext_type = u16::from_be_bytes([ext_buf[0], ext_buf[1]]);
+        let ext_len = usize::from(u16::from_be_bytes([ext_buf[2], ext_buf[3]]));
+        ext_buf = &ext_buf[4..];
+        if ext_buf.len() < ext_len {
+            return None;
+        }
+        let ext_data = &ext_buf[..ext_len];
+        if ext_type == target_type {
+            return Some(ext_data);
+        }
+        ext_buf = &ext_buf[ext_len..];
+    }
+    None
+}
+
+#[cfg(test)]
+fn parse_client_hello_body(body: &[u8]) -> Result<ParsedClientHello<'_>> {
+    let hdr = parse_client_hello_header(body)?;
+    let mut extensions = Vec::new();
+    if let Some(mut ext_buf) = hdr.extensions_raw {
+        while !ext_buf.is_empty() {
+            let ext_type = read_u16(&mut ext_buf).context("truncated extension type")?;
+            let ext_data = read_u16_vec(&mut ext_buf).context("truncated extension data")?;
+            extensions.push(ParsedExtension {
+                ext_type,
+                data: ext_data,
+            });
+        }
+    }
+    Ok(ParsedClientHello {
+        legacy_session_id: hdr.legacy_session_id,
         extensions,
     })
 }
 
 /// Builds `ClientHelloOuterAAD` by copying `ch_body` and zeroing out the `payload`
 /// bytes inside the `encrypted_client_hello` (`0xfe0d`) extension.
-fn build_client_hello_outer_aad(
+fn build_client_hello_outer_aad_buf(
     ch_body: &[u8],
     ech_data_offset: usize,
     ech_data_len: usize,
-) -> Result<Vec<u8>> {
+) -> Result<SmallBuf> {
     let ech_data = &ch_body[ech_data_offset..ech_data_offset + ech_data_len];
     // Layout of ECHClientHello outer:
     // [0]: ech_type (1)
@@ -810,19 +1149,21 @@ fn build_client_hello_outer_aad(
         "ECH outer payload length mismatch"
     );
 
-    let mut aad = ch_body.to_vec();
+    let mut aad = SmallBuf::from_slice(ch_body);
     let abs_start = ech_data_offset + payload_rel_start;
     let abs_end = ech_data_offset + payload_rel_end;
-    aad[abs_start..abs_end].fill(0);
+    aad.as_mut_slice()[abs_start..abs_end].fill(0);
     Ok(aad)
 }
 
-/// Reconstructs `ClientHelloInner` body from `EncodedClientHelloInner` plaintext and `ClientHelloOuter`.
-fn reconstruct_client_hello_inner(
+/// Reconstructs `ClientHelloInner` wrapped in a TLS 1.0/1.2 handshake record
+/// (`0x16 0x03 0x01 <rec_len> 0x01 <body_len> <body>`) in a single `Vec<u8>`.
+fn reconstruct_client_hello_inner_record(
     encoded_inner: &[u8],
-    outer: &ParsedClientHello<'_>,
+    outer: &ClientHelloHeader<'_>,
+    need_sni: bool,
 ) -> Result<(Vec<u8>, Option<String>)> {
-    let inner = parse_client_hello_body(encoded_inner)
+    let inner = parse_client_hello_header(encoded_inner)
         .context("failed to parse EncodedClientHelloInner")?;
     ensure!(
         inner.legacy_session_id.is_empty(),
@@ -830,111 +1171,115 @@ fn reconstruct_client_hello_inner(
     );
 
     // Verify all trailing padding bytes after extensions are zero (draft-ietf-tls-esni).
-    // `parse_client_hello_body` stops at the end of the extensions vector; check any remainder.
-    let consumed_end = if let Some(last) = inner.extensions.last() {
-        last.data_offset + last.data.len()
-    } else {
-        // 2 + 32 + 1 + 2 + cipher_suites + 1 + comp + 2 (ext len)
-        34 + 1
-            + inner.legacy_session_id.len()
-            + 2
-            + inner.cipher_suites.len()
-            + 1
-            + inner.legacy_compression_methods.len()
-            + 2
-    };
-    if consumed_end < encoded_inner.len() {
+    if inner.consumed_len < encoded_inner.len() {
         ensure!(
-            encoded_inner[consumed_end..].iter().all(|&b| b == 0),
+            encoded_inner[inner.consumed_len..].iter().all(|&b| b == 0),
             "non-zero padding after EncodedClientHelloInner"
         );
     }
 
     // Reconstruct extensions, expanding `ech_outer_extensions` (0xfd00) in place.
-    let mut expanded_exts: Vec<(u16, &[u8])> = Vec::with_capacity(inner.extensions.len() + 4);
-    let mut seen_outer_refs: HashSet<u16> = HashSet::new();
+    let mut expanded_exts = SmallExtList::new();
+    let mut seen_outer_refs = SmallU16Set::new();
     let mut inner_sni: Option<String> = None;
+    let mut exts_total_len: usize = 0;
 
-    for ext in &inner.extensions {
-        if ext.ext_type == EXT_ECH_OUTER_EXTENSIONS {
-            let mut list = ext.data;
-            let mut types_bytes =
-                read_u8_vec(&mut list).context("invalid ech_outer_extensions length")?;
-            ensure!(
-                list.is_empty() && types_bytes.len() % 2 == 0,
-                "malformed ech_outer_extensions payload"
-            );
-            while !types_bytes.is_empty() {
-                let ref_type = read_u16(&mut types_bytes)?;
+    if let Some(mut ext_buf) = inner.extensions_raw {
+        let outer_exts_raw = outer.extensions_raw.unwrap_or(&[]);
+        while !ext_buf.is_empty() {
+            let ext_type = read_u16(&mut ext_buf).context("truncated extension type")?;
+            let ext_data = read_u16_vec(&mut ext_buf).context("truncated extension data")?;
+            if ext_type == EXT_ECH_OUTER_EXTENSIONS {
+                let mut list = ext_data;
+                let mut types_bytes =
+                    read_u8_vec(&mut list).context("invalid ech_outer_extensions length")?;
                 ensure!(
-                    ref_type != EXT_ENCRYPTED_CLIENT_HELLO && ref_type != EXT_ECH_OUTER_EXTENSIONS,
-                    "ech_outer_extensions cannot reference 0x{ref_type:04x}"
+                    list.is_empty() && types_bytes.len() % 2 == 0,
+                    "malformed ech_outer_extensions payload"
                 );
-                ensure!(
-                    seen_outer_refs.insert(ref_type),
-                    "duplicate extension 0x{ref_type:04x} in ech_outer_extensions"
-                );
-                let outer_ext = outer
-                    .extensions
-                    .iter()
-                    .find(|oe| oe.ext_type == ref_type)
-                    .with_context(|| {
-                        format!(
-                            "ech_outer_extensions referenced missing outer extension 0x{ref_type:04x}"
-                        )
-                    })?;
-                if ref_type == EXT_SERVER_NAME && inner_sni.is_none() {
-                    inner_sni = parse_sni_extension(outer_ext.data);
+                while !types_bytes.is_empty() {
+                    let ref_type = read_u16(&mut types_bytes)?;
+                    ensure!(
+                        ref_type != EXT_ENCRYPTED_CLIENT_HELLO
+                            && ref_type != EXT_ECH_OUTER_EXTENSIONS,
+                        "ech_outer_extensions cannot reference 0x{ref_type:04x}"
+                    );
+                    ensure!(
+                        seen_outer_refs.insert(ref_type),
+                        "duplicate extension 0x{ref_type:04x} in ech_outer_extensions"
+                    );
+                    let outer_ext_data =
+                        find_extension_in_raw(outer_exts_raw, ref_type).with_context(|| {
+                            format!(
+                                "ech_outer_extensions referenced missing outer extension 0x{ref_type:04x}"
+                            )
+                        })?;
+                    if need_sni && ref_type == EXT_SERVER_NAME && inner_sni.is_none() {
+                        inner_sni = parse_sni_extension(outer_ext_data);
+                    }
+                    exts_total_len += 4 + outer_ext_data.len();
+                    expanded_exts.push((ref_type, outer_ext_data));
                 }
-                expanded_exts.push((outer_ext.ext_type, outer_ext.data));
+            } else {
+                if need_sni && ext_type == EXT_SERVER_NAME {
+                    inner_sni = parse_sni_extension(ext_data);
+                }
+                exts_total_len += 4 + ext_data.len();
+                expanded_exts.push((ext_type, ext_data));
             }
-        } else {
-            if ext.ext_type == EXT_SERVER_NAME {
-                inner_sni = parse_sni_extension(ext.data);
-            }
-            expanded_exts.push((ext.ext_type, ext.data));
         }
     }
 
-    // Serialize reconstructed ClientHelloInner body.
-    let exts_total_len: usize = expanded_exts.iter().map(|(_, d)| 4 + d.len()).sum();
+    // Serialize TLS record header (5) + Handshake header (4) + ClientHelloInner body directly.
     let exts_len_u16 = u16::try_from(exts_total_len).context("inner extensions overflow u16")?;
+    let session_id_len_u8 =
+        u8::try_from(outer.legacy_session_id.len()).context("session_id overflow")?;
+    let cipher_suites_len_u16 =
+        u16::try_from(inner.cipher_suites.len()).context("cipher_suites overflow")?;
+    let comp_len_u8 = u8::try_from(inner.legacy_compression_methods.len())
+        .context("compression_methods overflow")?;
 
-    let mut out = Vec::with_capacity(
-        34 + 1
-            + outer.legacy_session_id.len()
-            + 2
-            + inner.cipher_suites.len()
-            + 1
-            + inner.legacy_compression_methods.len()
-            + 2
-            + exts_total_len,
-    );
+    let body_len = 34
+        + 1
+        + outer.legacy_session_id.len()
+        + 2
+        + inner.cipher_suites.len()
+        + 1
+        + inner.legacy_compression_methods.len()
+        + 2
+        + exts_total_len;
+    ensure!(body_len <= 0x00ff_ffff, "ClientHello body too large");
+    let handshake_len = 4 + body_len;
+    let record_len =
+        u16::try_from(handshake_len).context("ClientHello exceeds single TLS record")?;
+
+    let mut out = Vec::with_capacity(5 + handshake_len);
+    out.extend_from_slice(&[0x16, 0x03, 0x01]);
+    out.extend_from_slice(&record_len.to_be_bytes());
+    out.push(0x01);
+    out.push(((body_len >> 16) & 0xff) as u8);
+    out.push(((body_len >> 8) & 0xff) as u8);
+    out.push((body_len & 0xff) as u8);
     out.extend_from_slice(&inner.legacy_version);
-    out.extend_from_slice(&inner.random);
-    out.push(u8::try_from(outer.legacy_session_id.len()).context("session_id overflow")?);
+    out.extend_from_slice(inner.random);
+    out.push(session_id_len_u8);
     out.extend_from_slice(outer.legacy_session_id);
-    out.extend_from_slice(
-        &u16::try_from(inner.cipher_suites.len())
-            .context("cipher_suites overflow")?
-            .to_be_bytes(),
-    );
+    out.extend_from_slice(&cipher_suites_len_u16.to_be_bytes());
     out.extend_from_slice(inner.cipher_suites);
-    out.push(
-        u8::try_from(inner.legacy_compression_methods.len())
-            .context("compression_methods overflow")?,
-    );
+    out.push(comp_len_u8);
     out.extend_from_slice(inner.legacy_compression_methods);
     out.extend_from_slice(&exts_len_u16.to_be_bytes());
-    for (ext_type, ext_data) in expanded_exts {
+    for &(ext_type, ext_data) in expanded_exts.iter() {
         out.extend_from_slice(&ext_type.to_be_bytes());
         out.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
         out.extend_from_slice(ext_data);
     }
 
+    debug_assert_eq!(out.len(), 5 + handshake_len);
     Ok((out, inner_sni))
 }
 
+#[cfg(test)]
 fn wrap_handshake_client_hello(body: &[u8]) -> Result<Vec<u8>> {
     ensure!(body.len() <= 0x00ff_ffff, "ClientHello body too large");
     let len = body.len();
@@ -947,6 +1292,7 @@ fn wrap_handshake_client_hello(body: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn wrap_tls_handshake_record(handshake: &[u8]) -> Result<Vec<u8>> {
     let len = u16::try_from(handshake.len()).context("ClientHello exceeds single TLS record")?;
     let mut out = Vec::with_capacity(5 + handshake.len());
@@ -1004,7 +1350,7 @@ fn parse_x25519_private_key(bytes: &[u8]) -> Result<[u8; 32]> {
     )
 }
 
-fn derive_x25519_public_key(sk: &[u8; 32]) -> Result<[u8; 32]> {
+fn build_x25519_keypair(sk: &[u8; 32]) -> Result<(Arc<PrivateKey>, [u8; 32])> {
     let priv_key = PrivateKey::from_private_key(&X25519, sk)
         .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
     let pub_key = priv_key
@@ -1012,7 +1358,12 @@ fn derive_x25519_public_key(sk: &[u8; 32]) -> Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("failed to derive X25519 public key"))?;
     let mut pk = [0u8; 32];
     pk.copy_from_slice(pub_key.as_ref());
-    Ok(pk)
+    Ok((Arc::new(priv_key), pk))
+}
+
+#[cfg(test)]
+fn derive_x25519_public_key(sk: &[u8; 32]) -> Result<[u8; 32]> {
+    Ok(build_x25519_keypair(sk)?.1)
 }
 
 fn read_u8(buf: &mut &[u8]) -> Result<u8> {
@@ -1109,18 +1460,24 @@ mod tests {
 
         let suite_id = kem_suite_id();
         let eae_prk = labeled_extract(&suite_id, b"", b"eae_prk", &dh);
-        let shared =
-            labeled_expand(&suite_id, &eae_prk, b"shared_secret", &kem_context, 32).unwrap();
         let mut shared_arr = [0u8; 32];
-        shared_arr.copy_from_slice(&shared);
+        labeled_expand_into(
+            &suite_id,
+            &eae_prk,
+            b"shared_secret",
+            &kem_context,
+            &mut shared_arr,
+        )
+        .unwrap();
 
-        let (key_bytes, nonce_bytes) = hpke_key_schedule_base(suite, &shared_arr, info).unwrap();
+        let (key_buf, key_len, nonce_bytes) =
+            hpke_key_schedule_base(suite, &shared_arr, info).unwrap();
         let alg = match suite.aead_id {
             AEAD_AES_128_GCM => &AES_128_GCM,
             AEAD_CHACHA20_POLY1305 => &CHACHA20_POLY1305,
             _ => unreachable!(),
         };
-        let key = LessSafeKey::new(UnboundKey::new(alg, &key_bytes).unwrap());
+        let key = LessSafeKey::new(UnboundKey::new(alg, &key_buf[..key_len]).unwrap());
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let mut ct = plaintext.to_vec();
         key.seal_in_place_append_tag(nonce, Aad::from(aad), &mut ct)
@@ -1389,5 +1746,97 @@ mod tests {
             server_cfg.process_client_hello(&rec).unwrap(),
             EchDecryptOutcome::NotEch
         );
+        assert_eq!(
+            server_cfg
+                .process_client_hello_for_tls_record(&rec)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn fast_tls_record_path_and_chacha20_suite() {
+        let (sk, pk) = test_keypair();
+        let raw_cfg = build_test_ech_config(19, &pk, "outer.example.com");
+        let list = build_test_ech_config_list(&[raw_cfg.clone()]);
+        let server_cfg = EchServerConfig::from_config_list_and_key(&list, &sk).unwrap();
+        let entry = server_cfg.lookup_config(19).unwrap();
+
+        let suite = HpkeCipherSuite {
+            kdf_id: KDF_HKDF_SHA256,
+            aead_id: AEAD_CHACHA20_POLY1305,
+        };
+        let encoded_inner = build_client_hello_body(
+            &[],
+            &[
+                (EXT_SERVER_NAME, build_sni_ext("chacha.example.com")),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        let payload_len = encoded_inner.len() + 16;
+        let build_outer_ech_ext = |enc: &[u8], payload: &[u8]| -> Vec<u8> {
+            let mut ext = Vec::new();
+            ext.push(ECH_TYPE_OUTER);
+            ext.extend_from_slice(&suite.kdf_id.to_be_bytes());
+            ext.extend_from_slice(&suite.aead_id.to_be_bytes());
+            ext.push(19);
+            ext.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+            ext.extend_from_slice(enc);
+            ext.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            ext.extend_from_slice(payload);
+            ext
+        };
+        let info = entry.hpke_info();
+        let (enc, _) = hpke_seal_single_shot(&pk, suite, info, b"", &encoded_inner);
+        let outer_aad = build_client_hello_body(
+            &[0x33; 16],
+            &[(
+                EXT_ENCRYPTED_CLIENT_HELLO,
+                build_outer_ech_ext(&enc, &vec![0u8; payload_len]),
+            )],
+        );
+        let (enc2, real_payload) =
+            hpke_seal_single_shot(&pk, suite, info, &outer_aad, &encoded_inner);
+        let outer_body = build_client_hello_body(
+            &[0x33; 16],
+            &[(
+                EXT_ENCRYPTED_CLIENT_HELLO,
+                build_outer_ech_ext(&enc2, &real_payload),
+            )],
+        );
+        let outer_record =
+            wrap_tls_handshake_record(&wrap_handshake_client_hello(&outer_body).unwrap()).unwrap();
+
+        let fast_record = server_cfg
+            .process_client_hello_for_tls_record(&outer_record)
+            .unwrap()
+            .expect("expected decrypted TLS record");
+        match server_cfg.process_client_hello(&outer_record).unwrap() {
+            EchDecryptOutcome::Decrypted {
+                inner_tls_record,
+                inner_client_hello,
+                inner_sni,
+                config_id,
+            } => {
+                assert_eq!(config_id, 19);
+                assert_eq!(inner_sni.as_deref(), Some("chacha.example.com"));
+                assert_eq!(fast_record, inner_tls_record);
+                assert_eq!(&inner_tls_record[5..], inner_client_hello.as_slice());
+            }
+            other => panic!("expected Decrypted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn small_u16_set_handles_overflow_and_duplicates() {
+        let mut set = SmallU16Set::new();
+        for i in 0..48u16 {
+            assert!(set.insert(i));
+            assert!(!set.insert(i));
+        }
+        assert!(!set.insert(0));
+        assert!(!set.insert(31));
+        assert!(!set.insert(32));
+        assert!(!set.insert(47));
     }
 }

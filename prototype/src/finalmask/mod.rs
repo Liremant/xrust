@@ -10,6 +10,7 @@
 
 mod crypto;
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -332,7 +333,7 @@ impl Fragment {
             pipeline: self.clone(),
             session: self.masks.session(is_server),
             write_count: 0,
-            queue: Vec::new(),
+            queue: VecDeque::new(),
             sleep: None,
             pending_write_len: None,
             read_decoded: Vec::new(),
@@ -384,7 +385,7 @@ pub struct MaskedTcpStream<S> {
     session: TcpSession,
     write_count: usize,
     /// Queued `(chunk, offset, delay_after)` segments waiting to be flushed to `inner`.
-    queue: Vec<(Vec<u8>, usize, Duration)>,
+    queue: VecDeque<(Vec<u8>, usize, Duration)>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Length of the in-flight `poll_write` buffer currently draining from `queue`.
     pending_write_len: Option<usize>,
@@ -527,7 +528,7 @@ impl<S: AsyncWrite + Unpin> MaskedTcpStream<S> {
                 ready!(sleep.as_mut().poll(cx));
                 self.sleep = None;
             }
-            let Some((bytes, pos, delay)) = self.queue.first_mut() else {
+            let Some((bytes, pos, delay)) = self.queue.front_mut() else {
                 return Poll::Ready(Ok(()));
             };
             while *pos < bytes.len() {
@@ -545,7 +546,7 @@ impl<S: AsyncWrite + Unpin> MaskedTcpStream<S> {
                 // The bytes before a delay go out before it starts.
                 ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
             }
-            self.queue.remove(0);
+            self.queue.pop_front();
             if !d.is_zero() {
                 self.sleep = Some(Box::pin(tokio::time::sleep(d)));
             }
@@ -672,44 +673,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.apply_addrs();
-        if let Some(len) = self.pending_write_len {
-            ready!(self.poll_drain(cx))?;
-            self.pending_write_len = None;
+        let this = self.get_mut();
+        this.apply_addrs();
+        if let Some(len) = this.pending_write_len {
+            ready!(this.poll_drain(cx))?;
+            this.pending_write_len = None;
             return Poll::Ready(Ok(len));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
         // Payload waits for a `header-custom` handshake (or a failure).
-        if self.needs_handshake(true) {
-            ready!(self.poll_handshake(cx, true))?;
+        if this.needs_handshake(true) {
+            ready!(this.poll_handshake(cx, true))?;
         }
-        ready!(self.poll_drain(cx))?;
-        self.start();
-        self.write_count += 1;
-        let count = self.write_count;
+        ready!(this.poll_drain(cx))?;
+        this.start();
+        this.write_count += 1;
+        let count = this.write_count;
 
-        let encoded = if self.session.has_codecs() {
-            Some(self.session.encode(buf)?)
+        let encoded = if this.session.has_codecs() {
+            Some(this.session.encode(buf)?)
         } else {
             None
         };
         let wire_buf: &[u8] = encoded.as_deref().unwrap_or(buf);
 
         let mut handled = false;
-        let pipeline = self.pipeline.clone();
-        for frag in &pipeline.fragments {
+        for frag in &this.pipeline.fragments {
             if frag.applies_to_write(count) {
                 match frag.target {
                     PacketTarget::TlsHello => {
                         if let Some((records, rest)) = frag.records(wire_buf) {
                             if frag.delays.len() == 1 && frag.delays[0].to == 0 {
-                                self.queue.push((records.concat(), 0, Duration::ZERO));
+                                this.queue.push_back((records.concat(), 0, Duration::ZERO));
                             } else {
                                 for (idx, rec) in records.into_iter().enumerate() {
                                     let dr = frag.delays[idx.min(frag.delays.len() - 1)];
@@ -718,11 +719,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
                                     } else {
                                         Duration::ZERO
                                     };
-                                    self.queue.push((rec, 0, d));
+                                    this.queue.push_back((rec, 0, d));
                                 }
                             }
                             if !rest.is_empty() {
-                                self.queue.push((rest.to_vec(), 0, Duration::ZERO));
+                                this.queue.push_back((rest.to_vec(), 0, Duration::ZERO));
                             }
                             handled = true;
                             break;
@@ -730,7 +731,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
                     }
                     PacketTarget::All | PacketTarget::Range { .. } => {
                         for (chunk, delay) in frag.split_raw(wire_buf) {
-                            self.queue.push((chunk.to_vec(), 0, delay));
+                            this.queue.push_back((chunk.to_vec(), 0, delay));
                         }
                         handled = true;
                         break;
@@ -740,21 +741,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
         }
 
         if !handled {
-            if self.queue.is_empty() && encoded.is_none() {
-                let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if this.queue.is_empty() && encoded.is_none() {
+                let written = Pin::new(&mut this.inner).poll_write(cx, buf);
                 if !matches!(written, Poll::Ready(Ok(_))) {
                     // Nothing was accepted: the retry is the same Go-level Write.
-                    self.write_count -= 1;
+                    this.write_count -= 1;
                 }
                 return written;
             }
-            self.queue.push((wire_buf.to_vec(), 0, Duration::ZERO));
+            let bytes = encoded.unwrap_or_else(|| buf.to_vec());
+            this.queue.push_back((bytes, 0, Duration::ZERO));
         }
 
-        match self.poll_drain(cx)? {
+        match this.poll_drain(cx)? {
             Poll::Ready(()) => Poll::Ready(Ok(buf.len())),
             Poll::Pending => {
-                self.pending_write_len = Some(buf.len());
+                this.pending_write_len = Some(buf.len());
                 Poll::Pending
             }
         }

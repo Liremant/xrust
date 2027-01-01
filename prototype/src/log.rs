@@ -1,12 +1,14 @@
 //! Xray-compatible `log` configuration (`access`, `error`, `loglevel`, `dnsLog`, `maskAddress`),
 //! with optional per-inbound overrides (`inbounds`).
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,9 +25,12 @@ use crate::routing::StringList;
 #[cfg(test)]
 mod test_log_guard {
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
     static LOCK: Mutex<()> = Mutex::new(());
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SKIP_AUTO_FLUSH: AtomicBool = AtomicBool::new(false);
     thread_local! {
         static HELD: Cell<bool> = const { Cell::new(false) };
     }
@@ -37,6 +42,8 @@ mod test_log_guard {
     impl Drop for TestLogGuard {
         fn drop(&mut self) {
             if self.guard.is_some() {
+                ACTIVE.store(false, Ordering::Release);
+                SKIP_AUTO_FLUSH.store(false, Ordering::Release);
                 HELD.with(|held| held.set(false));
             }
         }
@@ -49,8 +56,17 @@ mod test_log_guard {
             }
             let guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
             held.set(true);
+            ACTIVE.store(true, Ordering::Release);
             TestLogGuard { guard: Some(guard) }
         })
+    }
+
+    pub(super) fn auto_flush_enabled() -> bool {
+        ACTIVE.load(Ordering::Acquire) && !SKIP_AUTO_FLUSH.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_skip_auto_flush(skip: bool) {
+        SKIP_AUTO_FLUSH.store(skip, Ordering::Release);
     }
 }
 
@@ -58,6 +74,7 @@ mod test_log_guard {
 pub(crate) use test_log_guard::test_log_guard;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum Level {
     None = 0,
     Error = 1,
@@ -115,11 +132,170 @@ pub struct LogConfig {
     pub inbounds: Vec<InboundLogConfig>,
 }
 
+const LOG_CHANNEL_CAPACITY: usize = 8192;
+const LOG_BATCH_LIMIT: usize = 256;
+const LOG_BUF_CAPACITY: usize = 32 * 1024;
+
+static LOG_SENDER: OnceLock<mpsc::SyncSender<LogCommand>> = OnceLock::new();
+static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
+
+enum LogCommand {
+    Write { sink: Arc<Sink>, line: String },
+    WriteStdout(String),
+    WriteStderr(String),
+    Flush(mpsc::SyncSender<()>),
+}
+
+fn writer_sender() -> &'static mpsc::SyncSender<LogCommand> {
+    LOG_SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<LogCommand>(LOG_CHANNEL_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("xrust-log".to_owned())
+            .spawn(move || run_log_writer(rx));
+        tx
+    })
+}
+
+fn run_log_writer(rx: mpsc::Receiver<LogCommand>) {
+    let mut stdout = BufWriter::with_capacity(LOG_BUF_CAPACITY, std::io::stdout());
+    let mut stderr = BufWriter::with_capacity(LOG_BUF_CAPACITY, std::io::stderr());
+    let mut stdout_dirty = false;
+    let mut stderr_dirty = false;
+    let mut dirty_files: Vec<Arc<Sink>> = Vec::with_capacity(8);
+
+    let flush_all = |stdout: &mut BufWriter<std::io::Stdout>,
+                     stderr: &mut BufWriter<std::io::Stderr>,
+                     stdout_dirty: &mut bool,
+                     stderr_dirty: &mut bool,
+                     dirty_files: &mut Vec<Arc<Sink>>| {
+        if *stdout_dirty {
+            let _ = stdout.flush();
+            *stdout_dirty = false;
+        }
+        if *stderr_dirty {
+            let _ = stderr.flush();
+            *stderr_dirty = false;
+        }
+        for sink in dirty_files.drain(..) {
+            if let Sink::File(file) = &*sink {
+                let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.flush();
+            }
+        }
+    };
+
+    let process = |cmd: LogCommand,
+                   stdout: &mut BufWriter<std::io::Stdout>,
+                   stderr: &mut BufWriter<std::io::Stderr>,
+                   stdout_dirty: &mut bool,
+                   stderr_dirty: &mut bool,
+                   dirty_files: &mut Vec<Arc<Sink>>| match cmd {
+        LogCommand::Write { sink, line } => match &*sink {
+            Sink::Disabled => {}
+            // `println!` panics on a broken pipe; a log line must never do that.
+            Sink::Stdout => {
+                let _ = stdout.write_all(line.as_bytes());
+                *stdout_dirty = true;
+            }
+            Sink::Stderr => {
+                let _ = stderr.write_all(line.as_bytes());
+                *stderr_dirty = true;
+            }
+            Sink::File(file) => {
+                {
+                    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.write_all(line.as_bytes());
+                }
+                let ptr = Arc::as_ptr(&sink);
+                if !dirty_files.iter().any(|s| Arc::as_ptr(s) == ptr) {
+                    dirty_files.push(sink);
+                }
+            }
+        },
+        LogCommand::WriteStdout(line) => {
+            let _ = stdout.write_all(line.as_bytes());
+            *stdout_dirty = true;
+        }
+        LogCommand::WriteStderr(line) => {
+            let _ = stderr.write_all(line.as_bytes());
+            *stderr_dirty = true;
+        }
+        LogCommand::Flush(ack) => {
+            flush_all(stdout, stderr, stdout_dirty, stderr_dirty, dirty_files);
+            let _ = ack.send(());
+        }
+    };
+
+    while let Ok(first) = rx.recv() {
+        process(
+            first,
+            &mut stdout,
+            &mut stderr,
+            &mut stdout_dirty,
+            &mut stderr_dirty,
+            &mut dirty_files,
+        );
+        for _ in 1..LOG_BATCH_LIMIT {
+            match rx.try_recv() {
+                Ok(cmd) => process(
+                    cmd,
+                    &mut stdout,
+                    &mut stderr,
+                    &mut stdout_dirty,
+                    &mut stderr_dirty,
+                    &mut dirty_files,
+                ),
+                Err(_) => break,
+            }
+        }
+        flush_all(
+            &mut stdout,
+            &mut stderr,
+            &mut stdout_dirty,
+            &mut stderr_dirty,
+            &mut dirty_files,
+        );
+    }
+}
+
+fn enqueue_cmd(cmd: LogCommand) {
+    match writer_sender().try_send(cmd) {
+        Ok(()) =>
+        {
+            #[cfg(test)]
+            if test_log_guard::auto_flush_enabled() {
+                flush();
+            }
+        }
+        Err(mpsc::TrySendError::Full(_) | mpsc::TrySendError::Disconnected(_)) => {
+            DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Waits for all previously enqueued log lines to be written and flushed by
+/// the background log writer thread.
+pub fn flush() {
+    let Some(tx) = LOG_SENDER.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    if tx.send(LogCommand::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv();
+    }
+}
+
+/// Number of log lines dropped because the bounded async log queue was full.
+#[allow(dead_code)]
+pub fn dropped_lines() -> u64 {
+    DROPPED_LINES.load(Ordering::Relaxed)
+}
+
 enum Sink {
     Disabled,
     Stdout,
     Stderr,
-    File(Mutex<std::fs::File>),
+    File(Mutex<BufWriter<std::fs::File>>),
 }
 
 impl Sink {
@@ -160,24 +336,36 @@ impl Sink {
             .mode(0o600)
             .open(path)
             .with_context(|| format!("open log file {path:?}"))?;
-        let sink = Arc::new(Self::File(Mutex::new(file)));
+        let sink = Arc::new(Self::File(Mutex::new(BufWriter::with_capacity(
+            LOG_BUF_CAPACITY,
+            file,
+        ))));
         files.insert(path.to_owned(), sink.clone());
         Ok(sink)
     }
 
+    fn enqueue_line(self: Arc<Self>, line: String) {
+        match &*self {
+            Self::Disabled => {}
+            Self::Stdout => enqueue_cmd(LogCommand::WriteStdout(line)),
+            Self::Stderr => enqueue_cmd(LogCommand::WriteStderr(line)),
+            Self::File(_) => enqueue_cmd(LogCommand::Write { sink: self, line }),
+        }
+    }
+
+    #[cfg(test)]
     fn write_line(&self, line: &str) {
+        let mut full = String::with_capacity(line.len() + 1);
+        full.push_str(line);
+        full.push('\n');
         match self {
             Self::Disabled => {}
-            // `println!` panics on a broken pipe; a log line must never do that.
-            Self::Stdout => {
-                let _ = writeln!(std::io::stdout().lock(), "{line}");
-            }
-            Self::Stderr => {
-                let _ = writeln!(std::io::stderr().lock(), "{line}");
-            }
+            Self::Stdout => enqueue_cmd(LogCommand::WriteStdout(full)),
+            Self::Stderr => enqueue_cmd(LogCommand::WriteStderr(full)),
             Self::File(file) => {
                 let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = writeln!(guard, "{line}");
+                let _ = guard.write_all(full.as_bytes());
+                let _ = guard.flush();
             }
         }
     }
@@ -200,6 +388,15 @@ struct Logger {
 static LOGGER: RwLock<Option<Logger>> = RwLock::new(None);
 static LAST_CONFIG: RwLock<Option<LogConfig>> = RwLock::new(None);
 static ACCESS_ENABLED: AtomicBool = AtomicBool::new(false);
+static MAX_ERROR_LEVEL: AtomicU8 = AtomicU8::new(Level::Warning as u8);
+
+/// Fast lock-free check for whether any configured error sink (global or per-inbound)
+/// may accept a message at `level`.
+#[inline]
+pub fn max_level_enabled(level: Level) -> bool {
+    let lvl = level as u8;
+    lvl != 0 && lvl <= MAX_ERROR_LEVEL.load(Ordering::Relaxed)
+}
 
 /// Re-opens all configured log file sinks (used by `LoggerService.RestartLogger`
 /// after log rotation).
@@ -302,6 +499,7 @@ pub struct PreparedLog {
     logger: Logger,
     config: LogConfig,
     any_access: bool,
+    max_error_level: u8,
 }
 
 /// Validates a `LogConfig` and opens all configured log file sinks without
@@ -370,6 +568,16 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
         || inbounds
             .values()
             .any(|cfg| !matches!(*cfg.access, Sink::Disabled));
+    let mut max_error_level = if matches!(*global.error, Sink::Disabled) {
+        Level::None as u8
+    } else {
+        global.level as u8
+    };
+    for cfg in inbounds.values() {
+        if !matches!(*cfg.error, Sink::Disabled) {
+            max_error_level = max_error_level.max(cfg.level as u8);
+        }
+    }
     Ok(PreparedLog {
         logger: Logger {
             global,
@@ -378,6 +586,7 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
         },
         config: config.clone(),
         any_access,
+        max_error_level,
     })
 }
 
@@ -386,13 +595,17 @@ pub fn apply(prepared: PreparedLog) {
     *LOGGER.write().unwrap_or_else(|e| e.into_inner()) = Some(prepared.logger);
     *LAST_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(prepared.config);
     ACCESS_ENABLED.store(prepared.any_access, Ordering::Release);
+    MAX_ERROR_LEVEL.store(prepared.max_error_level, Ordering::Release);
+    flush();
 }
 
 /// Resets the global logger back to unconfigured defaults (stderr warnings only).
 pub fn clear() {
-    *LOGGER.write().unwrap() = None;
-    *LAST_CONFIG.write().unwrap() = None;
+    *LOGGER.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAST_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = None;
     ACCESS_ENABLED.store(false, Ordering::Release);
+    MAX_ERROR_LEVEL.store(Level::Warning as u8, Ordering::Release);
+    flush();
 }
 
 pub fn init(config: &LogConfig) -> Result<()> {
@@ -410,18 +623,31 @@ fn mask_regexes() -> &'static (regex::Regex, regex::Regex) {
     })
 }
 
+fn mask_v6_capture(caps: &regex::Captures<'_>, m6: u8) -> String {
+    if m6 == 0 {
+        return "Masked IPv6".to_owned();
+    }
+    match caps[0].parse::<std::net::Ipv6Addr>() {
+        Ok(ip) => {
+            let bits = u128::from(ip) & (!0u128 << (128 - u32::from(m6)));
+            format!("{}/{}", std::net::Ipv6Addr::from(bits), m6)
+        }
+        Err(_) => caps[0].to_owned(),
+    }
+}
+
 /// Masks every IPv4/IPv6 address inside `text` as Xray's `MaskedMsgWrapper`:
 /// IPv4 keeps `m4/8` octets (rest `*`), `m4 == 0` gives `[Masked IPv4]`;
 /// IPv6 becomes `<ip masked>/m6`, `m6 == 0` gives `Masked IPv6`.
-pub fn mask_text(text: &str, mask: MaskAddress) -> String {
+pub fn mask_text<'a>(text: &'a str, mask: MaskAddress) -> Cow<'a, str> {
     if !mask.enabled {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     let (v4, v6) = mask_regexes();
-    let masked = if mask.m4 == 32 {
-        text.to_owned()
+    let masked: Cow<'a, str> = if mask.m4 == 32 {
+        Cow::Borrowed(text)
     } else {
-        v4.replace_all(text, |caps: &regex::Captures| {
+        v4.replace_all(text, |caps: &regex::Captures<'_>| {
             if mask.m4 == 0 {
                 return "[Masked IPv4]".to_owned();
             }
@@ -431,53 +657,143 @@ pub fn mask_text(text: &str, mask: MaskAddress) -> String {
             }
             parts.join(".")
         })
-        .into_owned()
     };
     if mask.m6 == 128 {
         return masked;
     }
-    v6.replace_all(&masked, |caps: &regex::Captures| {
-        if mask.m6 == 0 {
-            return "Masked IPv6".to_owned();
+    match masked {
+        Cow::Borrowed(s) => v6.replace_all(s, |caps: &regex::Captures<'_>| {
+            mask_v6_capture(caps, mask.m6)
+        }),
+        Cow::Owned(s) => {
+            let replaced = match v6.replace_all(&s, |caps: &regex::Captures<'_>| {
+                mask_v6_capture(caps, mask.m6)
+            }) {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(replaced) => Some(replaced),
+            };
+            Cow::Owned(replaced.unwrap_or(s))
         }
-        match caps[0].parse::<std::net::Ipv6Addr>() {
-            Ok(ip) => {
-                let bits = u128::from(ip) & (!0u128 << (128 - u32::from(mask.m6)));
-                format!("{}/{}", std::net::Ipv6Addr::from(bits), mask.m6)
-            }
-            Err(_) => caps[0].to_owned(),
-        }
-    })
-    .into_owned()
+    }
+}
+
+fn apply_mask_suffix(buf: &mut String, start: usize, mask: MaskAddress) {
+    if !mask.enabled {
+        return;
+    }
+    let replaced = match mask_text(&buf[start..], mask) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(masked) => Some(masked),
+    };
+    if let Some(masked) = replaced {
+        buf.truncate(start);
+        buf.push_str(&masked);
+    }
 }
 
 #[cfg(test)]
 pub fn mask_ip(ip: IpAddr, mask: MaskAddress) -> String {
-    mask_text(&ip.to_string(), mask)
+    mask_text(&ip.to_string(), mask).into_owned()
 }
 
-/// Go's `log.Ldate|Ltime|Lmicroseconds` in local time: `2006/01/02 15:04:05.000000`.
-fn timestamp() -> String {
+thread_local! {
+    static TS_CACHE: Cell<(i64, [u8; 19])> = const { Cell::new((i64::MIN, [b'0'; 19])) };
+}
+
+#[inline]
+fn format_micros(micros: u32) -> [u8; 7] {
+    let m = micros.min(999_999);
+    [
+        b'.',
+        b'0' + (m / 100_000) as u8,
+        b'0' + ((m / 10_000) % 10) as u8,
+        b'0' + ((m / 1_000) % 10) as u8,
+        b'0' + ((m / 100) % 10) as u8,
+        b'0' + ((m / 10) % 10) as u8,
+        b'0' + (m % 10) as u8,
+    ]
+}
+
+/// Appends Go's `log.Ldate|Ltime|Lmicroseconds` in local time:
+/// `2006/01/02 15:04:05.000000`, caching the per-second prefix so `localtime_r`
+/// runs at most once per second per thread.
+fn write_timestamp(out: &mut String) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = now.as_secs() as libc::time_t;
+    let secs_i64 = now.as_secs() as i64;
     let micros = now.subsec_micros();
-    // SAFETY: `tm` is plain data and `localtime_r` only writes into it.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let ok = !unsafe { libc::localtime_r(&secs, &mut tm) }.is_null();
-    if !ok {
-        return format!("{secs}.{micros:06}");
+    let prefix = TS_CACHE.with(|cache| {
+        let (cached_secs, cached_prefix) = cache.get();
+        if cached_secs == secs_i64 {
+            return Some(cached_prefix);
+        }
+        let secs = secs_i64 as libc::time_t;
+        // SAFETY: `tm` is plain data and `localtime_r` only writes into it.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+            return None;
+        }
+        let year = tm.tm_year + 1900;
+        let mon = tm.tm_mon + 1;
+        let day = tm.tm_mday;
+        let hour = tm.tm_hour;
+        let min = tm.tm_min;
+        let sec = tm.tm_sec;
+        if !(0..=9999).contains(&year)
+            || !(1..=12).contains(&mon)
+            || !(1..=31).contains(&day)
+            || !(0..=23).contains(&hour)
+            || !(0..=59).contains(&min)
+            || !(0..=60).contains(&sec)
+        {
+            return None;
+        }
+        let prefix = [
+            b'0' + ((year / 1000) % 10) as u8,
+            b'0' + ((year / 100) % 10) as u8,
+            b'0' + ((year / 10) % 10) as u8,
+            b'0' + (year % 10) as u8,
+            b'/',
+            b'0' + (mon / 10) as u8,
+            b'0' + (mon % 10) as u8,
+            b'/',
+            b'0' + (day / 10) as u8,
+            b'0' + (day % 10) as u8,
+            b' ',
+            b'0' + (hour / 10) as u8,
+            b'0' + (hour % 10) as u8,
+            b':',
+            b'0' + (min / 10) as u8,
+            b'0' + (min % 10) as u8,
+            b':',
+            b'0' + (sec / 10) as u8,
+            b'0' + (sec % 10) as u8,
+        ];
+        cache.set((secs_i64, prefix));
+        Some(prefix)
+    });
+    match prefix {
+        Some(prefix) => {
+            let mut full = [0u8; 26];
+            full[..19].copy_from_slice(&prefix);
+            full[19..].copy_from_slice(&format_micros(micros));
+            // SAFETY: every byte in `full` is ASCII (`0`-`9`, `/`, ` `, `:`, `.`).
+            let s = unsafe { std::str::from_utf8_unchecked(&full) };
+            out.push_str(s);
+        }
+        None => {
+            let _ = std::fmt::Write::write_fmt(out, format_args!("{secs_i64}.{micros:06}"));
+        }
     }
-    format!(
-        "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{micros:06}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-    )
+}
+
+/// Go's `log.Ldate|Ltime|Lmicroseconds` in local time: `2006/01/02 15:04:05.000000`.
+#[cfg(test)]
+fn timestamp() -> String {
+    let mut s = String::with_capacity(26);
+    write_timestamp(&mut s);
+    s
 }
 
 fn logger_read() -> std::sync::RwLockReadGuard<'static, Option<Logger>> {
@@ -512,20 +828,39 @@ pub fn access(
         (cfg.access.clone(), cfg.mask)
     };
     let status = if blocked { "rejected" } else { "accepted" };
-    let peer = match peer {
-        IpAddr::V4(ip) => format!("{ip}:{peer_port}"),
-        IpAddr::V6(ip) => format!("[{ip}]:{peer_port}"),
-    };
-    let user_part = if email.is_empty() {
-        String::new()
-    } else {
-        format!(" email: {email}")
-    };
-    let line = mask_text(
-        &format!("from {peer} {status} {network}:{target} [{inbound} -> {outbound}]{user_part}"),
-        mask,
-    );
-    sink.write_line(&format!("{} {line}", timestamp()));
+    let extra_email = if email.is_empty() { 0 } else { 8 + email.len() };
+    let cap = 98 + network.len() + target.len() + inbound.len() + outbound.len() + extra_email;
+    let mut buf = String::with_capacity(cap);
+    write_timestamp(&mut buf);
+    buf.push(' ');
+    let body_start = buf.len();
+    buf.push_str("from ");
+    match peer {
+        IpAddr::V4(ip) => {
+            let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{ip}:{peer_port}"));
+        }
+        IpAddr::V6(ip) => {
+            let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("[{ip}]:{peer_port}"));
+        }
+    }
+    buf.push(' ');
+    buf.push_str(status);
+    buf.push(' ');
+    buf.push_str(network);
+    buf.push(':');
+    buf.push_str(target);
+    buf.push_str(" [");
+    buf.push_str(inbound);
+    buf.push_str(" -> ");
+    buf.push_str(outbound);
+    buf.push(']');
+    if !email.is_empty() {
+        buf.push_str(" email: ");
+        buf.push_str(email);
+    }
+    apply_mask_suffix(&mut buf, body_start, mask);
+    buf.push('\n');
+    sink.enqueue_line(buf);
 }
 
 /// Writes one line to the error log in Xray's layout:
@@ -538,12 +873,20 @@ pub fn emit(level: Level, module: &str, message: &str) {
     emit_for(None, level, module, message);
 }
 
+/// Same as [`emit`], formatting `args` directly into the log line buffer only
+/// when the error logger accepts `level`.
+#[allow(dead_code)]
+pub fn emit_fmt(level: Level, module: &str, args: std::fmt::Arguments<'_>) {
+    emit_fmt_for(None, level, module, args);
+}
+
 /// Whether a message of `level` for `inbound` would be written anywhere, so
 /// that it need not be formatted otherwise.
 pub fn enabled_for(inbound: &str, level: Level) -> bool {
-    if level == Level::None {
+    if !max_level_enabled(level) {
         return false;
     }
+    let inbound = crate::state::display_tag(inbound);
     match logger_read().as_ref() {
         Some(logger) => {
             let cfg = logger.inbounds.get(inbound).unwrap_or(&logger.global);
@@ -584,13 +927,96 @@ fn level_tag(level: Level) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 fn format_line(timestamp: &str, tag: &str, module: &str, message: &str) -> String {
     format!("{timestamp} [{tag}] {module}: {message}")
 }
 
+fn format_error_line_nl(tag: &str, module: &str, message: &str) -> String {
+    let mut buf = String::with_capacity(33 + tag.len() + module.len() + message.len());
+    write_timestamp(&mut buf);
+    buf.push_str(" [");
+    buf.push_str(tag);
+    buf.push_str("] ");
+    buf.push_str(module);
+    buf.push_str(": ");
+    buf.push_str(message);
+    buf.push('\n');
+    buf
+}
+
+#[allow(dead_code)]
+fn format_error_args_nl(
+    tag: &str,
+    module: &str,
+    args: std::fmt::Arguments<'_>,
+    mask: MaskAddress,
+) -> String {
+    if !mask.enabled {
+        let mut buf = String::with_capacity(96 + tag.len() + module.len());
+        write_timestamp(&mut buf);
+        buf.push_str(" [");
+        buf.push_str(tag);
+        buf.push_str("] ");
+        buf.push_str(module);
+        buf.push_str(": ");
+        let _ = std::fmt::Write::write_fmt(&mut buf, args);
+        buf.push('\n');
+        return buf;
+    }
+    if let Some(literal) = args.as_str() {
+        let masked = mask_text(literal, mask);
+        return format_error_line_nl(tag, module, &masked);
+    }
+    let mut buf = String::with_capacity(96 + tag.len() + module.len());
+    write_timestamp(&mut buf);
+    buf.push_str(" [");
+    buf.push_str(tag);
+    buf.push_str("] ");
+    buf.push_str(module);
+    buf.push_str(": ");
+    let msg_start = buf.len();
+    let _ = std::fmt::Write::write_fmt(&mut buf, args);
+    apply_mask_suffix(&mut buf, msg_start, mask);
+    buf.push('\n');
+    buf
+}
+
 tokio::task_local! { pub(crate) static CHECK_ONLY: (); }
 
+enum ErrorTarget {
+    Skip,
+    Sink(Arc<Sink>, MaskAddress),
+    DefaultStderr,
+}
+
+fn resolve_error_target(inbound: Option<&str>, level: Level) -> ErrorTarget {
+    let guard = logger_read();
+    match guard.as_ref() {
+        Some(logger) => {
+            let cfg = inbound
+                .and_then(|tag| logger.inbounds.get(tag))
+                .unwrap_or(&logger.global);
+            if level <= cfg.level && !matches!(*cfg.error, Sink::Disabled) {
+                ErrorTarget::Sink(cfg.error.clone(), cfg.mask)
+            } else {
+                ErrorTarget::Skip
+            }
+        }
+        None => {
+            if level <= Level::Warning {
+                ErrorTarget::DefaultStderr
+            } else {
+                ErrorTarget::Skip
+            }
+        }
+    }
+}
+
 fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
+    if !max_level_enabled(level) {
+        return;
+    }
     // Strict CLI diagnostics are emitted separately, never echo configuration values.
     if CHECK_ONLY.try_with(|_| ()).is_ok() {
         return;
@@ -599,34 +1025,108 @@ fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
         return;
     };
     let inbound = inbound.map(crate::state::display_tag);
-    let target = {
-        let guard = logger_read();
-        guard.as_ref().map(|logger| {
-            let cfg = inbound
-                .and_then(|tag| logger.inbounds.get(tag))
-                .unwrap_or(&logger.global);
-            (level <= cfg.level, cfg.error.clone(), cfg.mask)
-        })
-    };
-    match target {
-        Some((enabled, sink, mask)) => {
-            if enabled {
-                sink.write_line(&format_line(
-                    &timestamp(),
-                    tag,
-                    module,
-                    &mask_text(message, mask),
-                ));
-            }
+    match resolve_error_target(inbound, level) {
+        ErrorTarget::Skip => {}
+        ErrorTarget::Sink(sink, mask) => {
+            let masked = mask_text(message, mask);
+            sink.enqueue_line(format_error_line_nl(tag, module, &masked));
         }
         // No `log` block in the config: warnings and errors go to stderr, as in Xray's default.
-        None => {
-            if level <= Level::Warning {
-                Sink::Stderr.write_line(&format_line(&timestamp(), tag, module, message));
-            }
+        ErrorTarget::DefaultStderr => {
+            enqueue_cmd(LogCommand::WriteStderr(format_error_line_nl(
+                tag, module, message,
+            )));
         }
     }
 }
+
+#[allow(dead_code)]
+fn emit_fmt_for(inbound: Option<&str>, level: Level, module: &str, args: std::fmt::Arguments<'_>) {
+    if !max_level_enabled(level) {
+        return;
+    }
+    if CHECK_ONLY.try_with(|_| ()).is_ok() {
+        return;
+    }
+    let Some(tag) = level_tag(level) else {
+        return;
+    };
+    let inbound = inbound.map(crate::state::display_tag);
+    match resolve_error_target(inbound, level) {
+        ErrorTarget::Skip => {}
+        ErrorTarget::Sink(sink, mask) => {
+            sink.enqueue_line(format_error_args_nl(tag, module, args, mask));
+        }
+        ErrorTarget::DefaultStderr => {
+            enqueue_cmd(LogCommand::WriteStderr(format_error_args_nl(
+                tag,
+                module,
+                args,
+                MaskAddress::NONE,
+            )));
+        }
+    }
+}
+
+/// Lazily emits a log line at `$level`, skipping argument evaluation and
+/// formatting completely when `max_level_enabled($level)` is false.
+#[macro_export]
+macro_rules! log_emit {
+    ($level:expr, $module:expr, $($arg:tt)+) => {{
+        let __level = $level;
+        if $crate::log::max_level_enabled(__level) {
+            $crate::log::emit_fmt(__level, $module, ::std::format_args!($($arg)+));
+        }
+    }};
+}
+
+/// Lazily emits a `Debug` log line without evaluating formatting arguments
+/// when debug logging is disabled.
+#[macro_export]
+macro_rules! log_debug {
+    ($module:expr, $($arg:tt)+) => {{
+        if $crate::log::max_level_enabled($crate::log::Level::Debug) {
+            $crate::log::emit_fmt(
+                $crate::log::Level::Debug,
+                $module,
+                ::std::format_args!($($arg)+),
+            );
+        }
+    }};
+}
+
+/// Lazily emits an `Info` log line without evaluating formatting arguments
+/// when info logging is disabled.
+#[macro_export]
+macro_rules! log_info {
+    ($module:expr, $($arg:tt)+) => {{
+        if $crate::log::max_level_enabled($crate::log::Level::Info) {
+            $crate::log::emit_fmt(
+                $crate::log::Level::Info,
+                $module,
+                ::std::format_args!($($arg)+),
+            );
+        }
+    }};
+}
+
+/// Lazily emits a `Warning` log line without evaluating formatting arguments
+/// when warning logging is disabled.
+#[macro_export]
+macro_rules! log_warn {
+    ($module:expr, $($arg:tt)+) => {{
+        if $crate::log::max_level_enabled($crate::log::Level::Warning) {
+            $crate::log::emit_fmt(
+                $crate::log::Level::Warning,
+                $module,
+                ::std::format_args!($($arg)+),
+            );
+        }
+    }};
+}
+
+#[allow(unused_imports)]
+pub use crate::{log_debug, log_emit, log_info, log_warn};
 
 /// The start message, `[Warning] core: XRUST Core 26.11.10-xrust.v42 (build v42) started`
 /// next to Xray's `[Warning] core: Xray 26.11.9 started`. It names the Xray version
@@ -645,12 +1145,14 @@ pub fn started() {
             .filter(|logger| logger.global.level >= Level::Warning)
             .map(|logger| (logger.global.error.clone(), logger.global.mask))
     };
-    let line = |message: &str| format_line(&timestamp(), "Warning", "core", message);
     match sink {
         Some((sink, mask)) if !matches!(*sink, Sink::Disabled) => {
-            sink.write_line(&line(&mask_text(&message, mask)));
+            let masked = mask_text(&message, mask);
+            sink.enqueue_line(format_error_line_nl("Warning", "core", &masked));
         }
-        _ => Sink::Stdout.write_line(&line(&message)),
+        _ => enqueue_cmd(LogCommand::WriteStdout(format_error_line_nl(
+            "Warning", "core", &message,
+        ))),
     }
 }
 
@@ -1003,5 +1505,120 @@ mod tests {
             log_global.contains("from 203.0.*.*:50002") && log_global.contains("[3 -> direct]")
         );
         assert!(!log_global.contains("[1 -> direct]"));
+    }
+
+    #[test]
+    fn mask_text_borrows_without_allocation_when_disabled_or_unmatched() {
+        let input = "from 203.0.113.42:443 accepted tcp:example.com:443";
+        assert!(matches!(
+            mask_text(input, MaskAddress::NONE),
+            Cow::Borrowed(s) if s == input
+        ));
+        let half = parse_mask("half").unwrap();
+        let plain = "no ip addresses in this message";
+        assert!(matches!(
+            mask_text(plain, half),
+            Cow::Borrowed(s) if s == plain
+        ));
+    }
+
+    #[test]
+    fn max_error_level_fast_path_and_lazy_macros_skip_argument_eval() {
+        let _log = crate::log::test_log_guard();
+        let file =
+            std::env::temp_dir().join(format!("xrust-log-lazy-{}.log", uuid::Uuid::new_v4()));
+        let cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "none",
+            "error": file.to_str().unwrap(),
+            "loglevel": "warning",
+            "maskAddress": "half",
+        }))
+        .unwrap();
+        init(&cfg).unwrap();
+
+        assert!(!max_level_enabled(Level::None));
+        assert!(max_level_enabled(Level::Error));
+        assert!(max_level_enabled(Level::Warning));
+        assert!(!max_level_enabled(Level::Info));
+        assert!(!max_level_enabled(Level::Debug));
+
+        let evaluated = Cell::new(0usize);
+        let bump = || {
+            let next = evaluated.get() + 1;
+            evaluated.set(next);
+            next
+        };
+        log_debug!("test/lazy", "should not run {}", bump());
+        log_info!("test/lazy", "should not run {}", bump());
+        log_emit!(Level::Debug, "test/lazy", "should not run {}", bump());
+        assert_eq!(
+            evaluated.get(),
+            0,
+            "disabled log macros must not evaluate args"
+        );
+
+        log_warn!("test/lazy", "warning from 203.0.113.9 count={}", bump());
+        log_emit!(Level::Error, "test/lazy", "error count={}", bump());
+        assert_eq!(evaluated.get(), 2);
+
+        // Error sink disabled with loglevel=debug must set max_error_level to None.
+        let disabled_cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "none",
+            "error": "none",
+            "loglevel": "debug",
+        }))
+        .unwrap();
+        init(&disabled_cfg).unwrap();
+        assert!(!max_level_enabled(Level::Error));
+        assert!(!max_level_enabled(Level::Warning));
+        assert!(!max_level_enabled(Level::Debug));
+        log_warn!("test/lazy", "disabled sink {}", bump());
+        assert_eq!(evaluated.get(), 2);
+
+        // Clearing restores default Warning level.
+        clear();
+        assert!(max_level_enabled(Level::Warning));
+        assert!(!max_level_enabled(Level::Info));
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(
+            text.contains("[Warning] test/lazy: warning from 203.0.*.* count=1"),
+            "{text}"
+        );
+        assert!(text.contains("[Error] test/lazy: error count=2"), "{text}");
+    }
+
+    #[test]
+    fn async_writer_batches_and_flushes_all_lines_in_order() {
+        let _log = crate::log::test_log_guard();
+        test_log_guard::set_skip_auto_flush(true);
+        let file =
+            std::env::temp_dir().join(format!("xrust-log-batch-{}.log", uuid::Uuid::new_v4()));
+        let cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "none",
+            "error": file.to_str().unwrap(),
+            "loglevel": "info",
+        }))
+        .unwrap();
+        init(&cfg).unwrap();
+
+        let count = LOG_BATCH_LIMIT + 64;
+        for i in 0..count {
+            log_info!("test/batch", "seq={i}");
+        }
+        flush();
+        clear();
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), count);
+        for (i, line) in lines.iter().enumerate() {
+            assert!(
+                line.ends_with(&format!("[Info] test/batch: seq={i}")),
+                "line {i}: {line}"
+            );
+        }
     }
 }

@@ -243,10 +243,12 @@ pub async fn read_target(reader: &mut (impl AsyncRead + Unpin)) -> Result<Target
 }
 
 pub async fn read_target_allow_zero_port(reader: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
-    let port = reader.read_u16().await?;
-    let host = match reader.read_u8().await? {
+    let mut head = [0u8; 3];
+    reader.read_exact(&mut head).await?;
+    let port = u16::from_be_bytes([head[0], head[1]]);
+    let host = match head[2] {
         1 => {
-            let mut bytes = [0; 4];
+            let mut bytes = [0u8; 4];
             reader.read_exact(&mut bytes).await?;
             Host::Ip(Ipv4Addr::from(bytes).into())
         }
@@ -259,7 +261,7 @@ pub async fn read_target_allow_zero_port(reader: &mut (impl AsyncRead + Unpin)) 
             Host::Name(name.to_ascii_lowercase())
         }
         3 => {
-            let mut bytes = [0; 16];
+            let mut bytes = [0u8; 16];
             reader.read_exact(&mut bytes).await?;
             Host::Ip(Ipv6Addr::from(bytes).into())
         }
@@ -293,13 +295,40 @@ pub async fn vision_first(
     bytes: &[u8],
 ) -> Result<()> {
     let length = u16::try_from(bytes.len())?;
-    let mut frame = Vec::with_capacity(21 + bytes.len());
-    frame.extend_from_slice(user.as_bytes());
-    frame.push(1);
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(&[0, 0]);
-    frame.extend_from_slice(bytes);
-    writer.write_all(&frame).await?;
+    let mut header = [0u8; 21];
+    header[..16].copy_from_slice(user.as_bytes());
+    header[16] = 1;
+    header[17..19].copy_from_slice(&length.to_be_bytes());
+    if bytes.is_empty() {
+        writer.write_all(&header).await?;
+    } else {
+        let mut header_off = 0usize;
+        let mut body_off = 0usize;
+        while header_off < header.len() {
+            let slices = [
+                std::io::IoSlice::new(&header[header_off..]),
+                std::io::IoSlice::new(&bytes[body_off..]),
+            ];
+            let n = writer.write_vectored(&slices).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                )
+                .into());
+            }
+            let h_rem = header.len() - header_off;
+            if n < h_rem {
+                header_off += n;
+            } else {
+                header_off = header.len();
+                body_off += n - h_rem;
+            }
+        }
+        if body_off < bytes.len() {
+            writer.write_all(&bytes[body_off..]).await?;
+        }
+    }
     writer.flush().await?;
     Ok(())
 }
@@ -408,5 +437,78 @@ mod tests {
         // Non-4-char suffix falls back to parsing full string as-is (which fails here)
         assert!(parse_uuid(&format!("{base_str}:123")).is_err());
         assert!(parse_uuid(&format!("{base_str}:12345")).is_err());
+    }
+
+    #[tokio::test]
+    async fn vision_first_handles_partial_vectored_writes() {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct ChunkedWriter {
+            out: Vec<u8>,
+            max_per_write: usize,
+        }
+
+        impl AsyncWrite for ChunkedWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = buf.len().min(self.max_per_write);
+                self.out.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                let mut left = self.max_per_write;
+                let mut written = 0;
+                for s in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = s.len().min(left);
+                    self.out.extend_from_slice(&s[..take]);
+                    written += take;
+                    left -= take;
+                }
+                Poll::Ready(Ok(written))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let id = uuid::Uuid::from_u128(0x01020304_0506_0708_090a_0b0c0d0e0f10);
+        let payload = b"partial-vectored-vision-payload";
+        for max_per_write in [1usize, 7, 21, 25, 128] {
+            let mut w = ChunkedWriter {
+                out: Vec::new(),
+                max_per_write,
+            };
+            vision_first(&mut w, id, payload).await.unwrap();
+            assert_eq!(&w.out[..16], id.as_bytes());
+            assert_eq!(w.out[16], 1);
+            assert_eq!(
+                u16::from_be_bytes([w.out[17], w.out[18]]) as usize,
+                payload.len()
+            );
+            assert_eq!(&w.out[19..21], &[0, 0]);
+            assert_eq!(&w.out[21..], payload);
+        }
     }
 }

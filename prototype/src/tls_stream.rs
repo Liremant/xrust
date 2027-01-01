@@ -35,7 +35,14 @@ const MIN_READ: usize = 4 * 1024;
 const MAX_READ: usize = 64 * 1024;
 
 const TLS_BUF_POOL_LIMIT: usize = 8;
-const TLS_BUF_MAX_CAP: usize = 96 * 1024;
+const TLS_BUF_MAX_CAP: usize = 132 * 1024;
+const TLS_BUF_BUCKET: usize = 16 * 1024;
+
+#[inline]
+fn align_tls_cap(min_cap: usize) -> usize {
+    let clamped = min_cap.max(TLS_BUF_BUCKET);
+    (clamped + (TLS_BUF_BUCKET - 1)) & !(TLS_BUF_BUCKET - 1)
+}
 
 /// TLS 1.3 cipher suites for this CPU; key exchange and signatures stay on
 /// aws-lc either way.
@@ -83,15 +90,23 @@ thread_local! {
 }
 
 fn take_tls_buf(min_cap: usize) -> Vec<u8> {
-    let reused = TLS_BUF_POOL.with(|pool| pool.borrow_mut().pop());
+    let target = align_tls_cap(min_cap);
+    let reused = TLS_BUF_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
+            Some(pool.swap_remove(idx))
+        } else {
+            pool.pop()
+        }
+    });
     if let Some(mut buf) = reused {
         buf.clear();
         if buf.capacity() < min_cap {
-            buf.reserve(min_cap);
+            buf.reserve_exact(target);
         }
         return buf;
     }
-    Vec::with_capacity(min_cap)
+    Vec::with_capacity(target)
 }
 
 /// Room for what is left of a record once the caller's buffer is full: a
@@ -192,9 +207,6 @@ impl Input {
             let size = (self.record - self.start + needed).max(self.target);
             if self.start == self.filled && self.bytes.is_empty() {
                 self.bytes = take_tls_buf(size);
-                if self.bytes.capacity() < size {
-                    self.bytes.reserve(size);
-                }
                 self.record = 0;
                 self.filled = 0;
                 self.start = 0;
@@ -205,7 +217,8 @@ impl Input {
                 self.start = 0;
                 self.bytes.truncate(self.filled);
                 if size > self.bytes.capacity() {
-                    self.bytes.reserve(size - self.filled);
+                    let target = align_tls_cap(size);
+                    self.bytes.reserve_exact(target - self.filled);
                 }
             }
         }
@@ -375,9 +388,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
         ech: Option<&crate::ech_server::EchServerConfig>,
     ) -> io::Result<Self> {
         if let Some(ech_cfg) = ech
-            && let Ok(crate::ech_server::EchDecryptOutcome::Decrypted {
-                inner_tls_record, ..
-            }) = ech_cfg.process_client_hello(&preface)
+            && let Ok(Some(inner_tls_record)) = ech_cfg.process_client_hello_for_tls_record(&preface)
         {
             let outer_record_len = if preface.len() >= HEADER_SIZE && preface[0] == 0x16 {
                 let len = HEADER_SIZE + usize::from(u16::from_be_bytes([preface[3], preface[4]]));
@@ -743,8 +754,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         let needed = size + size / WRITE_RECORD * 32 + 256;
         if self.outgoing.capacity() == 0 {
             self.outgoing = take_tls_buf(needed);
+        } else if self.outgoing.capacity() - self.outgoing.len() < needed {
+            let target = align_tls_cap(self.outgoing.len() + needed);
+            self.outgoing
+                .reserve_exact(target.saturating_sub(self.outgoing.len()));
         }
-        self.outgoing.reserve(needed);
         let mut start = 0;
         while start < size {
             let mut end = (start + WRITE_RECORD).min(size);
@@ -766,9 +780,9 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
     fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.direct_write.load(Ordering::Relaxed) {
             // The wire now carries the inner stream; an outer record would corrupt it.
-            // Release now-dead TLS write buffers so Vision direct connections stay slim.
+            // Release now-dead TLS write buffers back to the pool so Vision direct connections stay slim.
             if self.outgoing.capacity() > 0 {
-                self.outgoing = Vec::new();
+                release_tls_buf(&mut self.outgoing);
             }
             self.write_offset = 0;
         }
@@ -810,7 +824,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
                         this.input.release();
                     }
                     if this.plaintext.capacity() > 0 {
-                        this.plaintext = Vec::new();
+                        release_tls_buf(&mut this.plaintext);
                         this.plaintext_offset = 0;
                     }
                     return Pin::new(&mut this.socket).poll_read(cx, dst);

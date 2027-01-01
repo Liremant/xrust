@@ -323,14 +323,36 @@ impl LogicalRule {
     }
 }
 
+const KEYWORD_REGEX_THRESHOLD: usize = 8;
+const NET_TCP: u8 = 1 << 0;
+const NET_UDP: u8 = 1 << 1;
+
+#[inline]
+fn compile_networks(raw: impl IntoIterator<Item = String>) -> (u8, Box<[Box<str>]>) {
+    let mut mask = 0u8;
+    let mut other = Vec::new();
+    for s in raw {
+        if s.eq_ignore_ascii_case("tcp") {
+            mask |= NET_TCP;
+        } else if s.eq_ignore_ascii_case("udp") {
+            mask |= NET_UDP;
+        } else if !s.is_empty() {
+            other.push(s.into_boxed_str());
+        }
+    }
+    (mask, other.into_boxed_slice())
+}
+
 #[derive(Default)]
 struct DefaultRule {
     invert: bool,
-    networks: Box<[Box<str>]>,
+    network_mask: u8,
+    other_networks: Box<[Box<str>]>,
     protocols: Box<[Box<str>]>,
     domain_succinct: Option<SuccinctDomainSet>,
     domain_trie: DomainTrie<()>,
     domain_keywords: Box<[Box<str>]>,
+    domain_keyword_set: Option<RegexSet>,
     domain_regex: Option<RegexSet>,
     ip_cidr: IpRangeSet,
     source_ip_cidr: IpRangeSet,
@@ -354,13 +376,23 @@ impl DefaultRule {
     }
 
     fn matches_raw(&self, query: &SrsQuery<'_>) -> bool {
-        if !self.networks.is_empty()
-            && !self
-                .networks
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(query.network))
-        {
-            return false;
+        if self.network_mask != 0 || !self.other_networks.is_empty() {
+            let bit = if query.network.eq_ignore_ascii_case("tcp") {
+                NET_TCP
+            } else if query.network.eq_ignore_ascii_case("udp") {
+                NET_UDP
+            } else {
+                0
+            };
+            let matched = (self.network_mask & bit != 0)
+                || (!self.other_networks.is_empty()
+                    && self
+                        .other_networks
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(query.network)));
+            if !matched {
+                return false;
+            }
         }
         if !self.protocols.is_empty()
             && !self
@@ -462,6 +494,11 @@ impl DefaultRule {
         {
             return true;
         }
+        if let Some(ref set) = self.domain_keyword_set
+            && set.is_match(domain)
+        {
+            return true;
+        }
         if let Some(ref re) = self.domain_regex
             && re.is_match(domain)
         {
@@ -483,6 +520,9 @@ fn match_port(port: u16, singles: &[u16], ranges: &[(u16, u16)]) -> bool {
 // Sing-box SuccinctSet (LOUDS trie for domain + domain_suffix)
 // ============================================================================
 
+const SELECT_SAMPLE_SHIFT: u32 = 8;
+const SELECT_SAMPLE: u32 = 1 << SELECT_SAMPLE_SHIFT; // 256
+
 /// Sing-box `common/domain.SuccinctSet` (LOUDS bitmap trie).
 ///
 /// Domains are stored in reverse byte order; a child edge with byte `0x01`
@@ -493,23 +533,66 @@ struct SuccinctDomainSet {
     labels: Box<[u8]>,
     /// Precomputed cumulative 1-bit counts per 64-bit word of `label_bitmap`.
     ones_prefix: Box<[u32]>,
+    /// Sampled word index for every 256th 1-bit in `label_bitmap`, plus sentinel.
+    select_table: Box<[u32]>,
+    /// True when every node's outgoing edge bytes in `labels` are strictly sorted.
+    labels_sorted: bool,
 }
 
 impl SuccinctDomainSet {
     fn new(leaves: Vec<u64>, label_bitmap: Vec<u64>, labels: Vec<u8>) -> Self {
         let mut ones_prefix = Vec::with_capacity(label_bitmap.len() + 1);
+        let mut select_table = Vec::with_capacity(label_bitmap.len() / 8 + 2);
         let mut acc = 0u32;
         ones_prefix.push(0);
-        for &word in &label_bitmap {
+        for (w, &word) in label_bitmap.iter().enumerate() {
             acc = acc.saturating_add(word.count_ones());
             ones_prefix.push(acc);
+            while (select_table.len() as u32).saturating_mul(SELECT_SAMPLE) < acc {
+                select_table.push(w as u32);
+            }
         }
+        select_table.push(label_bitmap.len() as u32);
+
+        // Verify once at load time whether every node's sibling edges are sorted
+        // ascending (always true for sing-box encoders, guarded for synthetic inputs).
+        let labels_sorted = Self::check_sorted(&label_bitmap, &labels);
+
         Self {
             leaves: leaves.into_boxed_slice(),
             label_bitmap: label_bitmap.into_boxed_slice(),
             labels: labels.into_boxed_slice(),
             ones_prefix: ones_prefix.into_boxed_slice(),
+            select_table: select_table.into_boxed_slice(),
+            labels_sorted,
         }
+    }
+
+    fn check_sorted(label_bitmap: &[u64], labels: &[u8]) -> bool {
+        let mut label_idx = 0usize;
+        let mut prev: Option<u8> = None;
+        for &word in label_bitmap {
+            let mut bits = word;
+            for _ in 0..64 {
+                if (bits & 1) != 0 {
+                    prev = None;
+                } else {
+                    if label_idx >= labels.len() {
+                        return true;
+                    }
+                    let b = labels[label_idx];
+                    if let Some(p) = prev
+                        && b < p
+                    {
+                        return false;
+                    }
+                    prev = Some(b);
+                    label_idx += 1;
+                }
+                bits >>= 1;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -519,25 +602,94 @@ impl SuccinctDomainSet {
         word < words.len() && ((words[word] >> bit) & 1) != 0
     }
 
+    /// Selects the `rem`-th (0-indexed) set bit in `word` in O(1) via popcount halves.
+    #[inline]
+    fn select_in_word(mut word: u64, mut rem: u32) -> usize {
+        let mut pos = 0usize;
+        let lo32 = (word as u32).count_ones();
+        if rem >= lo32 {
+            rem -= lo32;
+            word >>= 32;
+            pos += 32;
+        }
+        let lo16 = (word as u16).count_ones();
+        if rem >= lo16 {
+            rem -= lo16;
+            word >>= 16;
+            pos += 16;
+        }
+        let lo8 = (word as u8).count_ones();
+        if rem >= lo8 {
+            rem -= lo8;
+            word >>= 8;
+            pos += 8;
+        }
+        let lo4 = (word & 0x0F).count_ones();
+        if rem >= lo4 {
+            rem -= lo4;
+            word >>= 4;
+            pos += 4;
+        }
+        let lo2 = (word & 0x03).count_ones();
+        if rem >= lo2 {
+            rem -= lo2;
+            word >>= 2;
+            pos += 2;
+        }
+        if rem >= (word & 1) as u32 {
+            pos += 1;
+        }
+        pos
+    }
+
     /// Returns the bit index of the `k`-th 1-bit (0-indexed) in `label_bitmap`.
+    #[inline]
     fn select_one(&self, k: usize) -> Option<usize> {
         let target = u32::try_from(k).ok()?;
-        let word_idx = self.ones_prefix.partition_point(|&c| c <= target);
-        if word_idx == 0 || word_idx > self.label_bitmap.len() {
+        let total_ones = *self.ones_prefix.last()?;
+        if target >= total_ones {
             return None;
         }
-        let w = word_idx - 1;
-        let mut rem = target - self.ones_prefix[w];
-        let mut bits = self.label_bitmap[w];
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            if rem == 0 {
-                return Some(w * 64 + tz);
+        let bucket = (target >> SELECT_SAMPLE_SHIFT) as usize;
+        let lo = self.select_table[bucket] as usize;
+        let hi = (self.select_table[bucket + 1] as usize + 1).min(self.label_bitmap.len());
+        let w = if hi - lo <= 8 {
+            let mut cur = lo;
+            while cur + 1 < hi && self.ones_prefix[cur + 1] <= target {
+                cur += 1;
             }
-            rem -= 1;
-            bits &= bits - 1;
+            cur
+        } else {
+            let rel = self.ones_prefix[lo..=hi].partition_point(|&c| c <= target);
+            lo + rel - 1
+        };
+        let rem = target - self.ones_prefix[w];
+        Some(w * 64 + Self::select_in_word(self.label_bitmap[w], rem))
+    }
+
+    /// Counts consecutive `0`-bits starting at `bm_idx` in `label_bitmap`.
+    #[inline]
+    fn zero_run_len(&self, bm_idx: usize) -> usize {
+        let mut w = bm_idx / 64;
+        let bit = bm_idx % 64;
+        if w >= self.label_bitmap.len() {
+            return 0;
         }
-        None
+        let first = self.label_bitmap[w] >> bit;
+        if first != 0 {
+            return first.trailing_zeros() as usize;
+        }
+        let mut count = 64 - bit;
+        w += 1;
+        while w < self.label_bitmap.len() {
+            let word = self.label_bitmap[w];
+            if word != 0 {
+                return count + word.trailing_zeros() as usize;
+            }
+            count += 64;
+            w += 1;
+        }
+        count
     }
 
     /// Returns `true` if `lower_domain` matches any exact domain or domain suffix
@@ -550,27 +702,61 @@ impl SuccinctDomainSet {
         let mut bm_idx: usize = 0;
 
         for b in lower_domain.bytes().rev() {
-            // Scan children of `node_id` starting at `bm_idx`.
-            let mut next_node: Option<usize> = None;
-            let mut cur = bm_idx;
-            while !Self::get_bit(&self.label_bitmap, cur) {
-                let label_idx = cur.saturating_sub(node_id);
-                let Some(&edge) = self.labels.get(label_idx) else {
-                    return false;
-                };
-                if edge == 0x01 {
+            let run = self.zero_run_len(bm_idx);
+            if run == 0 {
+                return false;
+            }
+            let label_start = bm_idx.saturating_sub(node_id);
+            if label_start >= self.labels.len() {
+                return false;
+            }
+            let truncated = label_start + run > self.labels.len();
+            let label_end = (label_start + run).min(self.labels.len());
+            let edges = &self.labels[label_start..label_end];
+
+            let matched_offset = if self.labels_sorted {
+                if edges.first() == Some(&0x01) {
                     // Prefix wildcard in reversed domain == suffix match.
                     return true;
                 }
-                if edge == b {
-                    next_node = Some(label_idx + 1);
+                if truncated {
+                    return false;
                 }
-                cur += 1;
-            }
-            let Some(child) = next_node else {
+                if edges.len() <= 16 {
+                    let mut found = None;
+                    for (i, &edge) in edges.iter().enumerate() {
+                        if edge == b {
+                            found = Some(i);
+                            break;
+                        }
+                        if edge > b {
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    edges.binary_search(&b).ok()
+                }
+            } else {
+                let mut found = None;
+                for (i, &edge) in edges.iter().enumerate() {
+                    if edge == 0x01 {
+                        return true;
+                    }
+                    if edge == b {
+                        found = Some(i);
+                    }
+                }
+                if truncated {
+                    return false;
+                }
+                found
+            };
+
+            let Some(offset) = matched_offset else {
                 return false;
             };
-            node_id = child;
+            node_id = label_start + offset + 1;
             let Some(one_pos) = self.select_one(node_id - 1) else {
                 return false;
             };
@@ -581,15 +767,21 @@ impl SuccinctDomainSet {
             return true;
         }
         // Check if current node has a suffix-wildcard child (`0x01`) for apex match.
-        let mut cur = bm_idx;
-        while !Self::get_bit(&self.label_bitmap, cur) {
-            let label_idx = cur.saturating_sub(node_id);
-            if self.labels.get(label_idx) == Some(&0x01) {
-                return true;
-            }
-            cur += 1;
+        let run = self.zero_run_len(bm_idx);
+        if run == 0 {
+            return false;
         }
-        false
+        let label_start = bm_idx.saturating_sub(node_id);
+        if label_start >= self.labels.len() {
+            return false;
+        }
+        let label_end = (label_start + run).min(self.labels.len());
+        let edges = &self.labels[label_start..label_end];
+        if self.labels_sorted {
+            edges.first() == Some(&0x01)
+        } else {
+            edges.contains(&0x01)
+        }
     }
 }
 
@@ -701,7 +893,7 @@ fn parse_logical_rule(reader: &mut BinReader<'_>, version: u8) -> Result<Logical
 }
 
 fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<DefaultRule> {
-    let mut networks: Vec<Box<str>> = Vec::new();
+    let mut networks_raw: Vec<String> = Vec::new();
     let mut protocols: Vec<Box<str>> = Vec::new();
     let mut domain_succinct: Option<SuccinctDomainSet> = None;
     let mut domain_trie = DomainTrie::new();
@@ -729,9 +921,7 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
                 }
             }
             ITEM_NETWORK => {
-                for s in reader.read_string_list()? {
-                    networks.push(s.into_boxed_str());
-                }
+                networks_raw.extend(reader.read_string_list()?);
             }
             ITEM_DOMAIN => {
                 let matcher_ver = reader.read_u8()?;
@@ -843,6 +1033,14 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
     source_ports.sort_unstable();
     source_ports.dedup();
 
+    let (network_mask, other_networks) = compile_networks(networks_raw);
+    let (domain_keywords, domain_keyword_set) = if domain_keywords.len() >= KEYWORD_REGEX_THRESHOLD
+    {
+        let escaped: Vec<String> = domain_keywords.iter().map(|k| regex::escape(k)).collect();
+        (Box::default(), Some(RegexSet::new(&escaped)?))
+    } else {
+        (domain_keywords.into_boxed_slice(), None)
+    };
     let domain_regex = (!domain_regex_patterns.is_empty())
         .then(|| RegexSet::new(&domain_regex_patterns))
         .transpose()
@@ -851,17 +1049,20 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
     let has_domain_cond = domain_succinct.is_some()
         || !domain_trie.is_empty()
         || !domain_keywords.is_empty()
+        || domain_keyword_set.is_some()
         || domain_regex.is_some();
     let has_port_cond = !ports.is_empty() || !port_ranges.is_empty();
     let has_source_port_cond = !source_ports.is_empty() || !source_port_ranges.is_empty();
 
     Ok(DefaultRule {
         invert,
-        networks: networks.into_boxed_slice(),
+        network_mask,
+        other_networks,
         protocols: protocols.into_boxed_slice(),
         domain_succinct,
         domain_trie,
-        domain_keywords: domain_keywords.into_boxed_slice(),
+        domain_keywords,
+        domain_keyword_set,
         domain_regex,
         ip_cidr: ip_builder.build(),
         source_ip_cidr: src_ip_builder.build(),
@@ -922,65 +1123,19 @@ fn read_ip_addr(reader: &mut BinReader<'_>) -> Result<IpAddr> {
     }
 }
 
-/// Decompose an inclusive `[from, to]` IP range into CIDR blocks and add to `builder`.
+/// Add an inclusive `[from, to]` IP range directly to `builder` without CIDR decomposition.
 fn add_ip_range(builder: &mut IpRangeSetBuilder, from: IpAddr, to: IpAddr) -> Result<()> {
     match (from, to) {
         (IpAddr::V4(start), IpAddr::V4(end)) => {
-            let mut cur = u32::from(start);
-            let end_u = u32::from(end);
-            ensure!(cur <= end_u, "invalid IPv4 range in SRS IPSet");
-            loop {
-                let trailing = cur.trailing_zeros();
-                let max_span = end_u - cur;
-                let mut prefix = 32 - trailing;
-                while prefix < 32 {
-                    let span = (1u32 << (32 - prefix)) - 1;
-                    if span <= max_span {
-                        break;
-                    }
-                    prefix += 1;
-                }
-                let net = IpNet::new(IpAddr::V4(Ipv4Addr::from(cur)), prefix as u8)?;
-                builder.add(net);
-                let step = if prefix == 0 {
-                    u32::MAX
-                } else {
-                    (1u32 << (32 - prefix)) - 1
-                };
-                if cur.saturating_add(step) >= end_u {
-                    break;
-                }
-                cur = cur + step + 1;
-            }
+            let (start_u, end_u) = (u32::from(start), u32::from(end));
+            ensure!(start_u <= end_u, "invalid IPv4 range in SRS IPSet");
+            builder.add_v4_range(start_u, end_u);
             Ok(())
         }
         (IpAddr::V6(start), IpAddr::V6(end)) => {
-            let mut cur = u128::from(start);
-            let end_u = u128::from(end);
-            ensure!(cur <= end_u, "invalid IPv6 range in SRS IPSet");
-            loop {
-                let trailing = cur.trailing_zeros();
-                let max_span = end_u - cur;
-                let mut prefix = 128 - trailing;
-                while prefix < 128 {
-                    let span = (1u128 << (128 - prefix)) - 1;
-                    if span <= max_span {
-                        break;
-                    }
-                    prefix += 1;
-                }
-                let net = IpNet::new(IpAddr::V6(Ipv6Addr::from(cur)), prefix as u8)?;
-                builder.add(net);
-                let step = if prefix == 0 {
-                    u128::MAX
-                } else {
-                    (1u128 << (128 - prefix)) - 1
-                };
-                if cur.saturating_add(step) >= end_u {
-                    break;
-                }
-                cur = cur + step + 1;
-            }
+            let (start_u, end_u) = (u128::from(start), u128::from(end));
+            ensure!(start_u <= end_u, "invalid IPv6 range in SRS IPSet");
+            builder.add_v6_range(start_u, end_u);
             Ok(())
         }
         _ => bail!("mismatched IP address families in SRS IPSet"),
@@ -1133,6 +1288,13 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         .into_iter()
         .map(|kw| kw.to_ascii_lowercase().into_boxed_str())
         .collect();
+    let (domain_keywords, domain_keyword_set) = if domain_keywords.len() >= KEYWORD_REGEX_THRESHOLD
+    {
+        let escaped: Vec<String> = domain_keywords.iter().map(|k| regex::escape(k)).collect();
+        (Box::default(), Some(RegexSet::new(&escaped)?))
+    } else {
+        (domain_keywords.into_boxed_slice(), None)
+    };
     let domain_regex = (!raw.domain_regex.0.is_empty())
         .then(|| RegexSet::new(&raw.domain_regex.0))
         .transpose()
@@ -1172,12 +1334,7 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         source_port_ranges.push(parse_port_range_str(&pr)?);
     }
 
-    let networks: Vec<Box<str>> = raw
-        .network
-        .0
-        .into_iter()
-        .map(String::into_boxed_str)
-        .collect();
+    let (network_mask, other_networks) = compile_networks(raw.network.0);
     let protocols: Vec<Box<str>> = raw
         .protocol
         .0
@@ -1197,18 +1354,22 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         .map(String::into_boxed_str)
         .collect();
 
-    let has_domain_cond =
-        !domain_trie.is_empty() || !domain_keywords.is_empty() || domain_regex.is_some();
+    let has_domain_cond = !domain_trie.is_empty()
+        || !domain_keywords.is_empty()
+        || domain_keyword_set.is_some()
+        || domain_regex.is_some();
     let has_port_cond = !ports.is_empty() || !port_ranges.is_empty();
     let has_source_port_cond = !source_ports.is_empty() || !source_port_ranges.is_empty();
 
     Ok(HeadlessRule::Default(DefaultRule {
         invert: raw.invert,
-        networks: networks.into_boxed_slice(),
+        network_mask,
+        other_networks,
         protocols: protocols.into_boxed_slice(),
         domain_succinct: None,
         domain_trie,
-        domain_keywords: domain_keywords.into_boxed_slice(),
+        domain_keywords,
+        domain_keyword_set,
         domain_regex,
         ip_cidr: ip_builder.build(),
         source_ip_cidr: src_ip_builder.build(),
@@ -1237,7 +1398,7 @@ pub enum UpdateStatus {
     NotModified,
 }
 
-struct RuleSetEntry {
+pub(crate) struct RuleSetEntry {
     config: RuleSetConfig,
     current: RwLock<Arc<RuleSet>>,
     etag: AsyncMutex<Option<String>>,
@@ -1255,6 +1416,13 @@ impl RuleSetEntry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Evaluates `query` under the read guard directly without `Arc::clone`.
+    #[inline]
+    pub(crate) fn matches(&self, query: &SrsQuery<'_>) -> bool {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        guard.matches(query)
     }
 }
 
@@ -1358,6 +1526,13 @@ impl RuleSetManager {
         }
     }
 
+    /// Resolve a direct handle to the entry for `tag` (used at rule compile time
+    /// to avoid per-packet `RwLock` + `HashMap` lookups).
+    pub(crate) fn entry(&self, tag: &str) -> Option<Arc<RuleSetEntry>> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(tag).cloned()
+    }
+
     /// Fetch a snapshot of the compiled [`RuleSet`] for `tag`.
     #[inline]
     pub fn get(&self, tag: &str) -> Option<Arc<RuleSet>> {
@@ -1368,7 +1543,8 @@ impl RuleSetManager {
     /// Evaluate `query` against the rule-set named `tag`.
     #[inline]
     pub fn matches(&self, tag: &str, query: &SrsQuery<'_>) -> bool {
-        self.get(tag).is_some_and(|rs| rs.matches(query))
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(tag).is_some_and(|e| e.matches(query))
     }
 
     /// Reload a single rule-set (from disk for `Local`, or HTTP(S) GET with
@@ -1409,8 +1585,15 @@ impl RuleSetManager {
                 match resp {
                     HttpFetchResult::NotModified => Ok(UpdateStatus::NotModified),
                     HttpFetchResult::Body { bytes, etag } => {
-                        let parsed = RuleSet::from_bytes_with_format(&bytes, &entry.config.format)
-                            .with_context(|| format!("parse remote rule-set {tag:?}"))?;
+                        let format = entry.config.format.clone();
+                        let tag_owned = tag.to_owned();
+                        let (parsed, bytes) = tokio::task::spawn_blocking(move || {
+                            let parsed = RuleSet::from_bytes_with_format(&bytes, &format)
+                                .with_context(|| format!("parse remote rule-set {tag_owned:?}"))?;
+                            Ok::<_, anyhow::Error>((parsed, bytes))
+                        })
+                        .await
+                        .context("remote rule-set parse task panicked")??;
                         if let Some(cache_path) = entry.config.path.as_deref() {
                             let _ = tokio::fs::write(cache_path, &bytes).await;
                         }
@@ -1688,11 +1871,17 @@ fn zlib_decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
 
 fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65521;
+    // Largest n where 255*n*(n+1)/2 + (n+1)*(MOD_ADLER-1) <= u32::MAX.
+    const NMAX: usize = 5552;
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
+    for chunk in data.chunks(NMAX) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD_ADLER;
+        b %= MOD_ADLER;
     }
     (b << 16) | a
 }
@@ -1700,7 +1889,7 @@ fn adler32(data: &[u8]) -> u32 {
 struct BitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,
-    bit_buf: u32,
+    bit_buf: u64,
     bit_count: u32,
 }
 
@@ -1714,45 +1903,75 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn ensure_bits(&mut self, n: u32) -> Result<()> {
-        while self.bit_count < n {
-            ensure!(
-                self.byte_pos < self.data.len(),
-                "unexpected EOF in DEFLATE stream"
-            );
-            self.bit_buf |= u32::from(self.data[self.byte_pos]) << self.bit_count;
+    #[inline]
+    fn refill(&mut self) {
+        if self.bit_count <= 32 && self.byte_pos + 4 <= self.data.len() {
+            let word = u32::from_le_bytes([
+                self.data[self.byte_pos],
+                self.data[self.byte_pos + 1],
+                self.data[self.byte_pos + 2],
+                self.data[self.byte_pos + 3],
+            ]);
+            self.bit_buf |= u64::from(word) << self.bit_count;
+            self.byte_pos += 4;
+            self.bit_count += 32;
+        }
+        while self.bit_count <= 56 && self.byte_pos < self.data.len() {
+            self.bit_buf |= u64::from(self.data[self.byte_pos]) << self.bit_count;
             self.byte_pos += 1;
             self.bit_count += 8;
         }
-        Ok(())
     }
 
+    #[inline]
+    fn consume(&mut self, n: u32) {
+        self.bit_buf >>= n;
+        self.bit_count -= n;
+    }
+
+    #[inline]
     fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             return Ok(0);
         }
-        self.ensure_bits(n)?;
-        let val = self.bit_buf & ((1u32 << n) - 1);
-        self.bit_buf >>= n;
-        self.bit_count -= n;
+        if self.bit_count < n {
+            self.refill();
+            ensure!(self.bit_count >= n, "unexpected EOF in DEFLATE stream");
+        }
+        let val = (self.bit_buf as u32) & ((1u32 << n) - 1);
+        self.consume(n);
         Ok(val)
     }
 
-    fn align_byte(&mut self) {
+    fn align_byte_and_rewind(&mut self) {
         let discard = self.bit_count % 8;
         self.bit_buf >>= discard;
         self.bit_count -= discard;
+        let buffered_bytes = (self.bit_count / 8) as usize;
+        self.byte_pos -= buffered_bytes;
+        self.bit_buf = 0;
+        self.bit_count = 0;
     }
 
-    fn read_aligned_u16_le(&mut self) -> Result<u16> {
-        self.align_byte();
-        let lo = self.read_bits(8)? as u8;
-        let hi = self.read_bits(8)? as u8;
-        Ok(u16::from_le_bytes([lo, hi]))
+    fn read_aligned_slice(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .byte_pos
+            .checked_add(len)
+            .context("DEFLATE stored block overflow")?;
+        ensure!(end <= self.data.len(), "unexpected EOF in DEFLATE stream");
+        let slice = &self.data[self.byte_pos..end];
+        self.byte_pos = end;
+        Ok(slice)
     }
 }
 
+const HUFFMAN_FAST_BITS: u32 = 9;
+const HUFFMAN_FAST_SIZE: usize = 1 << HUFFMAN_FAST_BITS;
+const HUFFMAN_FAST_MASK: usize = HUFFMAN_FAST_SIZE - 1;
+
 struct HuffmanTree {
+    /// 9-bit LSB-first fast lookup table: `(symbol << 4) | bit_len`, or `0` for len > 9 / invalid.
+    fast: [u16; HUFFMAN_FAST_SIZE],
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
@@ -1772,18 +1991,64 @@ impl HuffmanTree {
             offsets[bits] = total;
             total += counts[bits];
         }
+        let mut next_code = [0u16; 16];
+        let mut code = 0u16;
+        for bits in 1..=15 {
+            code = code
+                .checked_add(counts[bits - 1])
+                .context("Huffman code overflow")?
+                << 1;
+            next_code[bits] = code;
+        }
         let mut symbols = vec![0u16; total as usize];
+        let mut fast = [0u16; HUFFMAN_FAST_SIZE];
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 0 {
-                let idx = offsets[len as usize] as usize;
+                let l = len as usize;
+                let idx = offsets[l] as usize;
                 symbols[idx] = sym as u16;
-                offsets[len as usize] += 1;
+                offsets[l] += 1;
+
+                let c = next_code[l];
+                ensure!(u32::from(c) < (1u32 << len), "oversubscribed Huffman tree");
+                next_code[l] = c + 1;
+
+                if u32::from(len) <= HUFFMAN_FAST_BITS {
+                    let rev = (c.reverse_bits() >> (16 - len)) as usize;
+                    let entry = ((sym as u16) << 4) | u16::from(len);
+                    let step = 1usize << len;
+                    let mut slot = rev;
+                    while slot < HUFFMAN_FAST_SIZE {
+                        fast[slot] = entry;
+                        slot += step;
+                    }
+                }
             }
         }
-        Ok(Self { counts, symbols })
+        Ok(Self {
+            fast,
+            counts,
+            symbols,
+        })
     }
 
+    #[inline]
     fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16> {
+        if reader.bit_count < 15 {
+            reader.refill();
+        }
+        let entry = self.fast[(reader.bit_buf as usize) & HUFFMAN_FAST_MASK];
+        if entry != 0 {
+            let len = u32::from(entry & 0x0F);
+            ensure!(reader.bit_count >= len, "unexpected EOF in DEFLATE stream");
+            reader.consume(len);
+            return Ok(entry >> 4);
+        }
+        self.decode_slow(reader)
+    }
+
+    #[cold]
+    fn decode_slow(&self, reader: &mut BitReader<'_>) -> Result<u16> {
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: i32 = 0;
@@ -1878,22 +2143,24 @@ fn inflate_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
     ];
 
     let mut reader = BitReader::new(input);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3).min(max_output));
     loop {
         let bfinal = reader.read_bits(1)?;
         let btype = reader.read_bits(2)?;
         match btype {
             0 => {
-                let len = reader.read_aligned_u16_le()?;
-                let nlen = reader.read_aligned_u16_le()?;
+                reader.align_byte_and_rewind();
+                let hdr = reader.read_aligned_slice(4)?;
+                let len = u16::from_le_bytes([hdr[0], hdr[1]]);
+                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
                 ensure!(len == !nlen, "invalid stored DEFLATE block length");
+                let len = usize::from(len);
                 ensure!(
-                    out.len() + usize::from(len) <= max_output,
+                    out.len() + len <= max_output,
                     "SRS decompressed size exceeds limit"
                 );
-                for _ in 0..len {
-                    out.push(reader.read_bits(8)? as u8);
-                }
+                let block = reader.read_aligned_slice(len)?;
+                out.extend_from_slice(block);
             }
             1 | 2 => {
                 let (lit_tree, dist_tree) = if btype == 1 {
@@ -1928,9 +2195,20 @@ fn inflate_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
                             out.len() + length <= max_output,
                             "SRS decompressed size exceeds limit"
                         );
-                        for _ in 0..length {
-                            let b = out[out.len() - distance];
-                            out.push(b);
+                        let start = out.len() - distance;
+                        if distance >= length {
+                            out.extend_from_within(start..start + length);
+                        } else if distance == 1 {
+                            let b = out[start];
+                            out.resize(out.len() + length, b);
+                        } else {
+                            out.reserve(length);
+                            let mut rem = length;
+                            while rem > 0 {
+                                let chunk = rem.min(out.len() - start);
+                                out.extend_from_within(start..start + chunk);
+                                rem -= chunk;
+                            }
                         }
                     }
                 }
@@ -2339,5 +2617,241 @@ mod tests {
         ));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Build a valid LOUDS `SuccinctDomainSet` (exact same encoding as sing-box)
+    /// from reversed domain strings (suffix patterns end with `0x01` after reversal).
+    fn build_succinct_set(exact: &[&str], suffix: &[&str]) -> SuccinctDomainSet {
+        use std::collections::{BTreeMap, VecDeque};
+
+        #[derive(Default)]
+        struct Node {
+            children: BTreeMap<u8, usize>,
+            leaf: bool,
+        }
+
+        let mut nodes = vec![Node::default()];
+        for &d in exact {
+            let mut cur = 0usize;
+            for b in d.bytes().rev() {
+                let next = if let Some(&c) = nodes[cur].children.get(&b) {
+                    c
+                } else {
+                    let id = nodes.len();
+                    nodes.push(Node::default());
+                    nodes[cur].children.insert(b, id);
+                    id
+                };
+                cur = next;
+            }
+            nodes[cur].leaf = true;
+        }
+        for &s in suffix {
+            let mut cur = 0usize;
+            for b in s.bytes().rev() {
+                let next = if let Some(&c) = nodes[cur].children.get(&b) {
+                    c
+                } else {
+                    let id = nodes.len();
+                    nodes.push(Node::default());
+                    nodes[cur].children.insert(b, id);
+                    id
+                };
+                cur = next;
+            }
+            if !nodes[cur].children.contains_key(&0x01) {
+                let id = nodes.len();
+                nodes.push(Node::default());
+                nodes[cur].children.insert(0x01, id);
+            }
+        }
+
+        let mut leaves: Vec<u64> = Vec::new();
+        let mut label_bitmap: Vec<u64> = Vec::new();
+        let mut labels: Vec<u8> = Vec::new();
+        let set_bit = |words: &mut Vec<u64>, idx: usize| {
+            let w = idx / 64;
+            if words.len() <= w {
+                words.resize(w + 1, 0);
+            }
+            words[w] |= 1u64 << (idx % 64);
+        };
+
+        let mut queue = VecDeque::new();
+        queue.push_back(0usize);
+        let mut bm_pos = 0usize;
+        let mut bfs_id = 0usize;
+        while let Some(id) = queue.pop_front() {
+            if nodes[id].leaf {
+                set_bit(&mut leaves, bfs_id);
+            }
+            for (&edge, &child) in &nodes[id].children {
+                labels.push(edge);
+                bm_pos += 1; // 0-bit for edge
+                queue.push_back(child);
+            }
+            set_bit(&mut label_bitmap, bm_pos); // 1-bit terminating children
+            bm_pos += 1;
+            bfs_id += 1;
+        }
+        SuccinctDomainSet::new(leaves, label_bitmap, labels)
+    }
+
+    #[test]
+    fn succinct_domain_set_sampled_select_and_binary_search() {
+        // Build a large set (> 500 domains, > 26 distinct first chars on `.com` node)
+        // to exercise multiple 256-bit select_table buckets AND binary search (> 16 siblings).
+        let mut exact_owned = Vec::new();
+        let mut suffix_owned = Vec::new();
+        for c in b'a'..=b'z' {
+            for i in 0..20 {
+                exact_owned.push(format!("h{i}{}.com", c as char));
+            }
+        }
+        for i in 0..40 {
+            suffix_owned.push(format!("svc{i}.example.org"));
+        }
+        let exact_refs: Vec<&str> = exact_owned.iter().map(String::as_str).collect();
+        let suffix_refs: Vec<&str> = suffix_owned.iter().map(String::as_str).collect();
+        let set = build_succinct_set(&exact_refs, &suffix_refs);
+
+        assert!(set.labels_sorted);
+        assert!(
+            set.select_table.len() > 4,
+            "expected multiple 256-one buckets"
+        );
+
+        for &d in &exact_refs {
+            assert!(set.matches_domain(d), "missing exact domain {d}");
+            assert!(!set.matches_domain(&format!("sub.{d}")));
+        }
+        for &s in &suffix_refs {
+            assert!(set.matches_domain(s), "missing suffix apex {s}");
+            assert!(
+                set.matches_domain(&format!("a.b.{s}")),
+                "missing subdomain of {s}"
+            );
+        }
+        assert!(!set.matches_domain("notfound.com"));
+        assert!(!set.matches_domain("example.org"));
+        assert!(!set.matches_domain(""));
+    }
+
+    #[test]
+    fn deflate_fixed_huffman_lz77_and_adler32_large() {
+        // Verify deferred-modulo adler32 against naive reference across > 2 * NMAX bytes.
+        let mut large = Vec::with_capacity(14_000);
+        for i in 0..14_000u32 {
+            large.push((i.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8);
+        }
+        let mut ref_a = 1u32;
+        let mut ref_b = 0u32;
+        for &byte in &large {
+            ref_a = (ref_a + u32::from(byte)) % 65521;
+            ref_b = (ref_b + ref_a) % 65521;
+        }
+        assert_eq!(adler32(&large), (ref_b << 16) | ref_a);
+
+        // Construct a valid fixed-Huffman DEFLATE block testing:
+        // - literals "ab"
+        // - overlapping LZ77 copy distance=2, length=6 -> "abababab"
+        // - RLE LZ77 copy distance=1, length=4 -> "ababababbbbb"
+        // - non-overlapping LZ77 copy distance=12, length=6 -> "ababababbbbbababab"
+        let mut bits = 0u64;
+        let mut nbits = 0u32;
+        let mut stream = Vec::new();
+        let mut push_bits = |val: u32, count: u32| {
+            bits |= u64::from(val) << nbits;
+            nbits += count;
+            while nbits >= 8 {
+                stream.push((bits & 0xFF) as u8);
+                bits >>= 8;
+                nbits -= 8;
+            }
+        };
+        // Canonical fixed-Huffman literal/length code (bit-reversed for LSB-first stream).
+        let fixed_lit = |sym: u16| -> (u32, u32) {
+            let (code, len): (u16, u32) = match sym {
+                0..=143 => (0b0011_0000 + sym, 8),
+                144..=255 => (0b1_1001_0000 + (sym - 144), 9),
+                256..=279 => (sym - 256, 7),
+                280..=287 => (0b1100_0000 + (sym - 280), 8),
+                _ => unreachable!(),
+            };
+            (u32::from(code.reverse_bits() >> (16 - len)), len)
+        };
+        let fixed_dist = |sym: u16| -> (u32, u32) { (u32::from(sym.reverse_bits() >> 11), 5) };
+
+        push_bits(1, 1); // BFINAL=1
+        push_bits(1, 2); // BTYPE=01 (fixed Huffman)
+        for &ch in b"ab" {
+            let (c, l) = fixed_lit(u16::from(ch));
+            push_bits(c, l);
+        }
+        // len=6 (sym 260, 0 extra), dist=2 (sym 1, 0 extra)
+        let (c, l) = fixed_lit(260);
+        push_bits(c, l);
+        let (c, l) = fixed_dist(1);
+        push_bits(c, l);
+        // len=4 (sym 258, 0 extra), dist=1 (sym 0, 0 extra)
+        let (c, l) = fixed_lit(258);
+        push_bits(c, l);
+        let (c, l) = fixed_dist(0);
+        push_bits(c, l);
+        // len=6 (sym 260, 0 extra), dist=12 (sym 6 => base 9 + 2 extra bits = 3)
+        let (c, l) = fixed_lit(260);
+        push_bits(c, l);
+        let (c, l) = fixed_dist(6);
+        push_bits(c, l);
+        push_bits(3, 2);
+        // EOB (sym 256)
+        let (c, l) = fixed_lit(256);
+        push_bits(c, l);
+        if nbits > 0 {
+            stream.push((bits & 0xFF) as u8);
+        }
+
+        let inflated = inflate_deflate(&stream, 1024).unwrap();
+        assert_eq!(inflated, b"ababababbbbbababab");
+    }
+
+    #[test]
+    fn default_rule_keyword_regex_set_and_network_mask() {
+        let json = br#"{
+            "version": 2,
+            "rules": [
+                {
+                    "domain_keyword": ["kw0", "kw1", "kw2", "kw3", "kw4", "kw5", "kw6", "kw7", "kw.special"],
+                    "network": ["TCP", "icmp"]
+                }
+            ]
+        }"#;
+        let rs = RuleSet::from_source_json(json).unwrap();
+        assert!(rs.matches(&SrsQuery {
+            domain: Some("host-kw7.example"),
+            network: "tcp",
+            ..SrsQuery::default()
+        }));
+        // Escaped dot must NOT match arbitrary char.
+        assert!(rs.matches(&SrsQuery {
+            domain: Some("a.kw.special.b"),
+            network: "tcp",
+            ..SrsQuery::default()
+        }));
+        assert!(!rs.matches(&SrsQuery {
+            domain: Some("a.kwXspecial.b"),
+            network: "tcp",
+            ..SrsQuery::default()
+        }));
+        assert!(rs.matches(&SrsQuery {
+            domain: Some("host-kw0.example"),
+            network: "ICMP",
+            ..SrsQuery::default()
+        }));
+        assert!(!rs.matches(&SrsQuery {
+            domain: Some("host-kw0.example"),
+            network: "udp",
+            ..SrsQuery::default()
+        }));
     }
 }

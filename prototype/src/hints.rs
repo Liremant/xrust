@@ -3,8 +3,8 @@
 //! Uses the shared wire codec and scoring math from [`xcommon::hints`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -12,8 +12,8 @@ use serde::Deserialize;
 pub use xcommon::hints::{
     CAP_V1, DEFAULT_TTL_SECS, FLAG_BANDWIDTH_KNOWN, FLAG_DRAINING, FLAG_OVERLOADED, NodeHint,
     RequestAddons, decode_request_addons, decode_response_addons, effective_delay,
-    effective_delay_ms, encode_request_addons, encode_response_addons, hint_decay,
-    parse_bandwidth_bps,
+    effective_delay_ms, encode_request_addons, encode_request_addons_into, encode_response_addons,
+    hint_decay, parse_bandwidth_bps,
 };
 
 use crate::metrics::MetricsRegistry;
@@ -98,6 +98,14 @@ pub struct NodeLoadSampler {
     current: AtomicU64,
     /// Replaced as a whole by a config hot-reload.
     settings: RwLock<SamplerSettings>,
+    /// Wakes the background sampler when enabled, reconfigured, or dropped.
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for NodeLoadSampler {
+    fn drop(&mut self) {
+        self.wake.notify_waiters();
+    }
 }
 
 #[derive(Clone)]
@@ -163,6 +171,7 @@ impl NodeLoadSampler {
                 ttl_secs,
                 sample_interval,
             }),
+            wake: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -172,13 +181,17 @@ impl NodeLoadSampler {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.enabled.store(enabled, Ordering::Release);
+        if enabled {
+            self.wake.notify_one();
+        }
     }
 
     /// Takes over the `hints` section of an already validated sampler.
     pub fn reconfigure(&self, next: &Self) {
         *self.settings.write().unwrap() = next.settings.read().unwrap().clone();
         self.set_enabled(next.is_enabled());
+        self.wake.notify_one();
     }
 
     /// Marks this node as draining; subsequent hints immediately carry `FLAG_DRAINING`.
@@ -216,27 +229,81 @@ impl NodeLoadSampler {
 
     /// Starts the background sampling loop; stops automatically once all strong references drop.
     pub fn start(self: &Arc<Self>, metrics: Arc<MetricsRegistry>) {
-        // Runs even when disabled: a hot-reload may enable hints later.
+        // Runs even when disabled: a hot-reload may enable hints later,
+        // parking on `wake` with zero timer wakeups until enabled or dropped.
         let weak = Arc::downgrade(self);
+        let wake = self.wake.clone();
+        let initial_enabled = self.is_enabled();
         let mut settings = self.settings.read().unwrap().clone();
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(settings.sample_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            let mut prev_cpu = read_cpu_jiffies();
+            let (mut prev_cpu, mut prev_iface_bytes) = if initial_enabled {
+                let iface_name = settings.interface.clone();
+                tokio::task::spawn_blocking(move || {
+                    (read_cpu_jiffies(), read_iface_bytes(iface_name.as_deref()))
+                })
+                .await
+                .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
             let mut prev_proc_bytes = metrics.total_bytes();
-            let mut prev_iface_bytes = read_iface_bytes(settings.interface.as_deref());
             let mut prev_at = Instant::now();
             let mut ewma_bw: f32 = 0.0;
             let mut seq: u8 = 0;
 
             loop {
+                // When disabled, drop the strong reference and park on `wake` instead of
+                // waking every 1 second.
+                let mut woke_from_disabled = false;
+                loop {
+                    let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let Some(sampler) = weak.upgrade() else {
+                        return;
+                    };
+                    if sampler.is_enabled() {
+                        drop(sampler);
+                        break;
+                    }
+                    drop(sampler);
+                    woke_from_disabled = true;
+                    notified.await;
+                }
+
+                if woke_from_disabled {
+                    let Some(sampler) = weak.upgrade() else {
+                        return;
+                    };
+                    let next = sampler.settings.read().unwrap().clone();
+                    drop(sampler);
+                    settings = next;
+                    ticker = tokio::time::interval(settings.sample_interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ticker.reset();
+                    prev_at = Instant::now();
+                    prev_proc_bytes = metrics.total_bytes();
+                    let iface_name = settings.interface.clone();
+                    let (cpu, iface) = tokio::task::spawn_blocking(move || {
+                        (read_cpu_jiffies(), read_iface_bytes(iface_name.as_deref()))
+                    })
+                    .await
+                    .unwrap_or((None, None));
+                    prev_cpu = cpu;
+                    prev_iface_bytes = iface;
+                    ewma_bw = 0.0;
+                }
+
                 ticker.tick().await;
                 let Some(sampler) = weak.upgrade() else {
                     break;
                 };
                 if !sampler.is_enabled() {
+                    drop(sampler);
                     continue;
                 }
                 let next = sampler.settings.read().unwrap().clone();
@@ -343,18 +410,170 @@ pub struct CachedHint {
     pub received_at: Instant,
 }
 
+#[inline]
+fn from_instant(epoch: Instant, t: Instant) -> i64 {
+    if let Some(d) = t.checked_duration_since(epoch) {
+        i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+    } else if let Some(d) = epoch.checked_duration_since(t) {
+        let ns = d.as_nanos();
+        if ns >= i64::MAX as u128 {
+            i64::MIN + 1
+        } else {
+            -(ns as i64)
+        }
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn to_instant(epoch: Instant, offset_ns: i64) -> Instant {
+    if offset_ns >= 0 {
+        epoch + Duration::from_nanos(offset_ns as u64)
+    } else {
+        epoch
+            .checked_sub(Duration::from_nanos(offset_ns.unsigned_abs()))
+            .unwrap_or(epoch)
+    }
+}
+
+/// Lock-free 2-word seqlock slot storing a packed [`NodeHint`] and signed nanosecond
+/// offset from [`HintCache::epoch`].
+struct AtomicHintSlot {
+    /// Even = stable, odd = writer updating.
+    seq: AtomicU64,
+    packed_hint: AtomicU64,
+    received_offset_ns: AtomicI64,
+}
+
+impl AtomicHintSlot {
+    fn new(hint: NodeHint, offset_ns: i64) -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            packed_hint: AtomicU64::new(hint.to_u64()),
+            received_offset_ns: AtomicI64::new(offset_ns),
+        }
+    }
+
+    #[inline]
+    fn store(&self, hint: NodeHint, offset_ns: i64) {
+        let mut seq = self.seq.load(Ordering::Relaxed);
+        loop {
+            if seq & 1 != 0 {
+                std::hint::spin_loop();
+                seq = self.seq.load(Ordering::Relaxed);
+                continue;
+            }
+            match self.seq.compare_exchange_weak(
+                seq,
+                seq.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => seq = cur,
+            }
+        }
+        fence(Ordering::Release);
+        self.packed_hint.store(hint.to_u64(), Ordering::Relaxed);
+        self.received_offset_ns.store(offset_ns, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn load(&self) -> (NodeHint, i64) {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let packed = self.packed_hint.load(Ordering::Relaxed);
+            let offset_ns = self.received_offset_ns.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return (NodeHint::from_u64(packed), offset_ns);
+            }
+        }
+    }
+}
+
+/// Borrowed read guard over [`HintCache`] amortizing one read lock and one `Instant`
+/// across balancer candidate loops.
+pub(crate) struct HintCacheReadGuard<'a> {
+    guard: RwLockReadGuard<'a, HashMap<String, Arc<AtomicHintSlot>>>,
+    epoch: Instant,
+    now: Instant,
+}
+
+impl HintCacheReadGuard<'_> {
+    #[inline]
+    fn effective_hint(&self, tag: &str) -> Option<(NodeHint, f64)> {
+        let slot = self.guard.get(tag)?;
+        let (hint, offset_ns) = slot.load();
+        let received_at = to_instant(self.epoch, offset_ns);
+        let decay = hint_decay(self.now.saturating_duration_since(received_at), hint.ttl());
+        (decay > 0.0).then_some((hint, decay))
+    }
+
+    #[inline]
+    pub(crate) fn effective_delay(&self, tag: &str, measured_rtt: Duration) -> Duration {
+        match self.effective_hint(tag) {
+            Some((hint, decay)) => effective_delay(measured_rtt, &hint, decay),
+            None => measured_rtt,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_overloaded_or_draining(&self, tag: &str) -> bool {
+        self.effective_hint(tag)
+            .is_some_and(|(h, decay)| decay >= 0.25 && (h.is_overloaded() || h.is_draining()))
+    }
+}
+
 /// Client-side thread-safe cache of per-outbound-tag [`NodeHint`]s with TTL decay.
 ///
 /// Designed as a clean, lock-light interface consumed by `balancer.rs`,
 /// `observatory` / `burstObservatory`, and reactive balancing.
-#[derive(Default)]
 pub struct HintCache {
-    entries: RwLock<HashMap<String, CachedHint>>,
+    has_entries: AtomicBool,
+    epoch: Instant,
+    entries: RwLock<HashMap<String, Arc<AtomicHintSlot>>>,
+}
+
+impl Default for HintCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HintCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            has_entries: AtomicBool::new(false),
+            epoch: Instant::now(),
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Returns `true` if at least one outbound hint has been recorded and not cleared.
+    #[inline]
+    pub fn has_entries(&self) -> bool {
+        self.has_entries.load(Ordering::Relaxed)
+    }
+
+    /// Acquires a single read guard at `now`, or returns `None` without locking if empty.
+    #[inline]
+    pub(crate) fn read_at(&self, now: Instant) -> Option<HintCacheReadGuard<'_>> {
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(HintCacheReadGuard {
+            guard: self.entries.read().unwrap(),
+            epoch: self.epoch,
+            now,
+        })
     }
 
     /// Records a newly received [`NodeHint`] for outbound `tag`.
@@ -367,14 +586,26 @@ impl HintCache {
         if tag.is_empty() {
             return;
         }
+        let offset_ns = from_instant(self.epoch, now);
+        // Fast path: existing tag updates its seqlock slot under a shared read lock (zero alloc).
+        if self.has_entries.load(Ordering::Relaxed) {
+            let guard = self.entries.read().unwrap();
+            if let Some(slot) = guard.get(tag) {
+                slot.store(hint, offset_ns);
+                return;
+            }
+        }
+        // Slow path: first time seeing `tag`.
         let mut guard = self.entries.write().unwrap();
-        guard.insert(
-            tag.to_owned(),
-            CachedHint {
-                hint,
-                received_at: now,
-            },
-        );
+        if let Some(slot) = guard.get(tag) {
+            slot.store(hint, offset_ns);
+        } else {
+            guard.insert(
+                tag.to_owned(),
+                Arc::new(AtomicHintSlot::new(hint, offset_ns)),
+            );
+        }
+        self.has_entries.store(true, Ordering::Release);
     }
 
     /// Returns the cached hint for `tag` if it has not fully expired (`age < 2 * ttl`).
@@ -383,12 +614,15 @@ impl HintCache {
     }
 
     pub fn get_at(&self, tag: &str, now: Instant) -> Option<CachedHint> {
-        let entry = *self.entries.read().unwrap().get(tag)?;
-        let decay = hint_decay(
-            now.saturating_duration_since(entry.received_at),
-            entry.hint.ttl(),
-        );
-        (decay > 0.0).then_some(entry)
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self.entries.read().unwrap();
+        let slot = guard.get(tag)?;
+        let (hint, offset_ns) = slot.load();
+        let received_at = to_instant(self.epoch, offset_ns);
+        let decay = hint_decay(now.saturating_duration_since(received_at), hint.ttl());
+        (decay > 0.0).then_some(CachedHint { hint, received_at })
     }
 
     /// Returns `(hint, decay)` for `tag` where `decay` is in `(0.0, 1.0]`, or `None` if absent/expired.
@@ -397,12 +631,15 @@ impl HintCache {
     }
 
     pub fn effective_hint_at(&self, tag: &str, now: Instant) -> Option<(NodeHint, f64)> {
-        let entry = *self.entries.read().unwrap().get(tag)?;
-        let decay = hint_decay(
-            now.saturating_duration_since(entry.received_at),
-            entry.hint.ttl(),
-        );
-        (decay > 0.0).then_some((entry.hint, decay))
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self.entries.read().unwrap();
+        let slot = guard.get(tag)?;
+        let (hint, offset_ns) = slot.load();
+        let received_at = to_instant(self.epoch, offset_ns);
+        let decay = hint_decay(now.saturating_duration_since(received_at), hint.ttl());
+        (decay > 0.0).then_some((hint, decay))
     }
 
     /// Combines `measured_rtt` (from `observatory`/`burstObservatory`) with any fresh
@@ -412,6 +649,9 @@ impl HintCache {
     }
 
     pub fn effective_delay_at(&self, tag: &str, measured_rtt: Duration, now: Instant) -> Duration {
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return measured_rtt;
+        }
         match self.effective_hint_at(tag, now) {
             Some((hint, decay)) => effective_delay(measured_rtt, &hint, decay),
             None => measured_rtt,
@@ -420,27 +660,42 @@ impl HintCache {
 
     /// Returns `true` if `tag` currently has a fresh hint indicating overload or draining.
     pub fn is_overloaded_or_draining(&self, tag: &str) -> bool {
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return false;
+        }
         self.effective_hint(tag)
             .is_some_and(|(h, decay)| decay >= 0.25 && (h.is_overloaded() || h.is_draining()))
     }
 
     /// Returns a snapshot of all non-expired cached hints.
     pub fn snapshot(&self) -> HashMap<String, CachedHint> {
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return HashMap::new();
+        }
         let now = Instant::now();
         self.entries
             .read()
             .unwrap()
             .iter()
-            .filter_map(|(k, v)| {
-                let decay = hint_decay(now.saturating_duration_since(v.received_at), v.hint.ttl());
-                (decay > 0.0).then(|| (k.clone(), *v))
+            .filter_map(|(k, slot)| {
+                let (hint, offset_ns) = slot.load();
+                let received_at = to_instant(self.epoch, offset_ns);
+                let decay = hint_decay(now.saturating_duration_since(received_at), hint.ttl());
+                (decay > 0.0).then_some((k.clone(), CachedHint { hint, received_at }))
             })
             .collect()
     }
 
     /// Removes any cached hint for `tag`.
     pub fn clear(&self, tag: &str) {
-        self.entries.write().unwrap().remove(tag);
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = self.entries.write().unwrap();
+        guard.remove(tag);
+        if guard.is_empty() {
+            self.has_entries.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -582,10 +837,12 @@ fn parse_proc_net_dev(content: &str, target_iface: Option<&str>) -> Option<(u64,
         } else if name == "lo" {
             continue;
         }
-        let cols: Vec<&str> = rest.split_whitespace().collect();
-        if cols.len() >= 9 {
-            let rx = cols[0].parse::<u64>().unwrap_or(0);
-            let tx = cols[8].parse::<u64>().unwrap_or(0);
+        let mut cols = rest.split_whitespace();
+        if let Some(rx_s) = cols.next()
+            && let Some(tx_s) = cols.nth(7)
+        {
+            let rx = rx_s.parse::<u64>().unwrap_or(0);
+            let tx = tx_s.parse::<u64>().unwrap_or(0);
             sum_rx = sum_rx.saturating_add(rx);
             sum_tx = sum_tx.saturating_add(tx);
             found = true;

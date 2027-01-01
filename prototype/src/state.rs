@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -532,18 +532,57 @@ pub struct SystemPolicy {
     pub stats_outbound_downlink: bool,
 }
 
+const STAT_ENFORCE: u8 = 1 << 0;
+const STAT_INBOUND_UPLINK: u8 = 1 << 1;
+const STAT_INBOUND_DOWNLINK: u8 = 1 << 2;
+const STAT_OUTBOUND_UPLINK: u8 = 1 << 3;
+const STAT_OUTBOUND_DOWNLINK: u8 = 1 << 4;
+const STAT_LEVEL0_UPLINK: u8 = 1 << 5;
+const STAT_LEVEL0_DOWNLINK: u8 = 1 << 6;
+const STAT_LEVEL0_ONLINE: u8 = 1 << 7;
+
+#[inline]
+fn pack_stats_bits(enforce: bool, level0: &LevelPolicy, system: SystemPolicy) -> u8 {
+    let mut bits = 0u8;
+    if enforce {
+        bits |= STAT_ENFORCE;
+    }
+    if system.stats_inbound_uplink {
+        bits |= STAT_INBOUND_UPLINK;
+    }
+    if system.stats_inbound_downlink {
+        bits |= STAT_INBOUND_DOWNLINK;
+    }
+    if system.stats_outbound_uplink {
+        bits |= STAT_OUTBOUND_UPLINK;
+    }
+    if system.stats_outbound_downlink {
+        bits |= STAT_OUTBOUND_DOWNLINK;
+    }
+    if level0.stats_user_uplink {
+        bits |= STAT_LEVEL0_UPLINK;
+    }
+    if level0.stats_user_downlink {
+        bits |= STAT_LEVEL0_DOWNLINK;
+    }
+    if level0.stats_user_online {
+        bits |= STAT_LEVEL0_ONLINE;
+    }
+    bits
+}
+
 /// Atomically hot-reloadable runtime policy (timeouts, per-level overrides, limits).
 pub struct RuntimePolicy {
     handshake_secs: AtomicU64,
     conn_idle_secs: AtomicU64,
     uplink_only_secs: AtomicU64,
     downlink_only_secs: AtomicU64,
-    has_non_zero_levels: std::sync::atomic::AtomicBool,
+    has_non_zero_levels: AtomicBool,
+    /// Packed `enforce_stats` + `SystemPolicy` + level-0 `statsUser*` flags for
+    /// lock-free hot-path evaluation.
+    stats_bits: AtomicU8,
     level0: RwLock<LevelPolicy>,
     levels: RwLock<HashMap<u32, LevelPolicy>>,
-    system: RwLock<SystemPolicy>,
-    /// Set once a configured policy is applied; until then every counter is kept.
-    enforce_stats: std::sync::atomic::AtomicBool,
 }
 
 impl Default for RuntimePolicy {
@@ -554,11 +593,10 @@ impl Default for RuntimePolicy {
             conn_idle_secs: AtomicU64::new(def.conn_idle_secs),
             uplink_only_secs: AtomicU64::new(def.uplink_only_secs),
             downlink_only_secs: AtomicU64::new(def.downlink_only_secs),
-            has_non_zero_levels: std::sync::atomic::AtomicBool::new(false),
+            has_non_zero_levels: AtomicBool::new(false),
+            stats_bits: AtomicU8::new(pack_stats_bits(false, &def, SystemPolicy::default())),
             level0: RwLock::new(def),
             levels: RwLock::new(HashMap::new()),
-            system: RwLock::new(SystemPolicy::default()),
-            enforce_stats: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -586,10 +624,12 @@ impl RuntimePolicy {
         let has_non_zero = levels.keys().any(|&k| k != 0);
         *self.level0.write().unwrap_or_else(|e| e.into_inner()) = default_level;
         *self.levels.write().unwrap_or_else(|e| e.into_inner()) = levels;
-        *self.system.write().unwrap_or_else(|e| e.into_inner()) = system;
-        self.enforce_stats.store(true, Ordering::Release);
         self.has_non_zero_levels
             .store(has_non_zero, Ordering::Release);
+        self.stats_bits.store(
+            pack_stats_bits(true, &default_level, system),
+            Ordering::Release,
+        );
     }
 
     pub fn handshake_timeout(&self) -> Duration {
@@ -609,12 +649,75 @@ impl RuntimePolicy {
     }
 
     /// Whether `statsUser*`/`statsInbound*`/`statsOutbound*` gate the counters.
+    #[inline]
     pub fn stats_flags_enforced(&self) -> bool {
-        self.enforce_stats.load(Ordering::Acquire)
+        self.stats_bits.load(Ordering::Relaxed) & STAT_ENFORCE != 0
     }
 
+    #[inline]
     pub fn system(&self) -> SystemPolicy {
-        *self.system.read().unwrap_or_else(|e| e.into_inner())
+        let bits = self.stats_bits.load(Ordering::Relaxed);
+        SystemPolicy {
+            stats_inbound_uplink: bits & STAT_INBOUND_UPLINK != 0,
+            stats_inbound_downlink: bits & STAT_INBOUND_DOWNLINK != 0,
+            stats_outbound_uplink: bits & STAT_OUTBOUND_UPLINK != 0,
+            stats_outbound_downlink: bits & STAT_OUTBOUND_DOWNLINK != 0,
+        }
+    }
+
+    /// Whether `statsUserOnline` permits online tracking for `level`.
+    /// Lock-free for level 0 and whenever no non-zero level overrides exist.
+    #[inline]
+    pub fn user_online_enabled(&self, level: u32) -> bool {
+        let bits = self.stats_bits.load(Ordering::Acquire);
+        if bits & STAT_ENFORCE == 0 {
+            return true;
+        }
+        if level == 0 {
+            return bits & STAT_LEVEL0_ONLINE != 0;
+        }
+        if !self.has_non_zero_levels.load(Ordering::Acquire) {
+            return false;
+        }
+        self.level(level).stats_user_online
+    }
+
+    /// Returns `(user_on, inbound_on, outbound_on)` for `level` and direction.
+    /// Lock-free for level 0 and whenever no non-zero level overrides exist.
+    #[inline]
+    pub fn traffic_stats_enabled(&self, level: u32, uplink: bool) -> (bool, bool, bool) {
+        let bits = self.stats_bits.load(Ordering::Acquire);
+        if bits & STAT_ENFORCE == 0 {
+            return (true, true, true);
+        }
+        let (inbound_on, outbound_on) = if uplink {
+            (
+                bits & STAT_INBOUND_UPLINK != 0,
+                bits & STAT_OUTBOUND_UPLINK != 0,
+            )
+        } else {
+            (
+                bits & STAT_INBOUND_DOWNLINK != 0,
+                bits & STAT_OUTBOUND_DOWNLINK != 0,
+            )
+        };
+        let user_on = if level == 0 {
+            if uplink {
+                bits & STAT_LEVEL0_UPLINK != 0
+            } else {
+                bits & STAT_LEVEL0_DOWNLINK != 0
+            }
+        } else if !self.has_non_zero_levels.load(Ordering::Acquire) {
+            false
+        } else {
+            let lp = self.level(level);
+            if uplink {
+                lp.stats_user_uplink
+            } else {
+                lp.stats_user_downlink
+            }
+        };
+        (user_on, inbound_on, outbound_on)
     }
 
     #[inline]
@@ -776,12 +879,17 @@ pub struct Traffic {
     pub counters: CounterRegistry,
     /// Addresses with at least one live session, per user email, sharded by email
     /// to avoid cross-user lock contention on connect/disconnect bursts.
-    online: [Mutex<HashMap<String, HashMap<IpAddr, OnlineIp>>>; ONLINE_SHARDS],
+    online: [Mutex<HashMap<Arc<str>, OnlineUser>>; ONLINE_SHARDS],
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
     pub user_limiter: Arc<UserConnLimiter>,
     pub policy: Arc<RuntimePolicy>,
     pub shaper: Arc<crate::shaper::UserShaper>,
     pub load_sampler: Arc<crate::hints::NodeLoadSampler>,
+}
+
+struct OnlineUser {
+    key: Arc<str>,
+    ips: HashMap<IpAddr, OnlineIp>,
 }
 
 struct OnlineIp {
@@ -797,7 +905,7 @@ struct OnlineIp {
 pub struct OnlineGuard {
     stats: Arc<Traffic>,
     shard: usize,
-    email: String,
+    email: Arc<str>,
     ip: IpAddr,
 }
 
@@ -806,17 +914,17 @@ impl Drop for OnlineGuard {
         let mut online = self.stats.online[self.shard]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(ips) = online.get_mut(&self.email) else {
+        let Some(user) = online.get_mut(self.email.as_ref()) else {
             return;
         };
-        if let Some(entry) = ips.get_mut(&self.ip) {
+        if let Some(entry) = user.ips.get_mut(&self.ip) {
             entry.sessions -= 1;
             if entry.sessions == 0 {
-                ips.remove(&self.ip);
+                user.ips.remove(&self.ip);
             }
         }
-        if ips.is_empty() {
-            online.remove(&self.email);
+        if user.ips.is_empty() {
+            online.remove(self.email.as_ref());
         }
     }
 }
@@ -835,11 +943,13 @@ fn listed(ips: &HashMap<IpAddr, OnlineIp>) -> HashMap<String, i64> {
         .collect()
 }
 
+const LIMITER_SHARDS: usize = 16;
+
 /// Per-user active connection limiter with RAII release guards.
 #[derive(Default)]
 pub struct UserConnLimiter {
     max_per_user: AtomicUsize,
-    counts: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+    counts: [RwLock<HashMap<Arc<str>, Arc<AtomicUsize>>>; LIMITER_SHARDS],
 }
 
 /// RAII guard that decrements a user's active connection count on drop.
@@ -856,11 +966,16 @@ impl Drop for ConnGuard {
 }
 
 impl UserConnLimiter {
+    #[inline]
+    fn shard(&self, user_key: &str) -> &RwLock<HashMap<Arc<str>, Arc<AtomicUsize>>> {
+        &self.counts[(fnv1a(user_key.as_bytes()) as usize) & (LIMITER_SHARDS - 1)]
+    }
+
     #[cfg(test)]
     pub fn new(max_per_user: usize) -> Self {
         Self {
             max_per_user: AtomicUsize::new(max_per_user),
-            counts: Mutex::new(HashMap::new()),
+            counts: Default::default(),
         }
     }
 
@@ -879,9 +994,18 @@ impl UserConnLimiter {
         if max == 0 {
             return Some(ConnGuard { counter: None });
         }
-        let counter = {
-            let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-            map.entry(user_key.to_owned())
+        let shard = self.shard(user_key);
+        let counter = if let Some(existing) = shard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(user_key)
+        {
+            existing.clone()
+        } else {
+            shard
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(Arc::from(user_key))
                 .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
                 .clone()
         };
@@ -908,17 +1032,35 @@ impl UserConnLimiter {
 
     #[cfg(test)]
     pub fn active_for(&self, user_key: &str) -> usize {
-        self.counts
-            .lock()
+        self.shard(user_key)
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(user_key)
             .map_or(0, |c| c.load(Ordering::Acquire))
     }
 
+    #[cfg(test)]
+    fn contains_key(&self, user_key: &str) -> bool {
+        self.shard(user_key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(user_key)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.counts
+            .iter()
+            .all(|s| s.read().unwrap_or_else(|e| e.into_inner()).is_empty())
+    }
+
     /// Removes a user's counter entry when the account is removed, unless live
     /// connections still hold it (the limit must not reset on remove+add).
     pub fn remove_user(&self, user_key: &str) {
-        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self
+            .shard(user_key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if map
             .get(user_key)
             .is_some_and(|c| Arc::strong_count(c) <= 1 && c.load(Ordering::Acquire) == 0)
@@ -929,10 +1071,12 @@ impl UserConnLimiter {
 
     /// Drops idle entries that have no active connections or live guards.
     pub fn prune_idle(&self) {
-        self.counts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, c| Arc::strong_count(c) > 1 || c.load(Ordering::Acquire) > 0);
+        for shard in &self.counts {
+            shard
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, c| Arc::strong_count(c) > 1 || c.load(Ordering::Acquire) > 0);
+        }
     }
 }
 
@@ -985,7 +1129,7 @@ impl Traffic {
         ip: IpAddr,
         level: u32,
     ) -> Option<OnlineGuard> {
-        if self.policy.stats_flags_enforced() && !self.policy.level(level).stats_user_online {
+        if !self.policy.user_online_enabled(level) {
             return None;
         }
         let ip = ip.to_canonical();
@@ -997,21 +1141,38 @@ impl Traffic {
         let time = now();
         let shard = online_shard(email);
         let mut online = self.online[shard].lock().unwrap_or_else(|e| e.into_inner());
-        // Looked up first so that a user who is already online costs no allocation.
-        if !online.contains_key(email) {
-            online.insert(email.to_owned(), HashMap::new());
-        }
-        let entry = online.get_mut(email)?.entry(ip).or_insert(OnlineIp {
-            sessions: 0,
-            last_seen: time,
-        });
-        entry.sessions += 1;
-        entry.last_seen = time;
+        let email_key = if let Some(user) = online.get_mut(email) {
+            let entry = user.ips.entry(ip).or_insert(OnlineIp {
+                sessions: 0,
+                last_seen: time,
+            });
+            entry.sessions += 1;
+            entry.last_seen = time;
+            user.key.clone()
+        } else {
+            let key: Arc<str> = Arc::from(email);
+            let mut ips = HashMap::new();
+            ips.insert(
+                ip,
+                OnlineIp {
+                    sessions: 1,
+                    last_seen: time,
+                },
+            );
+            online.insert(
+                key.clone(),
+                OnlineUser {
+                    key: key.clone(),
+                    ips,
+                },
+            );
+            key
+        };
         drop(online);
         Some(OnlineGuard {
             stats: self.clone(),
             shard,
-            email: email.to_owned(),
+            email: email_key,
             ip,
         })
     }
@@ -1043,14 +1204,14 @@ impl Traffic {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(email)
-            .map(listed)
+            .map(|user| listed(&user.ips))
     }
 
     pub fn online_users(&self) -> Vec<String> {
         let mut users = Vec::new();
         for shard in &self.online {
             let online = shard.lock().unwrap_or_else(|e| e.into_inner());
-            users.extend(online.keys().cloned());
+            users.extend(online.keys().map(|k| k.as_ref().to_owned()));
         }
         users
     }
@@ -1059,8 +1220,8 @@ impl Traffic {
         let mut all = HashMap::new();
         for shard in &self.online {
             let online = shard.lock().unwrap_or_else(|e| e.into_inner());
-            for (email, ips) in online.iter() {
-                all.insert(email.clone(), listed(ips));
+            for (email, user) in online.iter() {
+                all.insert(email.as_ref().to_owned(), listed(&user.ips));
             }
         }
         all
@@ -1084,7 +1245,8 @@ struct MeterInner {
     up: OnceLock<Handles>,
     down: OnceLock<Handles>,
     bucket: OnceLock<Arc<crate::shaper::UserBucket>>,
-    shard: usize,
+    shaper_miss_gen: AtomicU64,
+    clash: Option<crate::api_clash::ClashConnectionHandle>,
     level: u32,
 }
 
@@ -1112,11 +1274,11 @@ impl MeterInner {
     }
 }
 
-const SHARDS: usize = 8;
-static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+const SHARDS: usize = crate::metrics::BYTE_SHARDS;
 
-// Separate the hot shared counters from each other at cache-line granularity.
-#[repr(align(64))]
+// Separate the hot shared counters from each other at 128-byte granularity to
+// prevent adjacent-line prefetcher false sharing across worker threads.
+#[repr(align(128))]
 #[derive(Default)]
 struct CounterShard(AtomicI64);
 
@@ -1137,7 +1299,7 @@ impl Counter {
         let counter = self
             .shards
             .as_ref()
-            .map_or(&self.value, |shards| &shards[shard].0);
+            .map_or(&self.value, |shards| &shards[shard & (SHARDS - 1)].0);
         counter.fetch_add(size, Relaxed);
     }
 }
@@ -1209,7 +1371,8 @@ impl Meter {
             up: OnceLock::new(),
             down: OnceLock::new(),
             bucket: OnceLock::new(),
-            shard: NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS,
+            shaper_miss_gen: AtomicU64::new(0),
+            clash: None,
             level,
         }))
     }
@@ -1221,6 +1384,24 @@ impl Meter {
             inner.level = level;
         }
         self
+    }
+
+    /// Attaches a Clash API connection handle so traffic and `DELETE /connections`
+    /// cancellation are tracked on this `Meter` without wrapping the underlying tunnel.
+    /// Call right after construction, before any clone.
+    pub fn with_clash_tracker(mut self, tracker: crate::api_clash::ClashConnectionHandle) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.clash = Some(tracker);
+        }
+        self
+    }
+
+    #[inline]
+    pub fn is_clash_cancelled(&self) -> bool {
+        self.0
+            .clash
+            .as_ref()
+            .is_some_and(crate::api_clash::ClashConnectionHandle::is_cancelled)
     }
 
     pub fn policy(&self) -> &Arc<RuntimePolicy> {
@@ -1239,9 +1420,20 @@ impl Meter {
         if !inner.stats.shaper.is_enabled() {
             return None;
         }
-        let bucket = inner.stats.shaper.bucket_for(inner.shaper_key())?;
-        let _ = inner.bucket.set(bucket);
-        inner.bucket.get()
+        let shaper_gen = inner.stats.shaper.generation();
+        if inner.shaper_miss_gen.load(Relaxed) == shaper_gen {
+            return None;
+        }
+        match inner.stats.shaper.bucket_for(inner.shaper_key()) {
+            Some(bucket) => {
+                let _ = inner.bucket.set(bucket);
+                inner.bucket.get()
+            }
+            None => {
+                inner.shaper_miss_gen.store(shaper_gen, Relaxed);
+                None
+            }
+        }
     }
 
     #[inline]
@@ -1275,26 +1467,10 @@ impl Meter {
             (&inner.down, "downlink")
         };
         let handles = handles.get_or_init(|| {
-            let policy = &inner.stats.policy;
-            let (user_on, inbound_on, outbound_on) = if policy.stats_flags_enforced() {
-                let level = policy.level(inner.level);
-                let system = policy.system();
-                if uplink {
-                    (
-                        level.stats_user_uplink,
-                        system.stats_inbound_uplink,
-                        system.stats_outbound_uplink,
-                    )
-                } else {
-                    (
-                        level.stats_user_downlink,
-                        system.stats_inbound_downlink,
-                        system.stats_outbound_downlink,
-                    )
-                }
-            } else {
-                (true, true, true)
-            };
+            let (user_on, inbound_on, outbound_on) = inner
+                .stats
+                .policy
+                .traffic_stats_enabled(inner.level, uplink);
             let registry = &inner.stats.counters;
             let mut handles: Handles = Default::default();
             let inbound_tag = display_tag(inner.inbound());
@@ -1309,13 +1485,22 @@ impl Meter {
             }
             handles
         });
+        let shard = crate::metrics::current_shard();
         for counter in handles.iter().flatten() {
-            counter.add(inner.shard, size as i64);
+            counter.add(shard, size as i64);
         }
         inner
             .stats
             .metrics
-            .add_bytes_sharded(inner.shard, size as u64, uplink);
+            .add_bytes_sharded(shard, size as u64, uplink);
+        if let Some(clash) = &inner.clash {
+            let bytes = size as u64;
+            if uplink {
+                clash.record_traffic(bytes, 0);
+            } else {
+                clash.record_traffic(0, bytes);
+            }
+        }
     }
 }
 
@@ -1383,6 +1568,12 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        if this.meter.is_clash_cancelled() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by Clash API",
+            )));
+        }
         if this.read_sleeping {
             if let Some(sleep) = this.read_sleep.as_mut()
                 && sleep.as_mut().poll(cx).is_pending()
@@ -1395,14 +1586,25 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
         let (result, read_bytes) = if let Some(limit) = this.meter.shape_chunk_limit(false)
             && buffer.remaining() > limit
         {
-            let slice = buffer.initialize_unfilled_to(limit);
-            let mut sub = ReadBuf::new(slice);
+            let mut sub = buffer.take(limit);
             let result = Pin::new(&mut this.inner).poll_read(cx, &mut sub);
-            let n = sub.filled().len();
-            if matches!(result, Poll::Ready(Ok(()))) && n > 0 {
-                buffer.advance(n);
+            let filled = if matches!(result, Poll::Ready(Ok(()))) {
+                sub.filled().len()
+            } else {
+                0
+            };
+            let initialized = sub.initialized().len();
+            if initialized > 0 {
+                // SAFETY: `sub` was created from `buffer.take(limit)` over `buffer`'s unfilled
+                // portion; `sub.initialized().len()` bytes of that prefix are now initialized.
+                unsafe {
+                    buffer.assume_init(initialized);
+                }
             }
-            (result, n)
+            if filled > 0 {
+                buffer.advance(filled);
+            }
+            (result, filled)
         } else {
             let previous = buffer.filled().len();
             let result = Pin::new(&mut this.inner).poll_read(cx, buffer);
@@ -1433,6 +1635,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        if this.meter.is_clash_cancelled() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by Clash API",
+            )));
+        }
         if this.write_sleeping {
             if let Some(sleep) = this.write_sleep.as_mut()
                 && sleep.as_mut().poll(cx).is_pending()
@@ -1675,23 +1883,14 @@ mod tests {
         drop(g_removed);
 
         stats.remove_user("removed@test");
-        assert!(
-            !stats
-                .user_limiter
-                .counts
-                .lock()
-                .unwrap()
-                .contains_key("removed@test")
-        );
+        assert!(!stats.user_limiter.contains_key("removed@test"));
 
         stats.user_limiter.prune_idle();
-        let map = stats.user_limiter.counts.lock().unwrap();
-        assert!(map.contains_key("active@test"));
-        assert!(!map.contains_key("idle@test"));
-        drop(map);
+        assert!(stats.user_limiter.contains_key("active@test"));
+        assert!(!stats.user_limiter.contains_key("idle@test"));
         drop(g_active);
         stats.user_limiter.prune_idle();
-        assert!(stats.user_limiter.counts.lock().unwrap().is_empty());
+        assert!(stats.user_limiter.is_empty());
     }
 
     #[test]
@@ -2014,5 +2213,91 @@ mod tests {
                 .read_traffic("user", "u@test", "uplink", false),
             Some(42)
         );
+    }
+
+    #[test]
+    fn runtime_policy_packed_stats_bits_match_system_and_levels() {
+        let policy = RuntimePolicy::default();
+        assert!(!policy.stats_flags_enforced());
+        assert!(policy.user_online_enabled(0));
+        assert!(policy.user_online_enabled(5));
+        assert_eq!(policy.traffic_stats_enabled(0, true), (true, true, true));
+        assert_eq!(policy.traffic_stats_enabled(3, false), (true, true, true));
+
+        let mut level0 = LevelPolicy::default();
+        level0.stats_user_uplink = true;
+        level0.stats_user_downlink = false;
+        level0.stats_user_online = true;
+
+        let mut level2 = LevelPolicy::default();
+        level2.stats_user_uplink = false;
+        level2.stats_user_downlink = true;
+        level2.stats_user_online = false;
+
+        let mut levels = HashMap::new();
+        levels.insert(2, level2);
+        let system = SystemPolicy {
+            stats_inbound_uplink: true,
+            stats_inbound_downlink: false,
+            stats_outbound_uplink: false,
+            stats_outbound_downlink: true,
+        };
+        policy.apply_with_system(level0, levels, system);
+
+        assert!(policy.stats_flags_enforced());
+        assert_eq!(policy.system(), system);
+        assert!(policy.user_online_enabled(0));
+        assert!(!policy.user_online_enabled(2));
+        assert!(!policy.user_online_enabled(9));
+        assert_eq!(policy.traffic_stats_enabled(0, true), (true, true, false));
+        assert_eq!(policy.traffic_stats_enabled(0, false), (false, false, true));
+        assert_eq!(policy.traffic_stats_enabled(2, true), (false, true, false));
+        assert_eq!(policy.traffic_stats_enabled(2, false), (true, false, true));
+        assert_eq!(policy.traffic_stats_enabled(9, false), (false, false, true));
+    }
+
+    #[tokio::test]
+    async fn metered_shaped_read_handles_uninit_read_buf() {
+        use std::mem::MaybeUninit;
+        use tokio::io::AsyncWriteExt;
+
+        let stats = Arc::new(Traffic::default());
+        let lp = LevelPolicy {
+            speed_limit: crate::shaper::SpeedLimit {
+                uplink_bps: 100_000,
+                downlink_bps: 100_000,
+                burst_bytes: 2048,
+            },
+            ..Default::default()
+        };
+        stats.shaper.apply_policy(&lp, &HashMap::new());
+
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let payload = vec![0x5Au8; 4096];
+        writer.write_all(&payload).await.unwrap();
+        drop(writer);
+
+        let meter = session(&stats, "shaped-uninit@test", "198.51.100.4");
+        let mut metered = Metered::new(reader, meter);
+
+        let mut raw = [MaybeUninit::<u8>::uninit(); 4096];
+        let mut buf = ReadBuf::uninit(&mut raw);
+        let n = std::future::poll_fn(|cx| {
+            let prev = buf.filled().len();
+            match Pin::new(&mut metered).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(())) => {
+                    Poll::Ready(Ok::<usize, std::io::Error>(buf.filled().len() - prev))
+                }
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            n > 0 && n <= 2048,
+            "shaped read must respect chunk limit: {n}"
+        );
+        assert!(buf.filled().iter().all(|&b| b == 0x5A));
     }
 }

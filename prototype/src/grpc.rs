@@ -51,28 +51,46 @@ pub fn format_authority(authority: &str) -> String {
     }
 }
 
-fn authority_matches(expected: &str, request: &Request<RecvStream>) -> bool {
-    if expected.is_empty() {
-        return true;
+enum ExpectedAuthority {
+    Any,
+    Invalid,
+    Match(http::uri::Authority),
+}
+
+impl ExpectedAuthority {
+    fn parse(expected: &str) -> Self {
+        if expected.is_empty() {
+            Self::Any
+        } else {
+            match format_authority(expected).parse::<http::uri::Authority>() {
+                Ok(authority) => Self::Match(authority),
+                Err(_) => Self::Invalid,
+            }
+        }
     }
-    let Ok(want) = format_authority(expected).parse::<http::uri::Authority>() else {
-        return false;
-    };
-    let actual = request.uri().authority().cloned().or_else(|| {
+
+    fn matches(&self, request: &Request<RecvStream>) -> bool {
+        let want = match self {
+            Self::Any => return true,
+            Self::Invalid => return false,
+            Self::Match(authority) => authority,
+        };
+        let host_matches = |got: &http::uri::Authority| {
+            got.host().eq_ignore_ascii_case(want.host())
+                && want
+                    .port_u16()
+                    .is_none_or(|port| got.port_u16() == Some(port))
+        };
+        if let Some(got) = request.uri().authority() {
+            return host_matches(got);
+        }
         request
             .headers()
-            .get(http::header::HOST)?
-            .to_str()
-            .ok()?
-            .parse::<http::uri::Authority>()
-            .ok()
-    });
-    actual.is_some_and(|got| {
-        got.host().eq_ignore_ascii_case(want.host())
-            && want
-                .port_u16()
-                .is_none_or(|port| got.port_u16() == Some(port))
-    })
+            .get(http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|host| host.parse::<http::uri::Authority>().ok())
+            .is_some_and(|got| host_matches(&got))
+    }
 }
 
 /// grpc-go accepts `application/grpc` followed by nothing, `+subtype` or `;params`.
@@ -275,6 +293,7 @@ where
         ));
     }
     let (single, multi) = paths(&settings.service_name);
+    let expected_authority = ExpectedAuthority::parse(&settings.authority);
     let idle_close = keepalive.map_or(IDLE, |ka| IDLE.max(ka.idle.saturating_add(ka.timeout)));
     loop {
         let request = tokio::select! {
@@ -302,7 +321,7 @@ where
             continue;
         }
         let path = request.uri().path();
-        if (path != single && path != multi) || !authority_matches(&settings.authority, &request) {
+        if (path != single && path != multi) || !expected_authority.matches(&request) {
             let _ = response.send_response(
                 Response::builder()
                     .header("content-type", "application/grpc")
@@ -477,7 +496,11 @@ impl Stream {
 }
 
 impl GrpcRead {
-    fn poll_next_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+    fn poll_next_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        pending_release: &mut usize,
+    ) -> Poll<io::Result<bool>> {
         loop {
             match &mut self.recv {
                 RecvSource::Response(fut) => {
@@ -514,11 +537,28 @@ impl GrpcRead {
                         return Poll::Ready(Ok(true));
                     }
                     Some(Err(err)) => {
+                        let bytes = std::mem::take(pending_release);
+                        if bytes != 0 {
+                            let _ = self.window.release(
+                                stream.flow_control(),
+                                bytes,
+                                self.arrived.window(),
+                            );
+                        }
                         self.recv = RecvSource::Done;
                         return Poll::Ready(Err(io::Error::other(err)));
                     }
                     None => {
+                        let bytes = std::mem::take(pending_release);
+                        let release = if bytes != 0 {
+                            self.window
+                                .release(stream.flow_control(), bytes, self.arrived.window())
+                                .map_err(io::Error::other)
+                        } else {
+                            Ok(())
+                        };
                         self.recv = RecvSource::Done;
+                        release?;
                         return Poll::Ready(Ok(false));
                     }
                 },
@@ -628,31 +668,33 @@ impl AsyncRead for GrpcRead {
             return Poll::Ready(Err(error));
         }
         let initial_filled = dst.filled().len();
-        loop {
+        let mut total_consumed = 0usize;
+        let outcome = loop {
             if self.pending_read.is_empty() {
                 if dst.filled().len() > initial_filled {
                     // Keep filling from DATA frames that have already arrived, so the
                     // target gets one large write instead of one per frame. An error
                     // waits for the next read.
-                    match self.poll_next_chunk(cx) {
+                    match self.poll_next_chunk(cx, &mut total_consumed) {
                         Poll::Ready(Ok(true)) => {}
-                        Poll::Ready(Ok(false)) | Poll::Pending => return Poll::Ready(Ok(())),
+                        Poll::Ready(Ok(false)) | Poll::Pending => break Poll::Ready(Ok(())),
                         Poll::Ready(Err(error)) => {
                             self.error = Some(error);
-                            return Poll::Ready(Ok(()));
+                            break Poll::Ready(Ok(()));
                         }
                     }
                 }
                 let more = if !self.pending_read.is_empty() {
                     true
                 } else {
-                    match self.poll_next_chunk(cx)? {
-                        Poll::Ready(more) => more,
-                        Poll::Pending => return Poll::Pending,
+                    match self.poll_next_chunk(cx, &mut total_consumed) {
+                        Poll::Ready(Ok(more)) => more,
+                        Poll::Ready(Err(error)) => break Poll::Ready(Err(error)),
+                        Poll::Pending => break Poll::Pending,
                     }
                 };
                 if !more {
-                    return if matches!(self.decode, DecodeState::FrameHead { pos: 0, .. }) {
+                    break if matches!(self.decode, DecodeState::FrameHead { pos: 0, .. }) {
                         Poll::Ready(Ok(()))
                     } else {
                         Poll::Ready(Err(io::Error::from(io::ErrorKind::UnexpectedEof)))
@@ -660,7 +702,6 @@ impl AsyncRead for GrpcRead {
                 }
             }
 
-            let mut consumed = 0usize;
             let this = &mut *self;
             let res: io::Result<bool> = (|| {
                 let pending_read = &mut this.pending_read;
@@ -672,7 +713,7 @@ impl AsyncRead for GrpcRead {
                             let take = need.min(pending_read.len());
                             buf[*pos..*pos + take].copy_from_slice(&pending_read[..take]);
                             pending_read.advance(take);
-                            consumed += take;
+                            total_consumed += take;
                             *pos += take;
                             if *pos == 5 {
                                 if buf[0] != 0 {
@@ -717,7 +758,7 @@ impl AsyncRead for GrpcRead {
                             }
                             let b = pending_read[0];
                             pending_read.advance(1);
-                            consumed += 1;
+                            total_consumed += 1;
                             *msg_left -= 1;
                             *varint |= u64::from(b & 0x7f) << *shift;
                             if (b & 0x80) == 0 {
@@ -784,7 +825,7 @@ impl AsyncRead for GrpcRead {
                             }
                             let b = pending_read[0];
                             pending_read.advance(1);
-                            consumed += 1;
+                            total_consumed += 1;
                             *msg_left -= 1;
                             *varint |= u64::from(b & 0x7f) << *shift;
                             if (b & 0x80) == 0 {
@@ -838,7 +879,7 @@ impl AsyncRead for GrpcRead {
                             }
                             let b = pending_read[0];
                             pending_read.advance(1);
-                            consumed += 1;
+                            total_consumed += 1;
                             *msg_left -= 1;
                             if (b & 0x80) == 0 {
                                 let left = *msg_left;
@@ -859,7 +900,7 @@ impl AsyncRead for GrpcRead {
                         DecodeState::SkipBytes { left, msg_left } => {
                             let take = (*left).min(pending_read.len());
                             pending_read.advance(take);
-                            consumed += take;
+                            total_consumed += take;
                             *left -= take;
                             *msg_left -= take;
                             if *left == 0 {
@@ -885,7 +926,7 @@ impl AsyncRead for GrpcRead {
                             let take = dst.remaining().min(*left).min(pending_read.len());
                             dst.put_slice(&pending_read[..take]);
                             pending_read.advance(take);
-                            consumed += take;
+                            total_consumed += take;
                             *left -= take;
                             *msg_left -= take;
                             if *left == 0 {
@@ -908,11 +949,19 @@ impl AsyncRead for GrpcRead {
                 }
                 Ok(false)
             })();
-            self.release_read_capacity(consumed)?;
-            if res? || dst.remaining() == 0 {
-                return Poll::Ready(Ok(()));
+            match res {
+                Ok(stop) => {
+                    if stop || dst.remaining() == 0 {
+                        break Poll::Ready(Ok(()));
+                    }
+                }
+                Err(error) => break Poll::Ready(Err(error)),
             }
+        };
+        if let Err(err) = self.release_read_capacity(total_consumed) {
+            return Poll::Ready(Err(err));
         }
+        outcome
     }
 }
 
@@ -969,10 +1018,29 @@ impl AsyncWrite for GrpcWrite {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         if !self.multi_mode {
-            let Some(first) = bufs.iter().find(|buf| !buf.is_empty()) else {
+            let mut max_payload = 0usize;
+            for buf in bufs {
+                max_payload = max_payload.saturating_add(buf.len()).min(HUNK_DATA);
+                if max_payload == HUNK_DATA {
+                    break;
+                }
+            }
+            if max_payload == 0 {
                 return Poll::Ready(Ok(0));
+            }
+            ready!(self.poll_flush_pending_send(cx))?;
+            let probe_len = 5 + 1 + prost::length_delimiter_len(max_payload) + max_payload;
+            let cap = ready!(self.poll_acquire_capacity(cx, probe_len))?;
+            // 5 (gRPC header) + 1 (tag) + up to 3 (length varint).
+            let payload_len = if cap >= 64 {
+                max_payload.min(cap - 9).max(1)
+            } else {
+                max_payload
             };
-            return self.poll_write(cx, first);
+            self.outgoing.clear();
+            put_hunk_vectored(&mut self.outgoing, bufs, payload_len);
+            self.send_outgoing(cap)?;
+            return Poll::Ready(Ok(payload_len));
         }
         let mut total = 0usize;
         let mut est_chunks = 0usize;
@@ -1041,7 +1109,7 @@ impl AsyncWrite for GrpcWrite {
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.multi_mode
+        true
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1114,6 +1182,30 @@ pub(crate) fn put_hunk(frame: &mut BytesMut, data: &[u8]) {
     // The reservation above leaves room, so encoding cannot fail.
     let _ = prost::encode_length_delimiter(data.len(), frame);
     frame.extend_from_slice(data);
+}
+
+/// gRPC prefix and `Hunk { data = 1 }`, coalescing `payload_len` bytes across `bufs`
+/// into a single field-1 bytes entry.
+fn put_hunk_vectored(frame: &mut BytesMut, bufs: &[io::IoSlice<'_>], payload_len: usize) {
+    let length = 1 + prost::length_delimiter_len(payload_len) + payload_len;
+    let len_be = (length as u32).to_be_bytes();
+    frame.reserve(5 + length);
+    frame.extend_from_slice(&[0, len_be[0], len_be[1], len_be[2], len_be[3], 0x0a]);
+    let _ = prost::encode_length_delimiter(payload_len, frame);
+    let mut left = payload_len;
+    for buf in bufs {
+        if left == 0 {
+            break;
+        }
+        let slice: &[u8] = buf;
+        if slice.is_empty() {
+            continue;
+        }
+        let take = slice.len().min(left);
+        frame.extend_from_slice(&slice[..take]);
+        left -= take;
+    }
+    debug_assert_eq!(left, 0);
 }
 
 /// gRPC prefix and `MultiHunk { repeated bytes data = 1 }`, packing multiple non-empty
@@ -1198,6 +1290,28 @@ mod frame_tests {
         expected.extend((msg.encoded_len() as u32).to_be_bytes());
         msg.encode(&mut expected).unwrap();
         assert_eq!(frame.as_ref(), expected);
+    }
+
+    #[test]
+    fn put_hunk_vectored_matches_put_hunk() {
+        let a = b"header:";
+        let b = &[][..];
+        let c = vec![0x5bu8; 300];
+        let d = b":tail";
+        let slices = [
+            io::IoSlice::new(a),
+            io::IoSlice::new(b),
+            io::IoSlice::new(&c),
+            io::IoSlice::new(d),
+        ];
+        let joined: Vec<u8> = [a.as_slice(), &c, d.as_slice()].concat();
+        for take in [1, a.len(), a.len() + 10, joined.len()] {
+            let mut expected = BytesMut::new();
+            put_hunk(&mut expected, &joined[..take]);
+            let mut actual = BytesMut::new();
+            put_hunk_vectored(&mut actual, &slices, take);
+            assert_eq!(actual.as_ref(), expected.as_ref(), "take={take}");
+        }
     }
 }
 
@@ -1852,6 +1966,58 @@ mod tests {
             .flat_map(|b| b.to_vec())
             .collect();
         assert_eq!(multi_data, expected_payload);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn single_mode_write_vectored_coalesces_into_one_hunk_frame() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 18);
+        let server_task = tokio::spawn(async move {
+            let settings = Settings {
+                service_name: "svc".into(),
+                multi_mode: false,
+                ..Settings::default()
+            };
+            serve(server_io, &settings, &[], |mut tunnel, _| async move {
+                assert!(tunnel.is_write_vectored());
+                let slices = [
+                    io::IoSlice::new(b"hdr-"),
+                    io::IoSlice::new(b""),
+                    io::IoSlice::new(b"payload-body"),
+                ];
+                let n = tunnel.write_vectored(&slices).await?;
+                assert_eq!(n, 16);
+                tunnel.shutdown().await?;
+                Ok(())
+            })
+            .await
+        });
+
+        let (sender, _arrived) = crate::transport::connect_grpc(client_io, None, None)
+            .await
+            .unwrap();
+        let (single_path, _) = paths("svc");
+        let req = Request::post(format!("http://h{single_path}"))
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp, _send) = sender
+            .ready()
+            .await
+            .unwrap()
+            .send_request(req, true)
+            .unwrap();
+        let mut body = resp.await.unwrap().into_body();
+        let mut raw = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            raw.extend_from_slice(&chunk);
+        }
+        let frames = decode_grpc_frames(&raw);
+        assert_eq!(frames.len(), 1, "expected one coalesced Hunk frame");
+        assert_eq!(frames[0].data.len(), 1, "single-mode Hunk has one field");
+        assert_eq!(frames[0].data[0].as_ref(), b"hdr-payload-body");
         server_task.abort();
     }
 
