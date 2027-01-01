@@ -648,13 +648,12 @@ async fn relay_packets_inner(
             // the other destinations of the session keep working.
             let limit = max_destinations();
             if route_count + pending.len() >= limit {
-                crate::log::warn(
-                    "proxy/udp",
-                    &format!(
+                crate::log::warn_with("proxy/udp", || {
+                    format!(
                         "UDP session destination limit ({limit}) reached; dropping packet to {}",
                         target.authority()
-                    ),
-                );
+                    )
+                });
                 continue;
             }
             let route = match timeout(
@@ -874,13 +873,12 @@ async fn classify(
     if let Some(probe) = probe {
         let limit = max_destinations();
         if route_count + pending.len() >= limit {
-            crate::log::warn(
-                "proxy/udp",
-                &format!(
+            crate::log::warn_with("proxy/udp", || {
+                format!(
                     "UDP session destination limit ({limit}) reached; dropping pending QUIC packet to {}",
                     target.authority()
-                ),
-            );
+                )
+            });
             return Ok((target, Vec::new(), detected));
         }
         pending.insert(
