@@ -17,7 +17,7 @@ mod client_profile_tests;
 #[cfg(test)]
 mod compat_tests;
 mod config;
-mod dns;
+pub mod dns;
 mod dokodemo;
 mod domain_trie;
 pub mod ech_server;
@@ -26,7 +26,7 @@ pub mod embed;
 mod fakedns;
 mod fallback;
 mod fallback_limit;
-mod finalmask;
+pub mod finalmask;
 mod geodata;
 mod go_router;
 mod grpc;
@@ -36,8 +36,8 @@ mod half_close;
 pub mod hints;
 #[cfg(test)]
 mod hints_e2e_tests;
-mod httpupgrade;
-mod hysteria;
+pub mod httpupgrade;
+pub mod hysteria;
 mod hysteria_out;
 mod inbound_pipeline;
 pub mod io_uring_copy;
@@ -62,7 +62,7 @@ mod retired;
 mod reverse;
 mod routing;
 pub mod shadowquic;
-mod shadowsocks;
+pub mod shadowsocks;
 pub mod shadowtls;
 mod shaper;
 pub mod shaper_sync;
@@ -70,7 +70,7 @@ mod smux;
 mod sniff;
 mod splice;
 pub mod srs;
-mod ss2022;
+pub mod ss2022;
 mod state;
 mod tblocker;
 mod tls_stream;
@@ -83,14 +83,14 @@ mod udp;
 mod udpmask;
 mod version;
 mod vision;
-mod vless;
+pub mod vless;
 pub mod vless_enc;
 mod webhook;
 mod wireguard;
-mod ws;
+pub mod ws;
 mod xhttp;
 mod xhttp_client;
-mod xhttp_config;
+pub mod xhttp_config;
 mod xhttp_link;
 
 use std::net::{Ipv6Addr, SocketAddr};
@@ -144,6 +144,15 @@ pub(crate) fn parse_max_fallback_connections(raw: Option<&str>, inbound_limit: u
         .filter(|&n| n > 0)
         .map(|n| n.min(inbound_limit.max(1)))
         .unwrap_or(default_limit)
+}
+
+/// Pure parser entrypoint for probing raw TLS ClientHello records for REALITY.
+/// Returns `true` when a complete TLS ClientHello was parsed without error.
+pub fn probe_reality_client_hello(bytes: &[u8]) -> bool {
+    matches!(
+        RealityClientHelloProbe::from_tls_records(bytes),
+        Ok(Some(_))
+    )
 }
 
 fn fallback_slots() -> &'static Semaphore {
