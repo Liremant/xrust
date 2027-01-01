@@ -199,10 +199,21 @@ mod platform {
                     }
                 }
                 RTM_NEWROUTE | RTM_DELROUTE => {
-                    let is_local_route = if payload.len() >= std::mem::size_of::<libc::rtmsg>() {
-                        let rtm = unsafe {
-                            std::ptr::read_unaligned(payload.as_ptr() as *const libc::rtmsg)
-                        };
+                    #[repr(C)]
+                    struct RtMsg {
+                        rtm_family: u8,
+                        rtm_dst_len: u8,
+                        rtm_src_len: u8,
+                        rtm_tos: u8,
+                        rtm_table: u8,
+                        rtm_protocol: u8,
+                        rtm_scope: u8,
+                        rtm_type: u8,
+                        rtm_flags: u32,
+                    }
+                    let is_local_route = if payload.len() >= std::mem::size_of::<RtMsg>() {
+                        let rtm =
+                            unsafe { std::ptr::read_unaligned(payload.as_ptr() as *const RtMsg) };
                         rtm.rtm_table == RT_TABLE_LOCAL
                             || rtm.rtm_scope == RT_SCOPE_HOST
                             || rtm.rtm_type == RTN_LOCAL

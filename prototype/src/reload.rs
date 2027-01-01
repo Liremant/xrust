@@ -3084,7 +3084,13 @@ mod tests {
             .clone();
         // New config only lists `a`.
         let next = user_map(&[(cfg_a, "a")]);
-        sync_vless_users(&existing, &next, &traffic, &mut config_users, &HashSet::new());
+        sync_vless_users(
+            &existing,
+            &next,
+            &traffic,
+            &mut config_users,
+            &HashSet::new(),
+        );
         let guard = existing.read().unwrap();
         assert!(guard.contains_key(&crate::state::user_key(uuid::Uuid::from_u128(api))));
         assert!(guard.contains_key(&crate::state::user_key(uuid::Uuid::from_u128(cfg_a))));
@@ -3115,7 +3121,13 @@ mod tests {
 
         // Reload with the original config that still lists both `a` and `b`.
         let next = user_map(&[(cfg_a, "a"), (cfg_b, "b")]);
-        sync_vless_users(&existing, &next, &traffic, &mut config_users, &removed_users);
+        sync_vless_users(
+            &existing,
+            &next,
+            &traffic,
+            &mut config_users,
+            &removed_users,
+        );
 
         let guard = existing.read().unwrap();
         assert!(guard.contains_key(&key_a));
@@ -3148,7 +3160,8 @@ mod tests {
                 .for_each(|task| task.abort());
         }
         // wait_inbound_failure must NOT terminate the process while `socks-2` is alive.
-        let res = tokio::time::timeout(Duration::from_secs(3), reloader.wait_inbound_failure()).await;
+        let res =
+            tokio::time::timeout(Duration::from_secs(3), reloader.wait_inbound_failure()).await;
         assert!(
             res.is_err(),
             "single dead listener must be isolated while other inbounds are healthy"

@@ -1087,11 +1087,7 @@ impl FinalRule {
     /// Xray `FinalRule.Apply` for the given network (`"tcp"` or `"udp"`):
     /// empty fields match everything.
     pub(crate) fn matches(&self, network: &str, address: SocketAddr) -> bool {
-        (self.network.is_empty()
-            || self
-                .network
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(network)))
+        (self.network.is_empty() || self.network.iter().any(|n| n.eq_ignore_ascii_case(network)))
             && (self.port.trim().is_empty()
                 || self.port.split(',').any(|port| {
                     let port = port.trim();

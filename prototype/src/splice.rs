@@ -657,8 +657,7 @@ mod imp {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use imp::{
-    Transfer, copy_shaped, copy_tcp, copy_tcp_with_half_close, dup_socket, enabled,
-    register_shared,
+    Transfer, copy_shaped, copy_tcp, copy_tcp_with_half_close, dup_socket, enabled, register_shared,
 };
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -757,6 +756,5 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use imp::{
-    Transfer, copy_shaped, copy_tcp, copy_tcp_with_half_close, dup_socket, enabled,
-    register_shared,
+    Transfer, copy_shaped, copy_tcp, copy_tcp_with_half_close, dup_socket, enabled, register_shared,
 };

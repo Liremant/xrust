@@ -71,9 +71,7 @@ pub async fn connect_tcp_with(
 }
 
 /// Connects a TCP stream to the first reachable `(address, options)` pair.
-pub async fn connect_tcp_any_with(
-    targets: &[(SocketAddr, Options)],
-) -> std::io::Result<TcpStream> {
+pub async fn connect_tcp_any_with(targets: &[(SocketAddr, Options)]) -> std::io::Result<TcpStream> {
     let mut last_err = None;
     for (addr, options) in targets {
         match connect_tcp_with(*addr, options).await {

@@ -1853,11 +1853,7 @@ impl<'a> H2EvictGuard<'a> {
 impl Drop for H2EvictGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let mut guard = self
-                .upstream
-                .pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().is_some_and(|c| c.id == self.conn_id) {
                 *guard = None;
             }
@@ -2419,8 +2415,9 @@ async fn exchange(
                         .filter_map(|address| allow_tcp(address).map(|opts| (address, opts)))
                         .collect();
                 ensure!(!targets.is_empty(), "DoT upstream is blocked by routing");
-                let socket =
-                    crate::nodelay(crate::address::connect_tcp_any_with(targets.as_slice()).await?)?;
+                let socket = crate::nodelay(
+                    crate::address::connect_tcp_any_with(targets.as_slice()).await?,
+                )?;
                 let peer = socket.peer_addr()?;
                 let options = targets
                     .iter()
@@ -2958,7 +2955,14 @@ mod tests {
                 }
                 Ok::<_, anyhow::Error>(())
             };
-            let lookup = || resolver.lookup("priority.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()));
+            let lookup = || {
+                resolver.lookup(
+                    "priority.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default()),
+                )
+            };
             let (ips, ()) = tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::try_join!(lookup(), serve)
             })
@@ -2998,7 +3002,14 @@ mod tests {
         let matched_ip = Ipv4Addr::new(4, 3, 2, 1);
         let fallback = tokio::spawn(reply_once(fallback, fallback_ip));
         let matched = tokio::spawn(reply_once(matched, matched_ip));
-        let lookup = |name| resolver.lookup(name, false, |_, _| Some(Default::default()), |_, _| Some(Default::default()));
+        let lookup = |name| {
+            resolver.lookup(
+                name,
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
+        };
         assert_eq!(lookup("example.ru").await?, [IpAddr::V4(matched_ip)]);
         assert_eq!(lookup("EXAMPLE.RU.").await?, [IpAddr::V4(matched_ip)]);
         assert_eq!(lookup("example.com").await?, [IpAddr::V4(fallback_ip)]);
@@ -3143,7 +3154,12 @@ mod pool_tests {
         for name in ["a.test", "b.test", "c.test"] {
             assert_eq!(
                 resolver
-                    .lookup(name, false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                    .lookup(
+                        name,
+                        false,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default())
+                    )
                     .await?,
                 [IpAddr::V4(ip)]
             );
@@ -3203,7 +3219,12 @@ mod pool_tests {
         for name in ["a.test", "b.test", "c.test"] {
             assert_eq!(
                 resolver
-                    .lookup(name, false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                    .lookup(
+                        name,
+                        false,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default())
+                    )
                     .await?,
                 [IpAddr::V4(ip)]
             );
@@ -3258,7 +3279,12 @@ mod pool_tests {
         dot_resolver.tls = Some(dot_cli_tls);
         assert_eq!(
             dot_resolver
-                .lookup("one.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "one.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             [IpAddr::V4(dot_ip)]
         );
@@ -3266,7 +3292,12 @@ mod pool_tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             dot_resolver
-                .lookup("two.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "two.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             [IpAddr::V4(dot_ip)]
         );
@@ -3322,14 +3353,24 @@ mod pool_tests {
         doh_resolver.doh_tls = Some(doh_cli_tls);
         assert_eq!(
             doh_resolver
-                .lookup("one.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "one.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             [IpAddr::V4(doh_ip)]
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             doh_resolver
-                .lookup("two.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "two.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             [IpAddr::V4(doh_ip)]
         );
@@ -3350,7 +3391,12 @@ mod pool_tests {
         let resolver = Resolver::compile(config, &mut Geodata::default())?;
         assert_eq!(
             resolver
-                .lookup("dns.google", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "dns.google",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![
                 "8.8.8.8".parse::<IpAddr>()?,
@@ -3359,19 +3405,34 @@ mod pool_tests {
         );
         assert_eq!(
             resolver
-                .lookup("dns.google", true, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "dns.google",
+                    true,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec!["8.8.8.8".parse::<IpAddr>()?]
         );
         assert_eq!(
             resolver
-                .lookup("sub.alias.test", true, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "sub.alias.test",
+                    true,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec!["8.8.8.8".parse::<IpAddr>()?]
         );
         assert_eq!(
             resolver
-                .lookup("single.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "single.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec!["1.1.1.1".parse::<IpAddr>()?]
         );
@@ -3816,13 +3877,23 @@ mod doq_tests {
 
         assert!(
             routed_resolver
-                .lookup("blocked.test", false, |_, _| None, |_, _| Some(Default::default()))
+                .lookup(
+                    "blocked.test",
+                    false,
+                    |_, _| None,
+                    |_, _| Some(Default::default())
+                )
                 .await
                 .is_err()
         );
         assert_eq!(
             routed_resolver
-                .lookup("allowed.test", false, |_, _| Some(Default::default()), |_, _| None)
+                .lookup(
+                    "allowed.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| None
+                )
                 .await?,
             vec![IpAddr::V4(ip4)]
         );
@@ -3854,9 +3925,24 @@ mod doq_tests {
 
         // Concurrent cold-start queries (each issuing A + AAAA = 6 streams total) must coalesce onto 1 QUIC connection.
         let (r1, r2, r3) = tokio::join!(
-            resolver.lookup("c1.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default())),
-            resolver.lookup("c2.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default())),
-            resolver.lookup("c3.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default())),
+            resolver.lookup(
+                "c1.test",
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default())
+            ),
+            resolver.lookup(
+                "c2.test",
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default())
+            ),
+            resolver.lookup(
+                "c3.test",
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default())
+            ),
         );
         for res in [r1, r2, r3] {
             assert_eq!(res?, vec![IpAddr::V4(ip4), IpAddr::V6(ip6)]);
@@ -3866,7 +3952,12 @@ mod doq_tests {
         for name in ["s1.test", "s2.test"] {
             assert_eq!(
                 resolver
-                    .lookup(name, true, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                    .lookup(
+                        name,
+                        true,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default())
+                    )
                     .await?,
                 vec![IpAddr::V4(ip4)]
             );
@@ -3901,7 +3992,12 @@ mod doq_tests {
 
         assert_eq!(
             resolver
-                .lookup("first.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "first.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3909,7 +4005,12 @@ mod doq_tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
             resolver
-                .lookup("second.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "second.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3947,7 +4048,12 @@ mod doq_tests {
         // Connection #1: full 1-RTT handshake; server issues a 0-RTT-capable NewSessionTicket and then closes.
         assert_eq!(
             resolver
-                .lookup("ticket.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "ticket.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3956,7 +4062,12 @@ mod doq_tests {
         // Connection #2: resumes via 0-RTT and server accepts early data.
         assert_eq!(
             resolver
-                .lookup("zero-rtt-ok.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "zero-rtt-ok.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3980,7 +4091,12 @@ mod doq_tests {
         // client cleanly retries over the established 1-RTT connection.
         assert_eq!(
             resolver
-                .lookup("zero-rtt-reject.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "zero-rtt-reject.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4020,13 +4136,23 @@ mod doq_tests {
 
         assert_eq!(
             resolver
-                .lookup("sub.override.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "sub.override.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
         assert_eq!(
             resolver
-                .lookup("default.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "default.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4105,21 +4231,36 @@ mod doq_tests {
         // Matches special_srv and satisfies expectIPs.
         assert_eq!(
             resolver
-                .lookup("ok.special.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "ok.special.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(special_ok_ip)]
         );
         // Matches special_srv, fails expectIPs -> falls back to fallback_srv (skipping skip_srv).
         assert_eq!(
             resolver
-                .lookup("mismatch.special.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "mismatch.special.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(fallback_ip)]
         );
         // Unmatched domain uses fallback_srv and never queries skip_srv.
         assert_eq!(
             resolver
-                .lookup("general.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "general.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(fallback_ip)]
         );
@@ -4128,7 +4269,12 @@ mod doq_tests {
         // Domain explicitly matching skip_srv still queries it.
         assert_eq!(
             resolver
-                .lookup("a.only.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "a.only.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(skip_ip)]
         );
@@ -4161,7 +4307,12 @@ mod doq_tests {
 
         assert_eq!(
             resolver
-                .lookup("boot1.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "boot1.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4171,7 +4322,12 @@ mod doq_tests {
         resolver.reset_pools();
         assert_eq!(
             resolver
-                .lookup("boot2.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "boot2.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4199,7 +4355,12 @@ mod doq_tests {
             resolver6.doq = Some(client_cfg);
             assert_eq!(
                 resolver6
-                    .lookup("v6.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                    .lookup(
+                        "v6.test",
+                        false,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default())
+                    )
                     .await?,
                 vec![IpAddr::V4(ip)]
             );
@@ -4233,7 +4394,12 @@ mod doq_tests {
         // First query establishes DoQ connection and populates cache.
         assert_eq!(
             resolver
-                .lookup("fastrebind.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "fastrebind.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4242,7 +4408,12 @@ mod doq_tests {
         // Cached lookup hits cache (no extra stream).
         assert_eq!(
             resolver
-                .lookup("fastrebind.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "fastrebind.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4253,7 +4424,12 @@ mod doq_tests {
         resolver.on_network_changed();
         assert_eq!(
             resolver
-                .lookup("fastrebind.test", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+                .lookup(
+                    "fastrebind.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4284,7 +4460,12 @@ mod doq_tests {
             &mut Geodata::default(),
         )?;
         let ips = resolver
-            .lookup("example.com", false, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+            .lookup(
+                "example.com",
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
             .await?;
         assert!(!ips.is_empty(), "expected at least one IP from public DoQ");
         Ok(())
@@ -4301,7 +4482,14 @@ mod audit_fix_tests {
     }
 
     async fn look(resolver: &Resolver, name: &str) -> Result<Vec<IpAddr>> {
-        resolver.lookup(name, false, |_, _| Some(Default::default()), |_, _| Some(Default::default())).await
+        resolver
+            .lookup(
+                name,
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
+            .await
     }
 
     #[test]
@@ -4387,7 +4575,13 @@ mod audit_fix_tests {
         let resolver = compile(serde_json::json!({"servers": ["fakedns"], "hosts": {}}))?;
         assert!(look(&resolver, "fake.test").await.is_err());
         let ips = resolver
-            .lookup_with("fake.test", true, true, |_, _| Some(Default::default()), |_, _| Some(Default::default()))
+            .lookup_with(
+                "fake.test",
+                true,
+                true,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
             .await?;
         assert_eq!(ips.len(), 1);
         assert!(resolver.fakedns().unwrap().lookup(ips[0]).is_some());

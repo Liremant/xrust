@@ -1465,7 +1465,9 @@ mod tests {
 
         let (client_io, server_io) = tokio::io::duplex(32 * 1024);
         let total_bytes: usize = 4 * 1024 * 1024;
-        let payload: Vec<u8> = (0..total_bytes).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let payload: Vec<u8> = (0..total_bytes)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
         let expected = payload.clone();
 
         let server = tokio::spawn(async move {
@@ -1514,7 +1516,9 @@ mod tests {
                 Some("example.com")
             );
             assert_eq!(
-                req.headers().get("content-type").and_then(|v| v.to_str().ok()),
+                req.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
                 Some("application/grpc")
             );
             assert_eq!(
@@ -1522,7 +1526,9 @@ mod tests {
                 Some("trailers")
             );
             assert_eq!(
-                req.headers().get("user-agent").and_then(|v| v.to_str().ok()),
+                req.headers()
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok()),
                 Some("grpc-go/1.76.0")
             );
 

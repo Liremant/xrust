@@ -5707,7 +5707,10 @@ mod sockopt_null_tests {
     #[test]
     fn vless_inbound_rejects_vision_with_decryption() {
         let x25519 = crate::cli::generate_x25519(None, false).unwrap();
-        let decryption = format!("mlkem768x25519plus.native.600s.100-35-50.{}", x25519.private_key);
+        let decryption = format!(
+            "mlkem768x25519plus.native.600s.100-35-50.{}",
+            x25519.private_key
+        );
 
         let client_vision = serde_json::json!({
             "inbounds": [{
@@ -5797,10 +5800,7 @@ mod sockopt_null_tests {
             Err(err) => err,
         };
         let msg = format!("{err:#}");
-        assert!(
-            msg.contains("disableSystemRoot"),
-            "unexpected error: {msg}"
-        );
+        assert!(msg.contains("disableSystemRoot"), "unexpected error: {msg}");
     }
 
     #[tokio::test]
