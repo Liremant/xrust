@@ -266,7 +266,7 @@ def traffic_profiles(echo, tcp_port, stack, start, write_config, fetch, client, 
     mux["streamSettings"] = deepcopy(ws["streamSettings"])
     mux["streamSettings"]["tlsSettings"] = dict(client["outbounds"][0]["streamSettings"]["tlsSettings"],
                                                 alpn=["http/1.1"])
-    mux["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 16}
+    mux["settings"]["multiplex"] = {"maxInnerConns": 8, "xudpMaxInnerConns": 16}
     launch("ws-mux", 11111, mux)
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(fetch, 11111, url, upload=True) for _ in range(3)]

@@ -678,10 +678,10 @@ def main():
             start_xray_client(stack, stage, mux_port, {
                 "protocol": "vless",
                 "settings": {"address": "127.0.0.1", "port": WS_PORT,
-                             "id": mux_account, "encryption": "none"},
+                             "id": mux_account, "encryption": "none",
+                             "multiplex": {"maxInnerConns": 8, "xudpMaxInnerConns": 16,
+                                           "xudpProxyUDP443": "reject"}},
                 "streamSettings": {"network": "ws", "wsSettings": {"path": "/mux-test?ed=2048"}},
-                "mux": {"enabled": True, "concurrency": 8, "xudpConcurrency": 16,
-                        "xudpProxyUDP443": "reject"},
             })
             with ThreadPoolExecutor(max_workers=8) as requests:
                 futures = [

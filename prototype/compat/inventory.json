@@ -483,9 +483,9 @@
       "id": "mux-xudp",
       "status": "supported",
       "upstream": [
-        "common/mux",
+        "proxy/vless/multiplex",
         "common/xudp",
-        "infra/conf/xray.go"
+        "infra/conf/vless.go"
       ],
       "rust": [
         "src/mux.rs"
@@ -496,6 +496,10 @@
         "xray_mux_frame_tolerates_extra_metadata_like_go",
         "xudp_global_id_is_stable_per_source",
         "client_xudp_mux_relays_udp_with_server_mux"
+      ],
+      "local": [
+        "test_interop.py",
+        "test_online.py"
       ],
       "go_tests": [],
       "fixtures": []
@@ -571,7 +575,7 @@
       "upstream": [
         "infra/conf/transport_sockopt.go",
         "transport/internet/sockopt_linux.go",
-        "transport/internet/happy_eyeballs.go"
+        "transport/internet/dialer.go"
       ],
       "rust": [
         "src/config.rs",
@@ -616,7 +620,6 @@
       "upstream": [
         "infra/conf/policy.go",
         "app/policy",
-        "features/policy",
         "app/stats",
         "app/commander",
         "infra/conf/api.go",
@@ -708,9 +711,9 @@
       "status": "intentional-difference",
       "reason": "VLESS command 4: static accounts, gRPC and outbound reverse.tag; XRUST also retains legacy bridges/portals.",
       "upstream": [
-        "app/reverse",
-        "infra/conf/reverse.go",
-        "infra/conf/xray.go",
+        "proxy/vless/reverse",
+        "infra/conf/vless.go",
+        "proxy/vless/outbound",
         "proxy/vless/inbound"
       ],
       "rust": [
