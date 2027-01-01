@@ -604,6 +604,11 @@ pub fn socket_with_v6only(mut address: SocketAddr, v6only: bool) -> Result<std::
     // The kernel caps these at net.core.{r,w}mem_max.
     let _ = socket.set_recv_buffer_size(8 << 20);
     let _ = socket.set_send_buffer_size(8 << 20);
+    // Probe and enable Linux UDP GSO when supported (quinn-udp manages GRO).
+    let _ = crate::udp_offload::configure_udp_socket(
+        &socket,
+        &crate::udp_offload::UdpOffloadConfig::gso_only(),
+    );
     socket.bind(&address.into())?;
     Ok(socket.into())
 }
