@@ -147,6 +147,7 @@ impl Lint {
             "shadowquic" => {
                 self.model::<crate::shadowquic::ShadowQuicInboundConfig>(settings, &path)
             }
+            "masque" => self.model::<crate::masque::MasqueInboundConfig>(settings, &path),
             "vless" => {
                 self.model::<VlessInbound>(v, base);
                 self.0.remove(&format!("{base}.smux"));
@@ -350,6 +351,7 @@ impl Lint {
             "naive" => self.model::<crate::naive::NaiveOutboundConfig>(s, &p),
             "mieru" => self.model::<crate::mieru::MieruOutboundConfig>(s, &p),
             "shadowquic" => self.model::<crate::shadowquic::ShadowQuicOutboundConfig>(s, &p),
+            "masque" => self.model::<crate::masque::MasqueOutboundConfig>(s, &p),
             _ => (),
         }
     }

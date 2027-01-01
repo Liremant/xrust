@@ -176,6 +176,7 @@ pub enum Egress {
     WireGuard(crate::wireguard::Outbound),
     AnyTls(AnyTlsProxy),
     Tuic(crate::tuic::TuicOutbound),
+    Masque(crate::masque::MasqueOutbound),
     ShadowTls(crate::shadowtls::ShadowTlsOutbound),
     Naive(crate::naive::NaiveOutbound),
     Mieru(crate::mieru::MieruOutbound),
@@ -202,6 +203,7 @@ impl Egress {
             Self::WireGuard(wg) => wg.reset_connections(),
             Self::AnyTls(anytls) => anytls.reset_connections(),
             Self::Tuic(tuic) => tuic.reset_connections(),
+            Self::Masque(masque) => masque.reset_connections(),
             Self::ShadowQuic(sq) => sq.reset_connections(),
             Self::ShadowTls(_) | Self::Naive(_) | Self::Mieru(_) => {}
             Self::ReversePortal(portal) => portal.reset_connections(),
@@ -230,6 +232,7 @@ impl Egress {
             Self::WireGuard(wg) => wg.rebind(),
             Self::AnyTls(anytls) => anytls.reset_connections(),
             Self::Tuic(tuic) => tuic.on_network_changed(),
+            Self::Masque(masque) => masque.on_network_changed(),
             Self::ShadowQuic(sq) => sq.on_network_changed(),
             Self::ShadowTls(_) | Self::Naive(_) | Self::Mieru(_) => {}
             Self::ReversePortal(portal) => portal.reset_connections(),
@@ -259,6 +262,7 @@ impl Egress {
             Self::WireGuard(_) => "xray.proxy.wireguard.DeviceConfig",
             Self::AnyTls(_) => "xray.proxy.anytls.ClientConfig",
             Self::Tuic(_) => "xray.proxy.tuic.ClientConfig",
+            Self::Masque(_) => "xray.proxy.masque.ClientConfig",
             Self::ShadowTls(_) => "xray.proxy.shadowtls.ClientConfig",
             Self::Naive(_) => "xray.proxy.naive.ClientConfig",
             Self::Mieru(_) => "xray.proxy.mieru.ClientConfig",
@@ -439,6 +443,11 @@ impl Egress {
                 let config: crate::tuic::TuicOutboundConfig =
                     serde_json::from_value(settings).context("invalid tuic outbound settings")?;
                 Self::Tuic(crate::tuic::TuicOutbound::new(config)?)
+            }
+            "masque" => {
+                let config: crate::masque::MasqueOutboundConfig =
+                    serde_json::from_value(settings).context("invalid masque outbound settings")?;
+                Self::Masque(crate::masque::MasqueOutbound::new(config)?)
             }
             "shadowtls" => {
                 let config: crate::shadowtls::ShadowTlsOutboundConfig =

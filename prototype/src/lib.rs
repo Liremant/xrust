@@ -42,6 +42,7 @@ mod hysteria_out;
 mod inbound_pipeline;
 pub mod io_uring_copy;
 mod log;
+pub mod masque;
 mod masquerade;
 pub mod metrics;
 pub mod mieru;
@@ -676,6 +677,10 @@ pub async fn run_cli() -> Result<()> {
         for handle in handles {
             services.spawn(async move { handle.await? });
         }
+    }
+    for inbound in std::mem::take(&mut config.masque) {
+        let traffic = config.state.stats.clone();
+        services.spawn(async move { inbound.serve(traffic).await });
     }
     for inbound in std::mem::take(&mut config.shadowquic) {
         let inbound = Arc::new(inbound);

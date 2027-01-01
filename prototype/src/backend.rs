@@ -427,6 +427,9 @@ pub async fn dial_with_source(
         Egress::WireGuard(wg) => Box::new(wg.open_tcp(router, target).await?),
         Egress::AnyTls(proxy) => proxy.connect(target).await?,
         Egress::Tuic(proxy) => Box::new(proxy.tcp(router, target).await?),
+        Egress::Masque(_proxy) => {
+            anyhow::bail!("masque outbound relays UDP (CONNECT-UDP) and IP (CONNECT-IP) packets")
+        }
         Egress::ShadowQuic(proxy) => Box::new(proxy.tcp(router, target).await?),
         Egress::ShadowTls(proxy) => Box::new(proxy.connect().await?),
         Egress::Mieru(proxy) => {

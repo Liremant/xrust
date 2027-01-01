@@ -325,6 +325,7 @@ pub struct Config {
     pub naive: Vec<crate::naive::NaiveInboundConfig>,
     pub mieru: Vec<crate::mieru::MieruInboundConfig>,
     pub shadowquic: Vec<crate::shadowquic::ShadowQuicInbound>,
+    pub masque: Vec<crate::masque::MasqueInbound>,
     /// Client side: local proxies for applications on this host.
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
@@ -2927,6 +2928,7 @@ pub(crate) fn parse_reload_parts_allowing(
     let mut naive = Vec::new();
     let mut mieru = Vec::new();
     let mut shadowquic = Vec::new();
+    let mut masque = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
@@ -2991,6 +2993,9 @@ pub(crate) fn parse_reload_parts_allowing(
             }
             Some("shadowquic") => {
                 shadowquic.push(parse_shadowquic_inbound(value)?);
+            }
+            Some("masque") => {
+                masque.push(parse_masque_inbound(value)?);
             }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
@@ -3406,6 +3411,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut naive = Vec::new();
     let mut mieru = Vec::new();
     let mut shadowquic = Vec::new();
+    let mut masque = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
@@ -3514,6 +3520,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             }
             Some("shadowquic") => {
                 shadowquic.push(parse_shadowquic_inbound(value)?);
+            }
+            Some("masque") => {
+                masque.push(parse_masque_inbound(value)?);
             }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
@@ -3675,6 +3684,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         config.naive = naive;
         config.mieru = mieru;
         config.shadowquic = shadowquic;
+        config.masque = masque;
         config.metrics_listen = metrics_listen;
         if let Some(state) = Arc::get_mut(&mut config.state)
             && let Some(stats) = Arc::get_mut(&mut state.stats)
@@ -4506,6 +4516,15 @@ fn parse_shadowquic_inbound(
     crate::shadowquic::ShadowQuicInbound::new(cfg)
 }
 
+fn parse_masque_inbound(value: serde_json::Value) -> Result<crate::masque::MasqueInbound> {
+    let cfg: crate::masque::MasqueInboundConfig = if let Some(settings) = value.get("settings") {
+        serde_json::from_value(settings.clone()).context("invalid masque inbound settings")?
+    } else {
+        serde_json::from_value(value).context("invalid masque inbound configuration")?
+    };
+    crate::masque::MasqueInbound::new(cfg)
+}
+
 fn assemble(
     inbounds: Vec<Inbound>,
     shadowsocks: Vec<crate::shadowsocks::Inbound>,
@@ -4569,6 +4588,7 @@ fn assemble(
         naive: Vec::new(),
         mieru: Vec::new(),
         shadowquic: Vec::new(),
+        masque: Vec::new(),
         local: Vec::new(),
         dokodemo: Vec::new(),
         tun: Vec::new(),
