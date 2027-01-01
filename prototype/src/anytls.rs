@@ -21,10 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::digest::{SHA256, digest};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -54,6 +54,12 @@ const WRITER_CHANNEL_CAP: usize = 256;
 
 /// Channel capacity for newly accepted inbound streams.
 const ACCEPT_CHANNEL_CAP: usize = 128;
+
+/// Target batch buffer capacity for the session writer task.
+const WRITER_BATCH_CAP: usize = 64 * 1024;
+
+/// Buffered reader & reusable payload slab capacity for the session reader task.
+const READER_BUF_CAP: usize = 64 * 1024;
 
 // Command byte values.
 pub const CMD_WASTE: u8 = 0;
@@ -417,6 +423,17 @@ impl PaddingScheme {
     }
 }
 
+/// Appends a zero-filled `CMD_WASTE` frame directly into `out` without
+/// intermediate `Bytes` or `Vec` allocations.
+fn encode_waste_into(waste_payload_len: usize, out: &mut Vec<u8>) {
+    let len = waste_payload_len.min(MAX_FRAME_PAYLOAD);
+    out.reserve(FRAME_HEADER_LEN + len);
+    out.push(CMD_WASTE);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.resize(out.len() + len, 0u8);
+}
+
 /// Applies padding actions to an outgoing raw frame buffer, returning a sequence
 /// of `(is_waste, bytes)` chunks to write to the underlying TLS stream.
 ///
@@ -424,7 +441,7 @@ impl PaddingScheme {
 /// - Waste chunks (`is_waste == true`) contain `CMD_WASTE` frames whose total
 ///   wire length fills the remaining target size for that segment.
 pub fn apply_padding(data: &[u8], actions: &[PaddingAction]) -> Vec<(bool, Vec<u8>)> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(actions.len() + 1);
     let mut offset = 0usize;
 
     for &action in actions {
@@ -450,12 +467,14 @@ pub fn apply_padding(data: &[u8], actions: &[PaddingAction]) -> Vec<(bool, Vec<u
                     if pad_needed >= FRAME_HEADER_LEN {
                         let waste_payload_len =
                             (pad_needed - FRAME_HEADER_LEN).min(MAX_FRAME_PAYLOAD);
-                        let waste_frame = Frame::waste(waste_payload_len);
-                        out.push((true, waste_frame.encode()));
+                        let mut waste = Vec::with_capacity(FRAME_HEADER_LEN + waste_payload_len);
+                        encode_waste_into(waste_payload_len, &mut waste);
+                        out.push((true, waste));
                     } else if pad_needed > 0 {
                         // Minimum CMD_WASTE frame is 7 bytes; emit a zero-payload waste frame.
-                        let waste_frame = Frame::waste(0);
-                        out.push((true, waste_frame.encode()));
+                        let mut waste = Vec::with_capacity(FRAME_HEADER_LEN);
+                        encode_waste_into(0, &mut waste);
+                        out.push((true, waste));
                     }
                 }
             }
@@ -467,6 +486,62 @@ pub fn apply_padding(data: &[u8], actions: &[PaddingAction]) -> Vec<(bool, Vec<u
     }
 
     out
+}
+
+/// Applies padding rules directly to `writer` using slices of `data` and a
+/// reusable `waste_scratch` buffer, preserving exact AnyTLS record boundaries
+/// without per-chunk heap allocations.
+async fn write_padded_data<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    elements: &[PaddingElement],
+    rng: &mut FastRng,
+    waste_scratch: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut offset = 0usize;
+
+    for &el in elements {
+        match el {
+            PaddingElement::CheckMark => {
+                if offset >= data.len() {
+                    break;
+                }
+            }
+            PaddingElement::Range(lo, hi) => {
+                let target = rng.range_inclusive(lo, hi);
+                let remaining = data.len().saturating_sub(offset);
+                if remaining >= target {
+                    if target > 0 {
+                        writer.write_all(&data[offset..offset + target]).await?;
+                        offset += target;
+                    }
+                } else {
+                    if remaining > 0 {
+                        writer.write_all(&data[offset..]).await?;
+                        offset = data.len();
+                    }
+                    let pad_needed = target - remaining;
+                    if pad_needed >= FRAME_HEADER_LEN {
+                        let waste_payload_len =
+                            (pad_needed - FRAME_HEADER_LEN).min(MAX_FRAME_PAYLOAD);
+                        waste_scratch.clear();
+                        encode_waste_into(waste_payload_len, waste_scratch);
+                        writer.write_all(waste_scratch).await?;
+                    } else if pad_needed > 0 {
+                        waste_scratch.clear();
+                        encode_waste_into(0, waste_scratch);
+                        writer.write_all(waste_scratch).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    if offset < data.len() {
+        writer.write_all(&data[offset..]).await?;
+    }
+
+    Ok(())
 }
 
 /// Lightweight deterministic/seeded SplitMix64 PRNG for padding size selection.
@@ -637,15 +712,22 @@ impl Frame {
         Self::new(FrameCommand::Heartbeat, 0, Bytes::new())
     }
 
+    /// Appends the encoded wire bytes of this frame into `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let len = self.payload.len().min(MAX_FRAME_PAYLOAD);
+        out.reserve(FRAME_HEADER_LEN + len);
+        out.push(self.cmd.as_u8());
+        out.extend_from_slice(&self.stream_id.to_be_bytes());
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.extend_from_slice(&self.payload[..len]);
+    }
+
     /// Encodes the frame into wire bytes.
     pub fn encode(&self) -> Vec<u8> {
         let len = self.payload.len().min(MAX_FRAME_PAYLOAD);
-        let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + len);
-        buf.put_u8(self.cmd.as_u8());
-        buf.put_u32(self.stream_id);
-        buf.put_u16(len as u16);
-        buf.put_slice(&self.payload[..len]);
-        buf.to_vec()
+        let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + len);
+        self.encode_into(&mut buf);
+        buf
     }
 
     /// Writes the frame directly to an async writer.
@@ -655,42 +737,67 @@ impl Frame {
             "AnyTLS frame payload exceeds u16::MAX ({})",
             self.payload.len()
         );
-        let mut header = [0u8; FRAME_HEADER_LEN];
-        header[0] = self.cmd.as_u8();
-        header[1..5].copy_from_slice(&self.stream_id.to_be_bytes());
-        header[5..7].copy_from_slice(&(self.payload.len() as u16).to_be_bytes());
-        writer.write_all(&header).await?;
-        if !self.payload.is_empty() {
-            writer.write_all(&self.payload).await?;
+        if self.payload.is_empty() {
+            let mut header = [0u8; FRAME_HEADER_LEN];
+            header[0] = self.cmd.as_u8();
+            header[1..5].copy_from_slice(&self.stream_id.to_be_bytes());
+            writer.write_all(&header).await?;
+        } else {
+            let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + self.payload.len());
+            self.encode_into(&mut buf);
+            writer.write_all(&buf).await?;
         }
         Ok(())
     }
 
-    /// Reads a single frame from an async reader.
+    /// Reads a single frame from an async reader into a reusable `BytesMut` slab.
     /// Returns `Ok(None)` on clean EOF at a frame boundary.
-    pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Self>> {
+    async fn read_from_with_buf<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        payload_pool: &mut BytesMut,
+        slab_min: usize,
+    ) -> Result<Option<Self>> {
         let mut header = [0u8; FRAME_HEADER_LEN];
-        match reader.read_exact(&mut header[..1]).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let mut read_so_far = 0usize;
+        while read_so_far < FRAME_HEADER_LEN {
+            let n = reader.read(&mut header[read_so_far..]).await?;
+            if n == 0 {
+                if read_so_far == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated AnyTLS frame header",
+                )
+                .into());
+            }
+            read_so_far += n;
         }
-        reader
-            .read_exact(&mut header[1..])
-            .await
-            .context("read AnyTLS frame header")?;
 
         let cmd = FrameCommand::from_u8(header[0])?;
         let stream_id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
         let len = u16::from_be_bytes([header[5], header[6]]) as usize;
 
         let payload = if len > 0 {
-            let mut buf = vec![0u8; len];
-            reader
-                .read_exact(&mut buf)
-                .await
-                .context("read AnyTLS frame payload")?;
-            Bytes::from(buf)
+            payload_pool.clear();
+            if payload_pool.capacity() < len {
+                payload_pool.reserve(len.max(slab_min));
+            }
+            let mut limited = (&mut *reader).take(len as u64);
+            while limited.limit() > 0 {
+                let n = limited
+                    .read_buf(payload_pool)
+                    .await
+                    .context("read AnyTLS frame payload")?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated AnyTLS frame payload",
+                    )
+                    .into());
+                }
+            }
+            payload_pool.split_to(len).freeze()
         } else {
             Bytes::new()
         };
@@ -700,6 +807,13 @@ impl Frame {
             stream_id,
             payload,
         }))
+    }
+
+    /// Reads a single frame from an async reader.
+    /// Returns `Ok(None)` on clean EOF at a frame boundary.
+    pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Self>> {
+        let mut buf = BytesMut::new();
+        Self::read_from_with_buf(reader, &mut buf, 0).await
     }
 }
 
@@ -806,12 +920,86 @@ pub fn decode_socks_addr(buf: &[u8]) -> Result<(Target, usize)> {
 // Multiplexed stream (AsyncRead + AsyncWrite)
 // ---------------------------------------------------------------------------
 
+type ReserveFuture<T> = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::OwnedPermit<T>, mpsc::error::SendError<()>>>
+            + Send
+            + 'static,
+    >,
+>;
+
+enum WritePermit<'a, T> {
+    Borrowed(mpsc::Permit<'a, T>),
+    Owned(mpsc::OwnedPermit<T>),
+}
+
+impl<T> WritePermit<'_, T> {
+    #[inline]
+    fn send(self, value: T) {
+        match self {
+            Self::Borrowed(permit) => permit.send(value),
+            Self::Owned(permit) => {
+                let _ = permit.send(value);
+            }
+        }
+    }
+}
+
+/// Async backpressure-aware channel writer with zero-allocation fast path
+/// (`try_reserve`) and waker-registered `reserve_owned` slow path.
+struct ChannelWriter<T> {
+    tx: mpsc::Sender<T>,
+    reserve: Option<ReserveFuture<T>>,
+}
+
+impl<T: Send + 'static> ChannelWriter<T> {
+    fn new(tx: mpsc::Sender<T>) -> Self {
+        Self { tx, reserve: None }
+    }
+
+    fn poll_reserve(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<WritePermit<'_, T>, ()>> {
+        if let Some(mut fut) = self.reserve.take() {
+            return match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    self.reserve = Some(fut);
+                    Poll::Pending
+                }
+                Poll::Ready(Ok(permit)) => Poll::Ready(Ok(WritePermit::Owned(permit))),
+                Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+            };
+        }
+        match self.tx.try_reserve() {
+            Ok(permit) => Poll::Ready(Ok(WritePermit::Borrowed(permit))),
+            Err(mpsc::error::TrySendError::Closed(())) => Poll::Ready(Err(())),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                let mut fut: ReserveFuture<T> = Box::pin(self.tx.clone().reserve_owned());
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        self.reserve = Some(fut);
+                        Poll::Pending
+                    }
+                    Poll::Ready(Ok(permit)) => Poll::Ready(Ok(WritePermit::Owned(permit))),
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+                }
+            }
+        }
+    }
+
+    fn clear_reserve(&mut self) {
+        self.reserve = None;
+    }
+
+    fn try_send(&self, value: T) -> Result<(), mpsc::error::TrySendError<T>> {
+        self.tx.try_send(value)
+    }
+}
+
 /// A single multiplexed stream inside an `AnyTlsSession`.
 pub struct AnyTlsStream {
     stream_id: u32,
     read_rx: mpsc::Receiver<Bytes>,
     read_buf: Bytes,
-    write_tx: mpsc::Sender<Frame>,
+    write_tx: ChannelWriter<Frame>,
     closed: bool,
 }
 
@@ -854,10 +1042,11 @@ impl AsyncRead for AnyTlsStream {
 impl AsyncWrite for AnyTlsStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
+        cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.closed {
+        let this = self.get_mut();
+        if this.closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "AnyTLS stream is closed",
@@ -866,37 +1055,50 @@ impl AsyncWrite for AnyTlsStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let n = buf.len().min(DEFAULT_CHUNK_SIZE);
-        let frame = Frame::psh(self.stream_id, Bytes::copy_from_slice(&buf[..n]));
-        match self.write_tx.try_send(frame) {
-            Ok(()) => Poll::Ready(Ok(n)),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Yield to let the writer task drain the channel.
-                _cx.waker().wake_by_ref();
-                Poll::Pending
+        let permit = match this.write_tx.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(permit)) => permit,
+            Poll::Ready(Err(())) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "AnyTLS session closed",
+                )));
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "AnyTLS session closed",
-            ))),
-        }
+        };
+        let n = buf.len().min(DEFAULT_CHUNK_SIZE);
+        let frame = Frame::psh(this.stream_id, Bytes::copy_from_slice(&buf[..n]));
+        permit.send(frame);
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().write_tx.clear_reserve();
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        if !self.closed {
-            self.closed = true;
-            let _ = self.write_tx.try_send(Frame::fin(self.stream_id));
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.closed {
+            return Poll::Ready(Ok(()));
         }
-        Poll::Ready(Ok(()))
+        match this.write_tx.poll_reserve(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(permit)) => {
+                this.closed = true;
+                permit.send(Frame::fin(this.stream_id));
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(())) => {
+                this.closed = true;
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 }
 
 impl Drop for AnyTlsStream {
     fn drop(&mut self) {
+        self.write_tx.clear_reserve();
         if !self.closed {
             self.closed = true;
             let _ = self.write_tx.try_send(Frame::fin(self.stream_id));
@@ -991,7 +1193,7 @@ impl AnyTlsSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut reader, mut writer) = tokio::io::split(transport);
+        let (reader, mut writer) = tokio::io::split(transport);
         let (write_tx, mut write_rx) = mpsc::channel::<Frame>(WRITER_CHANNEL_CAP);
         let shared = Arc::new(SessionShared::new(padding));
 
@@ -1000,55 +1202,76 @@ impl AnyTlsSession {
             None => (None, None),
         };
 
-        // Writer task: serializes outgoing frames with padding for initial packets.
+        // Writer task: serializes outgoing frames with padding for initial packets
+        // and batches subsequent drained frames into a single write_all call.
         let writer_shared = shared.clone();
         tokio::spawn(async move {
             let mut pkt_index: usize = 0;
             let mut padding_done = false;
             let mut rng = FastRng::from_entropy();
+            let mut batch = Vec::with_capacity(WRITER_BATCH_CAP);
+            let mut waste_scratch = Vec::new();
             while let Some(first_frame) = write_rx.recv().await {
+                batch.clear();
                 let mut frame = first_frame;
                 let mut write_failed = false;
+                writer_shared.touch();
                 loop {
-                    writer_shared.touch();
-                    let res = if padding_done {
-                        frame.write_to(&mut writer).await
+                    if frame.payload.len() > MAX_FRAME_PAYLOAD {
+                        write_failed = true;
+                        break;
+                    }
+                    if padding_done {
+                        frame.encode_into(&mut batch);
                     } else {
                         let scheme = writer_shared.padding.read().unwrap().clone();
                         if pkt_index >= scheme.stop {
                             padding_done = true;
-                            frame.write_to(&mut writer).await
-                        } else if let Some(actions) = scheme.generate_actions(pkt_index, &mut rng) {
+                            frame.encode_into(&mut batch);
+                        } else {
+                            let cur_idx = pkt_index;
                             pkt_index += 1;
                             if pkt_index >= scheme.stop {
                                 padding_done = true;
                             }
-                            let raw = frame.encode();
-                            let chunks = apply_padding(&raw, &actions);
-                            let mut write_res: Result<()> = Ok(());
-                            for (_, chunk) in chunks {
-                                if let Err(e) = writer.write_all(&chunk).await {
-                                    write_res = Err(e.into());
+                            if let Some(elements) = scheme.rules.get(&cur_idx) {
+                                if !batch.is_empty() {
+                                    if writer.write_all(&batch).await.is_err() {
+                                        write_failed = true;
+                                        break;
+                                    }
+                                    batch.clear();
+                                }
+                                frame.encode_into(&mut batch);
+                                if write_padded_data(
+                                    &mut writer,
+                                    &batch,
+                                    elements,
+                                    &mut rng,
+                                    &mut waste_scratch,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    write_failed = true;
                                     break;
                                 }
+                                batch.clear();
+                            } else {
+                                frame.encode_into(&mut batch);
                             }
-                            write_res
-                        } else {
-                            pkt_index += 1;
-                            if pkt_index >= scheme.stop {
-                                padding_done = true;
-                            }
-                            frame.write_to(&mut writer).await
                         }
-                    };
-                    if res.is_err() {
-                        write_failed = true;
+                    }
+                    if batch.len() >= WRITER_BATCH_CAP {
                         break;
                     }
                     match write_rx.try_recv() {
                         Ok(next_frame) => frame = next_frame,
                         Err(_) => break,
                     }
+                }
+                if !write_failed && !batch.is_empty() && writer.write_all(&batch).await.is_err() {
+                    write_failed = true;
                 }
                 if write_failed || writer.flush().await.is_err() {
                     break;
@@ -1064,12 +1287,20 @@ impl AnyTlsSession {
         let reader_shared = shared.clone();
         let reader_write_tx = write_tx.downgrade();
         tokio::spawn(async move {
+            let mut reader = BufReader::with_capacity(READER_BUF_CAP, reader);
+            let mut payload_pool = BytesMut::with_capacity(READER_BUF_CAP);
+            let mut last_stream: Option<(u32, mpsc::Sender<Bytes>)> = None;
             loop {
-                let frame = match Frame::read_from(&mut reader).await {
-                    Ok(Some(f)) => f,
-                    Ok(None) | Err(_) => break,
-                };
-                reader_shared.touch();
+                let frame =
+                    match Frame::read_from_with_buf(&mut reader, &mut payload_pool, READER_BUF_CAP)
+                        .await
+                    {
+                        Ok(Some(f)) => f,
+                        Ok(None) | Err(_) => break,
+                    };
+                if reader.buffer().len() < FRAME_HEADER_LEN {
+                    reader_shared.touch();
+                }
 
                 match frame.cmd {
                     FrameCommand::Waste => {
@@ -1088,6 +1319,12 @@ impl AnyTlsSession {
                                 if consumed < frame.payload.len() {
                                     let _ = tx.try_send(frame.payload.slice(consumed..));
                                 }
+                                if last_stream
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| *id == frame.stream_id)
+                                {
+                                    last_stream = None;
+                                }
                                 reader_shared
                                     .streams
                                     .lock()
@@ -1098,7 +1335,7 @@ impl AnyTlsSession {
                                     stream_id: frame.stream_id,
                                     read_rx: rx,
                                     read_buf: Bytes::new(),
-                                    write_tx: strong_tx.clone(),
+                                    write_tx: ChannelWriter::new(strong_tx.clone()),
                                     closed: false,
                                 };
 
@@ -1139,23 +1376,49 @@ impl AnyTlsSession {
                         }
                     }
                     FrameCommand::Psh => {
-                        let tx = reader_shared
-                            .streams
-                            .lock()
-                            .unwrap()
-                            .get(&frame.stream_id)
-                            .cloned();
-                        if let Some(tx) = tx {
-                            if tx.send(frame.payload).await.is_err() {
+                        let cached_hit = last_stream
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == frame.stream_id);
+                        if cached_hit {
+                            let send_err = {
+                                let (_, tx) = last_stream.as_ref().unwrap();
+                                tx.send(frame.payload).await.is_err()
+                            };
+                            if send_err {
+                                last_stream = None;
                                 reader_shared
                                     .streams
                                     .lock()
                                     .unwrap()
                                     .remove(&frame.stream_id);
                             }
+                        } else {
+                            let tx = reader_shared
+                                .streams
+                                .lock()
+                                .unwrap()
+                                .get(&frame.stream_id)
+                                .cloned();
+                            if let Some(tx) = tx {
+                                if tx.send(frame.payload).await.is_err() {
+                                    reader_shared
+                                        .streams
+                                        .lock()
+                                        .unwrap()
+                                        .remove(&frame.stream_id);
+                                } else {
+                                    last_stream = Some((frame.stream_id, tx));
+                                }
+                            }
                         }
                     }
                     FrameCommand::Fin => {
+                        if last_stream
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == frame.stream_id)
+                        {
+                            last_stream = None;
+                        }
                         reader_shared
                             .streams
                             .lock()
@@ -1213,6 +1476,7 @@ impl AnyTlsSession {
                     }
                 }
             }
+            drop(last_stream);
             reader_shared.mark_closed();
         });
 
@@ -1295,7 +1559,7 @@ impl AnyTlsSession {
             stream_id,
             read_rx: rx,
             read_buf: Bytes::new(),
-            write_tx: self.write_tx.clone(),
+            write_tx: ChannelWriter::new(self.write_tx.clone()),
             closed: false,
         })
     }
@@ -1699,6 +1963,66 @@ mod tests {
         s2.read_to_end(&mut out2).await.unwrap();
         assert_eq!(out2, b"9090:ping-2");
 
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bulk_transfer_backpressure_and_encode_into() {
+        fn assert_send_unpin<T: Send + Unpin + 'static>() {}
+        assert_send_unpin::<AnyTlsStream>();
+
+        let frame = Frame::psh(7, b"batch-test".as_slice());
+        let mut encoded = Vec::new();
+        frame.encode_into(&mut encoded);
+        assert_eq!(encoded, frame.encode());
+
+        // Small duplex buffer forces writer channel backpressure (slow-path reserve_owned).
+        let (client_io, server_io) = tokio::io::duplex(8 * 1024);
+        let inbound = AnyTlsInbound::new(AnyTlsInboundConfig {
+            listen: None,
+            port: 0,
+            users: vec![AnyTlsUser {
+                name: "bulk".into(),
+                password: "bulk-password".into(),
+            }],
+            padding_scheme: vec!["stop=2".into(), "0=30-30".into(), "1=64-128".into()],
+        })
+        .unwrap();
+
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (_user, session) = inbound.accept(server_io).await.unwrap();
+            let mut accept_rx = session.take_accept_rx().unwrap();
+            let (_target, mut stream) = accept_rx.recv().await.unwrap();
+            let mut received = Vec::with_capacity(expected.len());
+            stream.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+        });
+
+        let pool = AnyTlsClientPool::new(AnyTlsOutboundConfig {
+            server: "127.0.0.1".into(),
+            port: 443,
+            password: "bulk-password".into(),
+            idle_session_check_interval: 30,
+            idle_session_timeout: 30,
+            min_idle_session: 1,
+        });
+        let mut client_io_opt = Some(client_io);
+        let target = Target {
+            host: Host::Name("bulk.example.com".into()),
+            port: 443,
+        };
+        let mut stream = pool
+            .open_stream(&target, || {
+                let io = client_io_opt.take().unwrap();
+                async move { Ok(io) }
+            })
+            .await
+            .unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.shutdown().await.unwrap();
         server_task.await.unwrap();
     }
 }
