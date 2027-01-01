@@ -60,6 +60,29 @@ impl ReloadableTlsAcceptor {
         })
     }
 
+    /// Creates a reloadable holder backed by file paths on disk, falling back to
+    /// `fallback_config` if the initial load fails (e.g. when ACME issuance
+    /// failed on startup and will be retried in the background).
+    pub fn from_file_paths_or_fallback<F>(
+        paths: Vec<PathBuf>,
+        builder: F,
+        fallback_config: Arc<ServerConfig>,
+    ) -> Self
+    where
+        F: Fn() -> Result<Arc<ServerConfig>> + Send + Sync + 'static,
+    {
+        let initial_mtimes = paths.iter().map(|p| file_mtime(p)).collect();
+        let initial_config = builder().unwrap_or(fallback_config);
+        Self {
+            current: RwLock::new(initial_config),
+            reloader: Some(FileReloader {
+                paths,
+                builder: Arc::new(builder),
+                last_mtimes: Mutex::new(initial_mtimes),
+            }),
+        }
+    }
+
     /// Returns the currently active `ServerConfig` for a new TLS handshake.
     pub fn current(&self) -> Arc<ServerConfig> {
         self.current
