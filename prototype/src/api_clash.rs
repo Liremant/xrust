@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
@@ -42,7 +42,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::metrics::MetricsRegistry;
+use crate::metrics::{MetricsRegistry, resident_memory_bytes};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -226,11 +226,7 @@ impl ProxyNode {
         }
     }
 
-    pub fn selector(
-        name: impl Into<String>,
-        all: Vec<String>,
-        now: impl Into<String>,
-    ) -> Self {
+    pub fn selector(name: impl Into<String>, all: Vec<String>, now: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             kind: "Selector".to_owned(),
@@ -304,6 +300,7 @@ pub struct ClashApiState {
     upload_total: AtomicU64,
     download_total: AtomicU64,
     log_tx: broadcast::Sender<LogEntry>,
+    fakeip_flush_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for ClashApiState {
@@ -316,8 +313,14 @@ impl ClashApiState {
     pub fn new(metrics: Option<Arc<MetricsRegistry>>) -> Self {
         let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
         let mut proxies = BTreeMap::new();
-        proxies.insert("DIRECT".to_owned(), ProxyNode::outbound("DIRECT", "Direct", true));
-        proxies.insert("REJECT".to_owned(), ProxyNode::outbound("REJECT", "Reject", true));
+        proxies.insert(
+            "DIRECT".to_owned(),
+            ProxyNode::outbound("DIRECT", "Direct", true),
+        );
+        proxies.insert(
+            "REJECT".to_owned(),
+            ProxyNode::outbound("REJECT", "Reject", true),
+        );
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             runtime_config: RwLock::new(ClashRuntimeConfig::default()),
@@ -328,6 +331,27 @@ impl ClashApiState {
             upload_total: AtomicU64::new(0),
             download_total: AtomicU64::new(0),
             log_tx,
+            fakeip_flush_hook: RwLock::new(None),
+        }
+    }
+
+    /// Registers an optional callback invoked by `POST /cache/fakeip/flush`.
+    pub fn set_fakeip_flush_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .fakeip_flush_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Flushes the FakeDNS cache if a flush hook has been registered.
+    pub fn flush_fakeip_cache(&self) {
+        let hook = self
+            .fakeip_flush_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = hook {
+            f();
         }
     }
 
@@ -463,7 +487,8 @@ impl ClashApiState {
     pub fn traffic_totals(&self) -> (u64, u64) {
         let up = self.upload_total.load(Ordering::Relaxed);
         let down = self.download_total.load(Ordering::Relaxed);
-        if up == 0 && down == 0
+        if up == 0
+            && down == 0
             && let Some(metrics) = &self.metrics
         {
             // MetricsRegistry exposes combined total_bytes(); split evenly only if
@@ -506,7 +531,10 @@ pub async fn serve_listener(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
-    crate::log::info("app/clash-api", &format!("Clash REST/WS API listening on {addr}"));
+    crate::log::info(
+        "app/clash-api",
+        &format!("Clash REST/WS API listening on {addr}"),
+    );
 
     let config = Arc::new(config);
     loop {
@@ -645,6 +673,14 @@ async fn handle_request(
             let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
             json_response(StatusCode::OK, &serde_json::json!({ "proxies": *proxies }))
         }
+        (Method::GET, p)
+            if p.starts_with("/proxies/")
+                && p.ends_with("/delay")
+                && p.len() > "/proxies/".len() + "/delay".len() =>
+        {
+            let name = decode_segment(&p["/proxies/".len()..p.len() - "/delay".len()]);
+            handle_proxy_delay(state, &name, &query).await
+        }
         (Method::GET, p) if p.starts_with("/proxies/") => {
             let name = decode_segment(&p["/proxies/".len()..]);
             let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
@@ -656,6 +692,23 @@ async fn handle_request(
         (Method::PUT, p) if p.starts_with("/proxies/") => {
             let name = decode_segment(&p["/proxies/".len()..]);
             handle_select_proxy(req, state, &name).await
+        }
+        (Method::GET, "/group") => handle_get_groups(state),
+        (Method::GET, p) if p.starts_with("/group/") => {
+            let name = decode_segment(&p["/group/".len()..]);
+            handle_get_group(state, &name)
+        }
+        (Method::GET, "/providers/proxies") => {
+            json_response(StatusCode::OK, &serde_json::json!({ "providers": {} }))
+        }
+        (Method::GET, "/providers/rules") => {
+            json_response(StatusCode::OK, &serde_json::json!({ "providers": {} }))
+        }
+        (Method::GET, "/dns/query") => handle_dns_query(&query).await,
+        (Method::GET, "/memory") => handle_memory(req),
+        (Method::POST, "/cache/fakeip/flush") => {
+            state.flush_fakeip_cache();
+            empty_response(StatusCode::NO_CONTENT)
         }
         (Method::GET, "/rules") => {
             let rules = state.rules.read().unwrap_or_else(|e| e.into_inner());
@@ -683,10 +736,7 @@ async fn handle_request(
     resp
 }
 
-async fn handle_patch_configs(
-    req: Request<Incoming>,
-    state: &ClashApiState,
-) -> Response<ApiBody> {
+async fn handle_patch_configs(req: Request<Incoming>, state: &ClashApiState) -> Response<ApiBody> {
     let body = match read_body(req.into_body()).await {
         Ok(b) => b,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
@@ -757,6 +807,215 @@ async fn handle_select_proxy(
     }
     group.now = Some(payload.name);
     empty_response(StatusCode::NO_CONTENT)
+}
+
+fn is_proxy_group(node: &ProxyNode) -> bool {
+    !node.all.is_empty()
+        || matches!(
+            node.kind.as_str(),
+            "Selector" | "URLTest" | "Fallback" | "LoadBalance"
+        )
+}
+
+fn handle_get_groups(state: &ClashApiState) -> Response<ApiBody> {
+    let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
+    let groups: Vec<ProxyNode> = proxies
+        .values()
+        .filter(|node| is_proxy_group(node))
+        .cloned()
+        .collect();
+    json_response(StatusCode::OK, &serde_json::json!({ "proxies": groups }))
+}
+
+fn handle_get_group(state: &ClashApiState, name: &str) -> Response<ApiBody> {
+    let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
+    match proxies.get(name) {
+        Some(node) if is_proxy_group(node) => json_response(StatusCode::OK, node),
+        _ => json_error(StatusCode::NOT_FOUND, "group not found"),
+    }
+}
+
+fn parse_probe_target(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let default_port: u16 = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (host, tail) = after_bracket.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().ok()?,
+            None => default_port,
+        };
+        return Some((host.to_owned(), port));
+    }
+    if let Some((host, p)) = authority.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return Some((host.to_owned(), port));
+    }
+    Some((authority.to_owned(), default_port))
+}
+
+async fn handle_proxy_delay(state: &ClashApiState, name: &str, query: &str) -> Response<ApiBody> {
+    let proxy_kind = {
+        let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
+        let Some(node) = proxies.get(name) else {
+            return json_error(StatusCode::NOT_FOUND, "proxy not found");
+        };
+        node.kind.clone()
+    };
+
+    let timeout_ms: u64 = match query_param(query, "timeout") {
+        Some(raw) if !raw.is_empty() => match raw.parse::<u64>() {
+            Ok(v) if v > 0 => v.min(60_000),
+            _ => return json_error(StatusCode::BAD_REQUEST, "invalid timeout parameter"),
+        },
+        _ => 5_000,
+    };
+
+    let url = query_param(query, "url")
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_owned());
+
+    if proxy_kind.eq_ignore_ascii_case("Reject") {
+        return json_error(StatusCode::GATEWAY_TIMEOUT, "proxy rejected delay probe");
+    }
+
+    let Some((host, port)) = parse_probe_target(&url) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid url parameter");
+    };
+
+    let start = Instant::now();
+    let probe = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await;
+
+    match probe {
+        Ok(Ok(_stream)) => {
+            let delay = start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+            {
+                let mut proxies = state.proxies.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(node) = proxies.get_mut(name) {
+                    node.history.push(DelayHistory {
+                        time: unix_timestamp_rfc3339(),
+                        delay,
+                    });
+                    if node.history.len() > 10 {
+                        let excess = node.history.len() - 10;
+                        node.history.drain(..excess);
+                    }
+                }
+            }
+            json_response(StatusCode::OK, &serde_json::json!({ "delay": delay }))
+        }
+        Ok(Err(err)) => json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            &format!("delay probe failed: {err}"),
+        ),
+        Err(_) => json_error(StatusCode::GATEWAY_TIMEOUT, "delay probe timed out"),
+    }
+}
+
+fn parse_dns_qtype(raw: &str) -> u16 {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "" | "A" => 1,
+        "NS" => 2,
+        "CNAME" => 5,
+        "SOA" => 6,
+        "PTR" => 12,
+        "MX" => 15,
+        "TXT" => 16,
+        "AAAA" => 28,
+        "SRV" => 33,
+        "HTTPS" => 65,
+        other => other.parse::<u16>().unwrap_or(1),
+    }
+}
+
+async fn handle_dns_query(query: &str) -> Response<ApiBody> {
+    let Some(name) = query_param(query, "name").filter(|n| !n.trim().is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "missing name parameter");
+    };
+    let qtype_raw = query_param(query, "type").unwrap_or_else(|| "A".to_owned());
+    let qtype = parse_dns_qtype(&qtype_raw);
+
+    let mut answers = Vec::new();
+    let mut status_code: u16 = 0;
+
+    if matches!(qtype, 1 | 28) {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((name.as_str(), 0)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => {
+                for addr in addrs {
+                    let ip = addr.ip();
+                    if (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()) {
+                        answers.push(serde_json::json!({
+                            "name": name,
+                            "type": qtype,
+                            "TTL": 60,
+                            "data": ip.to_string(),
+                        }));
+                    }
+                }
+            }
+            Ok(Err(_)) | Err(_) => {
+                status_code = 3; // NXDOMAIN / lookup failed
+            }
+        }
+    }
+
+    json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "Status": status_code,
+            "Question": [{
+                "Name": name,
+                "Qtype": qtype,
+                "Qclass": 1,
+            }],
+            "Answer": answers,
+        }),
+    )
+}
+
+fn handle_memory(req: Request<Incoming>) -> Response<ApiBody> {
+    if is_websocket_upgrade(&req) {
+        return upgrade_websocket(req, move |mut ws| async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                ticker.tick().await;
+                let line = serde_json::json!({
+                    "inuse": resident_memory_bytes(),
+                    "oslimit": 0,
+                })
+                .to_string();
+                if ws.send(Message::Text(line.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "inuse": resident_memory_bytes(),
+            "oslimit": 0,
+        }),
+    )
 }
 
 fn handle_get_connections(state: &ClashApiState) -> Response<ApiBody> {
@@ -908,8 +1167,8 @@ where
     let accept = websocket_accept_key(&key);
     tokio::spawn(async move {
         if let Ok(upgraded) = hyper::upgrade::on(req).await {
-            let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
-                .await;
+            let ws =
+                WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
             handler(ws).await;
         }
     });
@@ -1064,7 +1323,11 @@ mod tests {
     async fn spawn_test_server(
         config: ClashApiConfig,
         state: Arc<ClashApiState>,
-    ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<Result<()>>) {
+    ) -> (
+        SocketAddr,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1189,7 +1452,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        assert!(head.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("access-control-allow-origin: *")
+        );
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(v["meta"], true);
@@ -1273,7 +1539,11 @@ mod tests {
     #[test]
     fn populate_from_tags_populates_proxies_selector_and_rules() {
         let state = ClashApiState::new(None);
-        let tags = vec!["vless-us".to_owned(), "vless-eu".to_owned(), "DIRECT".to_owned()];
+        let tags = vec![
+            "vless-us".to_owned(),
+            "vless-eu".to_owned(),
+            "DIRECT".to_owned(),
+        ];
         let rules = vec![
             ClashRule {
                 kind: "DOMAIN-SUFFIX".to_owned(),
@@ -1307,13 +1577,11 @@ mod tests {
     #[tokio::test]
     async fn selected_proxy_updates_after_put_proxies_request() {
         let state = Arc::new(ClashApiState::new(None));
-        state.populate_from_tags(
-            &["node-a".to_owned(), "node-b".to_owned()],
-            Vec::new(),
-        );
+        state.populate_from_tags(&["node-a".to_owned(), "node-b".to_owned()], Vec::new());
         assert_eq!(state.selected_proxy("PROXY").as_deref(), Some("node-a"));
 
-        let (addr, stop_tx, handle) = spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+        let (addr, stop_tx, handle) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
 
         let put_body = r#"{"name":"node-b"}"#;
         let (status, _, _) = send_raw_http(
@@ -1354,5 +1622,148 @@ mod tests {
         assert!(cancel.is_cancelled());
         assert_eq!(state.connections.read().unwrap().len(), 0);
         assert!(!state.close_connection(&id));
+    }
+
+    #[tokio::test]
+    async fn clash_meta_endpoints_delay_groups_providers_dns_memory_and_fakeip_flush() {
+        use std::sync::atomic::AtomicBool;
+
+        let state = Arc::new(ClashApiState::new(None));
+        state.register_proxy(ProxyNode::outbound("vless-1", "VLESS", true));
+        state.register_proxy(ProxyNode::selector(
+            "PROXY",
+            vec!["vless-1".to_owned(), "DIRECT".to_owned()],
+            "vless-1",
+        ));
+
+        let flushed = Arc::new(AtomicBool::new(false));
+        let flushed_clone = flushed.clone();
+        state.set_fakeip_flush_hook(Arc::new(move || {
+            flushed_clone.store(true, Ordering::SeqCst);
+        }));
+
+        let (addr, stop_tx, handle) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+
+        // 1. GET /proxies/:name/delay
+        // 1a. Missing proxy -> 404
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET /proxies/does-not-exist/delay?url=http://127.0.0.1:1&timeout=500 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        // 1b. REJECT proxy -> 504
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET /proxies/REJECT/delay?url=http://127.0.0.1:1&timeout=500 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 504);
+
+        // 1c. Live local TCP listener -> 200 with {"delay": ...} and history updated
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe_listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _ = probe_listener.accept().await;
+        });
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /proxies/vless-1/delay?url=http://{probe_addr}/generate_204&timeout=2000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let _ = accept_task.await;
+        assert_eq!(status, 200);
+        let d: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(d["delay"].as_u64().unwrap() >= 1);
+        assert_eq!(state.proxies.read().unwrap()["vless-1"].history.len(), 1);
+
+        // 2. GET /group and GET /group/:name
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /group HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let g: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let groups = g["proxies"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["name"], "PROXY");
+
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /group/PROXY HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let g1: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(g1["name"], "PROXY");
+        assert_eq!(g1["now"], "vless-1");
+
+        // Non-group outbound returns 404 on /group/:name
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET /group/vless-1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        // 3. GET /providers/proxies and GET /providers/rules
+        for path in ["/providers/proxies", "/providers/rules"] {
+            let (status, _, body) = send_raw_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let pv: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(pv["providers"].is_object());
+        }
+
+        // 4. GET /dns/query
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET /dns/query HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /dns/query?name=localhost&type=A HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let dns: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(dns["Question"][0]["Name"], "localhost");
+        assert_eq!(dns["Question"][0]["Qtype"], 1);
+        assert!(dns["Answer"].is_array());
+
+        // 5. GET /memory
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /memory HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let mem: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(mem["inuse"].is_u64());
+        assert_eq!(mem["oslimit"], 0);
+
+        // 6. POST /cache/fakeip/flush
+        assert!(!flushed.load(Ordering::SeqCst));
+        let (status, _, _) = send_raw_http(
+            addr,
+            "POST /cache/fakeip/flush HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 204);
+        assert!(flushed.load(Ordering::SeqCst));
+
+        let _ = stop_tx.send(true);
+        handle.await.unwrap().unwrap();
     }
 }

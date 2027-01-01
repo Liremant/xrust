@@ -779,16 +779,6 @@ fn warn_vless_inbound_fields(value: &serde_json::Value) {
     );
     let sockopt = stream.and_then(|stream| stream.get("sockopt"));
     warn_unknown_fields(sockopt, SOCKOPT_FIELDS, "sockopt");
-    if sockopt
-        .and_then(|s| s.get("customSockopt"))
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        crate::log::warn(
-            "infra/conf",
-            "sockopt: ignoring unsupported field \"customSockopt\"",
-        );
-    }
 }
 
 // Fields Xray reads that this core accepts and does not use.
@@ -1626,7 +1616,6 @@ pub struct SocketOptions {
     pub interface: String,
     #[serde(default)]
     pub tcp_mptcp: bool,
-    #[allow(dead_code)]
     #[serde(default)]
     pub custom_sockopt: Vec<CustomSockoptConfig>,
     #[serde(default, deserialize_with = "de_address_port_strategy")]
@@ -1667,6 +1656,127 @@ impl SocketOptions {
     #[inline]
     pub fn tcp_fast_open_enabled(&self) -> bool {
         self.tcp_fast_open > 0
+    }
+
+    /// Applies any `customSockopt` entries matching the current OS to `socket`.
+    pub fn apply_to_socket(&self, socket: &socket2::Socket) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            fn matches_current_os(system: &str) -> bool {
+                let sys = system.trim();
+                if sys.is_empty() {
+                    return true;
+                }
+                if cfg!(target_os = "macos") && sys.eq_ignore_ascii_case("darwin") {
+                    return true;
+                }
+                sys.eq_ignore_ascii_case(std::env::consts::OS)
+            }
+
+            fn parse_sockopt_int(raw: &str) -> Option<i32> {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("SOL_SOCKET") {
+                    return Some(libc::SOL_SOCKET);
+                }
+                if trimmed.eq_ignore_ascii_case("IPPROTO_IP") {
+                    return Some(libc::IPPROTO_IP);
+                }
+                if trimmed.eq_ignore_ascii_case("IPPROTO_IPV6") {
+                    return Some(libc::IPPROTO_IPV6);
+                }
+                if trimmed.eq_ignore_ascii_case("IPPROTO_TCP") {
+                    return Some(libc::IPPROTO_TCP);
+                }
+                if trimmed.eq_ignore_ascii_case("IPPROTO_UDP") {
+                    return Some(libc::IPPROTO_UDP);
+                }
+                if trimmed.eq_ignore_ascii_case("SO_REUSEADDR") {
+                    return Some(libc::SO_REUSEADDR);
+                }
+                if trimmed.eq_ignore_ascii_case("SO_KEEPALIVE") {
+                    return Some(libc::SO_KEEPALIVE);
+                }
+                if trimmed.eq_ignore_ascii_case("TCP_NODELAY") {
+                    return Some(libc::TCP_NODELAY);
+                }
+                if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    return i32::from_str_radix(hex, 16).ok();
+                }
+                trimmed.parse::<i32>().ok()
+            }
+
+            let fd = socket.as_raw_fd();
+            for entry in &self.custom_sockopt {
+                if !matches_current_os(&entry.system) {
+                    continue;
+                }
+                let level = parse_sockopt_int(&entry.level).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid customSockopt level {:?}", entry.level),
+                    )
+                })?;
+                let opt = parse_sockopt_int(&entry.opt).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid customSockopt opt {:?}", entry.opt),
+                    )
+                })?;
+                let rc = match entry.kind.trim().to_ascii_lowercase().as_str() {
+                    "" | "int" => {
+                        let val = parse_sockopt_int(&entry.value).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("invalid customSockopt int value {:?}", entry.value),
+                            )
+                        })?;
+                        // SAFETY: `val` is a valid `i32` for the duration of `setsockopt`.
+                        unsafe {
+                            libc::setsockopt(
+                                fd,
+                                level,
+                                opt,
+                                (&val as *const i32).cast(),
+                                std::mem::size_of::<i32>() as libc::socklen_t,
+                            )
+                        }
+                    }
+                    "str" => {
+                        let bytes = entry.value.as_bytes();
+                        // SAFETY: `bytes` points to valid memory of length `bytes.len()`.
+                        unsafe {
+                            libc::setsockopt(
+                                fd,
+                                level,
+                                opt,
+                                bytes.as_ptr().cast(),
+                                bytes.len() as libc::socklen_t,
+                            )
+                        }
+                    }
+                    other => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("unsupported customSockopt type {other:?}"),
+                        ));
+                    }
+                };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            Ok(())
+        }
     }
 }
 
@@ -2938,10 +3048,6 @@ pub(crate) fn parse_reload_parts_allowing(
         .map(serde_json::from_value)
         .transpose()
         .context("unsupported native DNS settings")?;
-    ensure!(
-        profile.observatory.is_none() || profile.burst_observatory.is_none(),
-        "observatory and burstObservatory cannot both be configured"
-    );
     Ok(ReloadConfig {
         log: profile.log,
         policy,
@@ -3252,11 +3358,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut raw_kinds = Vec::new();
     let mut api = None;
     let mut api_tcp: Option<SocketAddr> = None;
-    let api_mode = profile
-        .api
-        .as_ref()
-        .map(|a| a.api_type)
-        .unwrap_or_default();
+    let api_mode = profile.api.as_ref().map(|a| a.api_type).unwrap_or_default();
     let clash_api = profile.api.as_ref().and_then(|a| a.clash.clone());
     let api_tag = profile
         .api
@@ -3465,13 +3567,10 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             let fakedns = Arc::new(crate::fakedns::FakeDns::compile(fakedns_cfg.into_pools())?);
             router.set_fakedns(fakedns);
         }
-        ensure!(
-            profile.observatory.is_none() || profile.burst_observatory.is_none(),
-            "observatory and burstObservatory cannot both be configured"
-        );
         if let Some(observatory) = profile.observatory {
             router.observe(observatory);
-        } else if let Some(burst) = profile.burst_observatory {
+        }
+        if let Some(burst) = profile.burst_observatory {
             router.observe_burst(burst)?;
         }
         router.set_local(
@@ -4310,13 +4409,13 @@ fn parse_mieru_inbound(value: serde_json::Value) -> Result<crate::mieru::MieruIn
 fn parse_shadowquic_inbound(
     value: serde_json::Value,
 ) -> Result<crate::shadowquic::ShadowQuicInbound> {
-    let cfg: crate::shadowquic::ShadowQuicInboundConfig =
-        if let Some(settings) = value.get("settings") {
-            serde_json::from_value(settings.clone())
-                .context("invalid shadowquic inbound settings")?
-        } else {
-            serde_json::from_value(value).context("invalid shadowquic inbound configuration")?
-        };
+    let cfg: crate::shadowquic::ShadowQuicInboundConfig = if let Some(settings) =
+        value.get("settings")
+    {
+        serde_json::from_value(settings.clone()).context("invalid shadowquic inbound settings")?
+    } else {
+        serde_json::from_value(value).context("invalid shadowquic inbound configuration")?
+    };
     crate::shadowquic::ShadowQuicInbound::new(cfg)
 }
 
@@ -5386,12 +5485,72 @@ mod sockopt_null_tests {
             }"#,
         )
         .unwrap();
-        let ar = profile.auto_redirect.expect("autoRedirect should deserialize");
+        let ar = profile
+            .auto_redirect
+            .expect("autoRedirect should deserialize");
         assert!(ar.enabled);
         assert_eq!(ar.mode, crate::tproxy::RedirectMode::Tproxy);
         assert_eq!(ar.tproxy_port, 12345);
         assert!(profile.io_uring.enabled);
         assert_eq!(profile.io_uring.ring_entries, 128);
         assert!(!profile.io_uring.sqpoll);
+    }
+
+    #[test]
+    fn custom_sockopt_parses_and_applies_to_socket() {
+        let opts: SocketOptions = serde_json::from_value(serde_json::json!({
+            "customSockopt": [
+                {
+                    "system": "",
+                    "level": "SOL_SOCKET",
+                    "opt": "SO_REUSEADDR",
+                    "value": "1",
+                    "type": "int"
+                },
+                {
+                    "system": "nonexistent-os",
+                    "level": "999999",
+                    "opt": "999999",
+                    "value": "bad",
+                    "type": "int"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(opts.custom_sockopt.len(), 2);
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        opts.apply_to_socket(&socket).unwrap();
+        assert!(socket.reuse_address().unwrap());
+    }
+
+    #[test]
+    fn simultaneous_observatory_and_burst_observatory_compiles() {
+        let value = serde_json::json!({
+            "inbounds": [],
+            "outbounds": [
+                { "tag": "direct", "protocol": "freedom" },
+                { "tag": "proxy-a", "protocol": "freedom" }
+            ],
+            "observatory": {
+                "subjectSelector": ["proxy-"],
+                "probeUrl": "https://www.google.com/generate_204",
+                "probeInterval": "30s"
+            },
+            "burstObservatory": {
+                "subjectSelector": ["direct"],
+                "pingConfig": {
+                    "destination": "https://www.google.com/generate_204",
+                    "interval": "30s"
+                }
+            }
+        });
+        let reloaded = parse_reload_parts(value).unwrap();
+        assert!(reloaded.observatory.is_some());
+        assert!(reloaded.burst_observatory.is_some());
     }
 }

@@ -405,13 +405,35 @@ impl ReactiveTracker {
 pub enum Observer {
     Observatory(Observatory),
     Burst(BurstObservatory),
+    Both {
+        observatory: Observatory,
+        burst: BurstObservatory,
+        tags: Vec<String>,
+    },
 }
 
 impl Observer {
+    pub fn both(observatory: Observatory, burst: BurstObservatory) -> Self {
+        let mut tags = observatory.tags.clone();
+        for tag in &burst.tags {
+            if !tags.iter().any(|t| t == tag) {
+                tags.push(tag.clone());
+            }
+        }
+        Self::Both {
+            observatory,
+            burst,
+            tags,
+        }
+    }
+
     pub(crate) fn status(&self, tag: &str) -> Option<OutboundHealth> {
         match self {
             Self::Observatory(observatory) => observatory.status(tag),
             Self::Burst(burst) => burst.status(tag),
+            Self::Both {
+                observatory, burst, ..
+            } => observatory.status(tag).or_else(|| burst.status(tag)),
         }
     }
 
@@ -419,6 +441,7 @@ impl Observer {
         match self {
             Self::Observatory(observatory) => &observatory.tags,
             Self::Burst(burst) => &burst.tags,
+            Self::Both { tags, .. } => tags,
         }
     }
 
@@ -426,39 +449,91 @@ impl Observer {
         self.tags().iter().any(|t| t == tag)
     }
 
-    fn reactive(&self) -> &ReactiveTracker {
-        match self {
-            Self::Observatory(observatory) => &observatory.reactive,
-            Self::Burst(burst) => &burst.reactive,
-        }
-    }
-
-    fn interval(&self) -> Duration {
-        match self {
-            Self::Observatory(observatory) => observatory.interval,
-            Self::Burst(burst) => burst.interval,
-        }
-    }
-
     /// Immediately evicts `tag` on a real-traffic dial/handshake/timeout failure and wakes
     /// accelerated background recovery probing.
     pub fn record_dial_failure(&self, tag: &str) {
-        self.reactive()
-            .record_failure_at(tag, Instant::now(), self.interval());
+        let now = Instant::now();
+        match self {
+            Self::Observatory(observatory) => {
+                observatory
+                    .reactive
+                    .record_failure_at(tag, now, observatory.interval);
+            }
+            Self::Burst(burst) => {
+                burst.reactive.record_failure_at(tag, now, burst.interval);
+            }
+            Self::Both {
+                observatory, burst, ..
+            } => {
+                if observatory.tags.iter().any(|t| t == tag) {
+                    observatory
+                        .reactive
+                        .record_failure_at(tag, now, observatory.interval);
+                }
+                if burst.tags.iter().any(|t| t == tag) {
+                    burst.reactive.record_failure_at(tag, now, burst.interval);
+                }
+            }
+        }
     }
 
     /// Feeds a successful real-traffic dial/handshake duration into adaptive RTT spike detection.
     pub fn record_dial_success(&self, tag: &str, rtt: Duration) {
-        self.reactive()
-            .record_dial_success_at(tag, rtt, Instant::now());
+        let now = Instant::now();
+        match self {
+            Self::Observatory(observatory) => {
+                observatory.reactive.record_dial_success_at(tag, rtt, now);
+            }
+            Self::Burst(burst) => {
+                burst.reactive.record_dial_success_at(tag, rtt, now);
+            }
+            Self::Both {
+                observatory, burst, ..
+            } => {
+                if observatory.tags.iter().any(|t| t == tag) {
+                    observatory.reactive.record_dial_success_at(tag, rtt, now);
+                }
+                if burst.tags.iter().any(|t| t == tag) {
+                    burst.reactive.record_dial_success_at(tag, rtt, now);
+                }
+            }
+        }
     }
 
     pub fn is_evicted(&self, tag: &str) -> bool {
-        self.reactive().is_evicted(tag)
+        match self {
+            Self::Observatory(observatory) => observatory.reactive.is_evicted(tag),
+            Self::Burst(burst) => burst.reactive.is_evicted(tag),
+            Self::Both {
+                observatory, burst, ..
+            } => {
+                (observatory.tags.iter().any(|t| t == tag) && observatory.reactive.is_evicted(tag))
+                    || (burst.tags.iter().any(|t| t == tag) && burst.reactive.is_evicted(tag))
+            }
+        }
     }
 
     pub fn spike_penalty(&self, tag: &str) -> Duration {
-        self.reactive().spike_penalty_at(tag, Instant::now())
+        let now = Instant::now();
+        match self {
+            Self::Observatory(observatory) => observatory.reactive.spike_penalty_at(tag, now),
+            Self::Burst(burst) => burst.reactive.spike_penalty_at(tag, now),
+            Self::Both {
+                observatory, burst, ..
+            } => {
+                let obs_p = if observatory.tags.iter().any(|t| t == tag) {
+                    observatory.reactive.spike_penalty_at(tag, now)
+                } else {
+                    Duration::ZERO
+                };
+                let burst_p = if burst.tags.iter().any(|t| t == tag) {
+                    burst.reactive.spike_penalty_at(tag, now)
+                } else {
+                    Duration::ZERO
+                };
+                obs_p.max(burst_p)
+            }
+        }
     }
 }
 
@@ -1327,16 +1402,45 @@ pub async fn observe_supervise(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ObserverRef<'a> {
+    Observatory(&'a Observatory),
+    Burst(&'a BurstObservatory),
+}
+
+impl<'a> ObserverRef<'a> {
+    fn reactive(self) -> &'a ReactiveTracker {
+        match self {
+            Self::Observatory(o) => &o.reactive,
+            Self::Burst(b) => &b.reactive,
+        }
+    }
+
+    fn tags(self) -> &'a [String] {
+        match self {
+            Self::Observatory(o) => &o.tags,
+            Self::Burst(b) => &b.tags,
+        }
+    }
+
+    fn interval(self) -> Duration {
+        match self {
+            Self::Observatory(o) => o.interval,
+            Self::Burst(b) => b.interval,
+        }
+    }
+}
+
 async fn probe_reactive_tags(
     backend: &Arc<Backend>,
-    observer: &Arc<Observer>,
+    observer: ObserverRef<'_>,
     tags: Vec<String>,
 ) -> Result<()> {
     let Backend::Native(router) = backend.as_ref() else {
         bail!("observatory needs native routing");
     };
-    match observer.as_ref() {
-        Observer::Observatory(observatory) => {
+    match observer {
+        ObserverRef::Observatory(observatory) => {
             let mut probes = JoinSet::new();
             for tag in tags {
                 let (backend, url) = (backend.clone(), observatory.url.clone());
@@ -1355,7 +1459,7 @@ async fn probe_reactive_tags(
                 observatory.record(tag, result);
             }
         }
-        Observer::Burst(burst) => {
+        ObserverRef::Burst(burst) => {
             let mut probes = JoinSet::new();
             for tag in tags {
                 let backend = backend.clone();
@@ -1412,7 +1516,7 @@ async fn probe_reactive_tags(
 /// Returns `Ok(true)` if woken by a network refresh signal.
 async fn wait_with_reactive_probes(
     backend: &Arc<Backend>,
-    observer: &Arc<Observer>,
+    observer: ObserverRef<'_>,
     base: Duration,
     traffic: Option<&Arc<crate::state::Traffic>>,
     refresh: Option<&Arc<tokio::sync::Notify>>,
@@ -1500,122 +1604,86 @@ async fn run_observer_loop(
         crate::log::warn("app/observatory", "no outbound matches subjectSelector");
         std::future::pending::<()>().await;
     }
-    let mut last_bytes = traffic.as_ref().map_or(0, |t| t.total_bytes());
-    let mut idle_rounds: u32 = 0;
 
     match observer.as_ref() {
-        Observer::Observatory(observatory) => loop {
-            if observatory.concurrent {
-                let mut probes = JoinSet::new();
-                for tag in observatory.tags.clone() {
-                    let (backend, url) = (backend.clone(), observatory.url.clone());
-                    probes.spawn(async move {
-                        let result = match backend.as_ref() {
-                            Backend::Native(router) => {
-                                probe(router, Some(&tag), &url, "GET", PROBE_TIMEOUT).await
-                            }
-                            Backend::Go(_) => Err(anyhow::anyhow!("no native router")),
-                        };
-                        (tag, result)
-                    });
-                }
-                while let Some(done) = probes.join_next().await {
-                    let (tag, result) = done?;
-                    observatory.record(tag, result);
-                }
-                if wait_with_reactive_probes(
-                    &backend,
-                    &observer,
-                    observatory.interval,
-                    traffic.as_ref(),
-                    refresh.as_ref(),
-                    &mut idle_rounds,
-                    &mut last_bytes,
-                )
-                .await?
-                {
-                    idle_rounds = 0;
-                }
-            } else {
-                for tag in &observatory.tags {
-                    let result =
-                        probe(router, Some(tag), &observatory.url, "GET", PROBE_TIMEOUT).await;
-                    observatory.record(tag.clone(), result);
-                    if wait_with_reactive_probes(
+        Observer::Observatory(observatory) => {
+            run_observatory_loop(
+                router,
+                &backend,
+                observatory,
+                traffic.as_ref(),
+                refresh.as_ref(),
+            )
+            .await
+        }
+        Observer::Burst(burst) => {
+            run_burst_loop(router, &backend, burst, traffic.as_ref(), refresh.as_ref()).await
+        }
+        Observer::Both {
+            observatory, burst, ..
+        } => {
+            let obs_fut = async {
+                if observatory.tags.is_empty() {
+                    std::future::pending::<Result<()>>().await
+                } else {
+                    run_observatory_loop(
+                        router,
                         &backend,
-                        &observer,
-                        observatory.interval,
+                        observatory,
                         traffic.as_ref(),
                         refresh.as_ref(),
-                        &mut idle_rounds,
-                        &mut last_bytes,
                     )
-                    .await?
-                    {
-                        idle_rounds = 0;
-                        break;
-                    }
+                    .await
                 }
-            }
-        },
-        Observer::Burst(burst) => loop {
+            };
+            let burst_fut = async {
+                if burst.tags.is_empty() {
+                    std::future::pending::<Result<()>>().await
+                } else {
+                    run_burst_loop(router, &backend, burst, traffic.as_ref(), refresh.as_ref())
+                        .await
+                }
+            };
+            tokio::try_join!(obs_fut, burst_fut)?;
+            Ok(())
+        }
+    }
+}
+
+async fn run_observatory_loop(
+    router: &crate::routing::Router,
+    backend: &Arc<Backend>,
+    observatory: &Observatory,
+    traffic: Option<&Arc<crate::state::Traffic>>,
+    refresh: Option<&Arc<tokio::sync::Notify>>,
+) -> Result<()> {
+    let mut last_bytes = traffic.map_or(0, |t| t.total_bytes());
+    let mut idle_rounds: u32 = 0;
+    loop {
+        if observatory.concurrent {
             let mut probes = JoinSet::new();
-            for tag in burst.tags.clone() {
-                let backend = backend.clone();
-                let dest = burst.destination.clone();
-                let method = burst.http_method.clone();
-                let probe_timeout = burst.timeout;
+            for tag in observatory.tags.clone() {
+                let (backend, url) = (backend.clone(), observatory.url.clone());
                 probes.spawn(async move {
-                    let Backend::Native(router) = backend.as_ref() else {
-                        return (tag, Err(anyhow::anyhow!("no native router")));
+                    let result = match backend.as_ref() {
+                        Backend::Native(router) => {
+                            probe(router, Some(&tag), &url, "GET", PROBE_TIMEOUT).await
+                        }
+                        Backend::Go(_) => Err(anyhow::anyhow!("no native router")),
                     };
-                    let result = probe(router, Some(&tag), &dest, &method, probe_timeout).await;
                     (tag, result)
                 });
             }
-            let mut failures = Vec::new();
             while let Some(done) = probes.join_next().await {
                 let (tag, result) = done?;
-                match result {
-                    Ok(rtt) => burst.record(tag, Some(rtt)),
-                    Err(error) => failures.push((tag, error)),
-                }
-            }
-            if !failures.is_empty() {
-                let network_up = if burst.connectivity.is_empty() {
-                    true
-                } else {
-                    probe(
-                        router,
-                        None,
-                        &burst.connectivity,
-                        &burst.http_method,
-                        burst.timeout,
-                    )
-                    .await
-                    .is_ok()
-                };
-                if network_up {
-                    for (tag, error) in failures {
-                        crate::log::warn(
-                            "app/observatory/burst",
-                            &format!("outbound {tag} failed its health ping: {error:#}"),
-                        );
-                        burst.record(tag, None);
-                    }
-                } else {
-                    crate::log::debug(
-                        "app/observatory/burst",
-                        "connectivity check failed, skipping failure record",
-                    );
-                }
+                observatory.record(tag, result);
             }
             if wait_with_reactive_probes(
-                &backend,
-                &observer,
-                burst.interval,
-                traffic.as_ref(),
-                refresh.as_ref(),
+                backend,
+                ObserverRef::Observatory(observatory),
+                observatory.interval,
+                traffic,
+                refresh,
                 &mut idle_rounds,
                 &mut last_bytes,
             )
@@ -1623,7 +1691,103 @@ async fn run_observer_loop(
             {
                 idle_rounds = 0;
             }
-        },
+        } else {
+            for tag in &observatory.tags {
+                let result = probe(router, Some(tag), &observatory.url, "GET", PROBE_TIMEOUT).await;
+                observatory.record(tag.clone(), result);
+                if wait_with_reactive_probes(
+                    backend,
+                    ObserverRef::Observatory(observatory),
+                    observatory.interval,
+                    traffic,
+                    refresh,
+                    &mut idle_rounds,
+                    &mut last_bytes,
+                )
+                .await?
+                {
+                    idle_rounds = 0;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn run_burst_loop(
+    router: &crate::routing::Router,
+    backend: &Arc<Backend>,
+    burst: &BurstObservatory,
+    traffic: Option<&Arc<crate::state::Traffic>>,
+    refresh: Option<&Arc<tokio::sync::Notify>>,
+) -> Result<()> {
+    let mut last_bytes = traffic.map_or(0, |t| t.total_bytes());
+    let mut idle_rounds: u32 = 0;
+    loop {
+        let mut probes = JoinSet::new();
+        for tag in burst.tags.clone() {
+            let backend = backend.clone();
+            let dest = burst.destination.clone();
+            let method = burst.http_method.clone();
+            let probe_timeout = burst.timeout;
+            probes.spawn(async move {
+                let Backend::Native(router) = backend.as_ref() else {
+                    return (tag, Err(anyhow::anyhow!("no native router")));
+                };
+                let result = probe(router, Some(&tag), &dest, &method, probe_timeout).await;
+                (tag, result)
+            });
+        }
+        let mut failures = Vec::new();
+        while let Some(done) = probes.join_next().await {
+            let (tag, result) = done?;
+            match result {
+                Ok(rtt) => burst.record(tag, Some(rtt)),
+                Err(error) => failures.push((tag, error)),
+            }
+        }
+        if !failures.is_empty() {
+            let network_up = if burst.connectivity.is_empty() {
+                true
+            } else {
+                probe(
+                    router,
+                    None,
+                    &burst.connectivity,
+                    &burst.http_method,
+                    burst.timeout,
+                )
+                .await
+                .is_ok()
+            };
+            if network_up {
+                for (tag, error) in failures {
+                    crate::log::warn(
+                        "app/observatory/burst",
+                        &format!("outbound {tag} failed its health ping: {error:#}"),
+                    );
+                    burst.record(tag, None);
+                }
+            } else {
+                crate::log::debug(
+                    "app/observatory/burst",
+                    "connectivity check failed, skipping failure record",
+                );
+            }
+        }
+        if wait_with_reactive_probes(
+            backend,
+            ObserverRef::Burst(burst),
+            burst.interval,
+            traffic,
+            refresh,
+            &mut idle_rounds,
+            &mut last_bytes,
+        )
+        .await?
+        {
+            idle_rounds = 0;
+        }
     }
 }
 

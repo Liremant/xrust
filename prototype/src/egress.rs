@@ -2284,7 +2284,10 @@ impl OutboundSockopt {
             None if address.is_ipv4() => std::net::Ipv4Addr::UNSPECIFIED.into(),
             None => std::net::Ipv6Addr::UNSPECIFIED.into(),
         };
-        Ok(crate::address::bind_udp_with(SocketAddr::new(source, 0), self.mark, &self.interface).await?)
+        Ok(
+            crate::address::bind_udp_with(SocketAddr::new(source, 0), self.mark, &self.interface)
+                .await?,
+        )
     }
 
     fn apply_tcp(&self, socket: &TcpStream) -> Result<()> {
@@ -4280,7 +4283,10 @@ mod send_through_tests {
             r#"{"tag":"SS","protocol":"shadowsocks","sendThrough":"127.0.0.5","settings":{"address":"127.0.0.1","port":8388,"method":"aes-256-gcm","password":"secret"}}"#,
         )
         .unwrap();
-        assert!(matches!(Egress::compile(ss).unwrap(), Egress::Shadowsocks(_)));
+        assert!(matches!(
+            Egress::compile(ss).unwrap(),
+            Egress::Shadowsocks(_)
+        ));
     }
 
     #[test]

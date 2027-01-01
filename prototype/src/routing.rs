@@ -1037,9 +1037,9 @@ impl Policy {
                 continue;
             }
             if rule.matches_metadata(query)
-                && self.matches_rule_sets(rule, query, ip)
                 && ((rule.present_mask & FIELD_IP == 0)
                     || ip.is_some_and(|ip| rule.ips.matches(ip)))
+                && self.matches_rule_sets(rule, query, ip)
             {
                 return Some(idx);
             }
@@ -1189,10 +1189,6 @@ impl Router {
         portals: Vec<Arc<crate::reverse::Portal>>,
         local: HashSet<String>,
     ) -> Result<Policy> {
-        ensure!(
-            observatory.is_none() || burst_observatory.is_none(),
-            "observatory and burstObservatory cannot both be configured"
-        );
         let has_portals = !portals.is_empty();
         // As Xray: with no outbound there is no default handler and traffic is dropped.
         let default = outbounds
@@ -1300,17 +1296,19 @@ impl Router {
                 _ => (false, false),
             };
         let observer_tags: Vec<String> = handlers.keys().cloned().collect();
-        let observer = if let Some(obs) = observatory {
-            Some(Arc::new(Observer::Observatory(Observatory::new(
+        let observer = match (observatory, burst_observatory) {
+            (Some(obs), Some(burst)) => Some(Arc::new(Observer::both(
+                Observatory::new(obs, &observer_tags),
+                crate::balancer::BurstObservatory::new(burst, &observer_tags)?,
+            ))),
+            (Some(obs), None) => Some(Arc::new(Observer::Observatory(Observatory::new(
                 obs,
                 &observer_tags,
-            ))))
-        } else if let Some(burst) = burst_observatory {
-            Some(Arc::new(Observer::Burst(
+            )))),
+            (None, Some(burst)) => Some(Arc::new(Observer::Burst(
                 crate::balancer::BurstObservatory::new(burst, &observer_tags)?,
-            )))
-        } else {
-            None
+            ))),
+            (None, None) => None,
         };
         Ok(Policy {
             local,
@@ -1845,17 +1843,30 @@ impl Router {
     pub fn observe(&mut self, config: ObservatoryConfig) {
         let mut policy = self.policy.write().unwrap();
         let tags: Vec<String> = policy.outbounds.keys().cloned().collect();
-        policy.observer = Some(Arc::new(Observer::Observatory(Observatory::new(
-            config, &tags,
-        ))));
+        let obs = Observatory::new(config, &tags);
+        policy.observer = Some(Arc::new(
+            match policy.observer.take().and_then(Arc::into_inner) {
+                Some(Observer::Burst(burst)) | Some(Observer::Both { burst, .. }) => {
+                    Observer::both(obs, burst)
+                }
+                _ => Observer::Observatory(obs),
+            },
+        ));
     }
 
     pub fn observe_burst(&mut self, config: BurstObservatoryConfig) -> Result<()> {
         let mut policy = self.policy.write().unwrap();
         let tags: Vec<String> = policy.outbounds.keys().cloned().collect();
-        policy.observer = Some(Arc::new(Observer::Burst(
-            crate::balancer::BurstObservatory::new(config, &tags)?,
-        )));
+        let burst = crate::balancer::BurstObservatory::new(config, &tags)?;
+        policy.observer = Some(Arc::new(
+            match policy.observer.take().and_then(Arc::into_inner) {
+                Some(Observer::Observatory(obs))
+                | Some(Observer::Both {
+                    observatory: obs, ..
+                }) => Observer::both(obs, burst),
+                _ => Observer::Burst(burst),
+            },
+        ));
         Ok(())
     }
 
@@ -2038,6 +2049,9 @@ impl Router {
             Host::Ip(_) => None,
         };
         let net_bit = network_bit(network);
+        let user_level = crate::udp::USER_LEVEL
+            .try_with(|l| u16::try_from(*l).unwrap_or(u16::MAX))
+            .unwrap_or(0);
         let mut current_inbound = Cow::Borrowed(flow.inbound);
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
         // Set from the policy that picked the route.
@@ -2053,9 +2067,7 @@ impl Router {
                 local: Some(flow.listener.ip()),
                 local_port: flow.listener.port(),
                 route: flow.route,
-                user_level: crate::udp::USER_LEVEL
-                    .try_with(|l| u16::try_from(*l).unwrap_or(u16::MAX))
-                    .unwrap_or(0),
+                user_level,
                 network_bit: net_bit,
                 inbound: &current_inbound,
                 user: flow.email,
@@ -2240,9 +2252,7 @@ impl Router {
                 local_ips: vec![flow.listener.ip()],
                 local_port: flow.listener.port(),
                 vless_route: flow.route,
-                user_level: crate::udp::USER_LEVEL
-                    .try_with(|l| u16::try_from(*l).unwrap_or(u16::MAX))
-                    .unwrap_or(0),
+                user_level,
             });
         }
         if crate::log::access_enabled() {
@@ -2280,9 +2290,14 @@ impl Router {
             });
             ensure!(!addresses.is_empty(), "destination not permitted");
         }
+        let route_target = if route_only {
+            target.clone()
+        } else {
+            sniffed.unwrap_or_else(|| target.clone())
+        };
         Ok(Route {
             tag,
-            target: connect_target.clone(),
+            target: route_target,
             egress,
             addresses,
             balancer,
@@ -3785,10 +3800,8 @@ mod tests {
             srs
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "xrust-routing-srs-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrust-routing-srs-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let srs_path = dir.join("ads.srs");
         std::fs::write(&srs_path, build_srs_keyword_rule("ads-tracker")).unwrap();

@@ -51,6 +51,10 @@ fn deserialize_dest_override<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Stri
             "tls" | "https" | "ssl" => Ok("tls".to_owned()),
             "quic" => Ok("quic".to_owned()),
             "fakedns" | "fakedns+others" => Ok("fakedns".to_owned()),
+            "ssh" => Ok("ssh".to_owned()),
+            "rdp" => Ok("rdp".to_owned()),
+            "dns" => Ok("dns".to_owned()),
+            "dtls" => Ok("dtls".to_owned()),
             _ => Err(D::Error::custom(format!("unknown protocol: {protocol}"))),
         })
         .collect()
@@ -108,20 +112,21 @@ impl Sniffing {
         let mut prefix = Vec::new();
         if self.enabled && !self.metadata_only {
             let deadline = Instant::now() + Duration::from_millis(200);
-            // Reads land in `prefix` itself; one allocation fits a usual first
-            // flight (a ClientHello with a post-quantum share is ~1.5-2 KB).
+            // Reads land in `prefix` spare capacity via `read_buf` (no 4 KB zero-fill);
+            // one allocation fits a usual first flight (a ClientHello with a PQ share is ~1.5-2 KB).
             prefix.reserve_exact(SNIFF_CHUNK);
             while prefix.len() < SNIFF_LIMIT {
                 let filled = prefix.len();
                 let room = SNIFF_CHUNK.min(SNIFF_LIMIT - filled);
-                prefix.resize(filled + room, 0);
-                let read = timeout_at(deadline, reader.read(&mut prefix[filled..])).await;
+                if prefix.capacity() - filled < room {
+                    prefix.reserve_exact(room);
+                }
+                let read = timeout_at(deadline, reader.read_buf(&mut prefix)).await;
                 let count = match read {
                     Ok(Ok(count)) => count,
                     Ok(Err(error)) => return Err(error),
                     Err(_) => 0,
                 };
-                prefix.truncate(filled + count);
                 if count == 0 {
                     break;
                 }
@@ -153,103 +158,187 @@ impl Sniffing {
         }
         (Detected::default(), None)
     }
+
+    pub fn udp_dns(&self, packet: &[u8]) -> Option<Detected> {
+        (self.enabled && !self.metadata_only && dns_query(packet)).then_some(Detected {
+            protocol: "dns",
+            domain: None,
+        })
+    }
+
+    pub fn udp_dtls(&self, packet: &[u8]) -> Option<Detected> {
+        (self.enabled && !self.metadata_only && dtls(packet)).then_some(Detected {
+            protocol: "dtls",
+            domain: None,
+        })
+    }
+
+    pub fn udp_protocol(&self, packet: &[u8]) -> Option<Detected> {
+        if !self.enabled || self.metadata_only {
+            return None;
+        }
+        if dtls(packet) {
+            return Some(Detected {
+                protocol: "dtls",
+                domain: None,
+            });
+        }
+        if dns_query(packet) {
+            return Some(Detected {
+                protocol: "dns",
+                domain: None,
+            });
+        }
+        None
+    }
 }
 
 const BT_HANDSHAKE_PREFIX: &[u8] = b"\x13BitTorrent protocol";
+const SSH_PREFIXES: &[&[u8]] = &[b"SSH-2.0-", b"SSH-1.99-"];
 
 fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
-    if bytes.starts_with(BT_HANDSHAKE_PREFIX) {
-        return Some(Detected {
-            protocol: "bittorrent",
-            domain: None,
-        });
-    }
-    if bytes.starts_with(&[22, 3]) {
-        if bytes.len() >= 3 && !(1..=4).contains(&bytes[2]) {
-            return Some(Detected::default());
-        }
-        if bytes.len() < 11 {
-            return None;
-        }
-        let header_len = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
-        if header_len > 16384 || bytes[5] != 0x01 || bytes[9] != 3 || !(1..=4).contains(&bytes[10])
-        {
-            return Some(Detected::default());
-        }
-        if 5 + header_len > bytes.len() {
-            return None;
-        }
-        return match RealityClientHelloProbe::from_tls_records(bytes) {
-            Ok(Some(hello)) => Some(Detected {
-                protocol: "tls",
-                domain: hello.server_name().and_then(normalize),
-            }),
-            Ok(None) => None,
-            Err(_) => Some(Detected::default()),
-        };
-    }
-    const METHODS: &[&[u8]] = &[
-        b"GET ",
-        b"POST ",
-        b"PUT ",
-        b"PATCH ",
-        b"HEAD ",
-        b"OPTIONS ",
-        b"DELETE ",
-        b"CONNECT ",
-        b"TRACE ",
-        b"PRI ",
-    ];
-    if METHODS.iter().any(|method| bytes.starts_with(method)) {
-        let last_nl = bytes.iter().rposition(|&b| b == b'\n')?;
-        // Scan headers bytewise so a latin-1 header or binary body never allocates
-        // or makes the sniffer wait out its whole deadline.
-        let mut lines = bytes[..last_nl].split(|&b| b == b'\n');
-        let first_line_bytes = lines.next().unwrap_or_default();
-        let mut saw_end = false;
-        let mut domain = None;
-        for raw in lines {
-            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-            if line.is_empty() {
-                saw_end = true;
-                break;
+    let &first = bytes.first()?;
+    match first {
+        22 => {
+            if bytes.len() < 2 {
+                return None;
             }
-            if let Some(colon) = line.iter().position(|&b| b == b':')
-                && line[..colon].eq_ignore_ascii_case(b"host")
+            if bytes[1] != 3 {
+                return Some(Detected::default());
+            }
+            if bytes.len() >= 3 && !(1..=4).contains(&bytes[2]) {
+                return Some(Detected::default());
+            }
+            if bytes.len() < 11 {
+                return None;
+            }
+            let header_len = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
+            if header_len > 16384
+                || bytes[5] != 0x01
+                || bytes[9] != 3
+                || !(1..=4).contains(&bytes[10])
             {
-                let trimmed = trim_ascii_bytes(&line[colon + 1..]);
-                let host_bytes = match trimmed.iter().position(|&b| b == b':') {
-                    Some(i) => &trimmed[..i],
-                    None => trimmed,
-                };
-                domain = std::str::from_utf8(host_bytes).ok().and_then(normalize);
-                // The Host header was found; nothing more to wait for.
-                saw_end = true;
-                break;
+                return Some(Detected::default());
+            }
+            if 5 + header_len > bytes.len() {
+                return None;
+            }
+            match RealityClientHelloProbe::from_tls_records(bytes) {
+                Ok(Some(hello)) => Some(Detected {
+                    protocol: "tls",
+                    domain: hello.server_name().and_then(normalize),
+                }),
+                Ok(None) => None,
+                Err(_) => Some(Detected::default()),
             }
         }
-        if domain.is_none() && !saw_end {
-            return None;
+        0x13 => {
+            if bytes.starts_with(BT_HANDSHAKE_PREFIX) {
+                Some(Detected {
+                    protocol: "bittorrent",
+                    domain: None,
+                })
+            } else if BT_HANDSHAKE_PREFIX.starts_with(bytes) {
+                None
+            } else {
+                Some(Detected::default())
+            }
         }
-        let first_line_bytes = first_line_bytes
-            .strip_suffix(b"\r")
-            .unwrap_or(first_line_bytes);
-        let protocol = if std::str::from_utf8(first_line_bytes)
-            .is_ok_and(is_http_bittorrent_tracker)
-        {
-            "bittorrent"
-        } else {
-            "http"
-        };
-        return Some(Detected { protocol, domain });
+        b'S' => {
+            if SSH_PREFIXES.iter().any(|prefix| bytes.starts_with(prefix)) {
+                Some(Detected {
+                    protocol: "ssh",
+                    domain: None,
+                })
+            } else if SSH_PREFIXES.iter().any(|prefix| prefix.starts_with(bytes)) {
+                None
+            } else {
+                Some(Detected::default())
+            }
+        }
+        0x03 => {
+            if bytes.len() < 2 {
+                return None;
+            }
+            if bytes[1] != 0x00 {
+                return Some(Detected::default());
+            }
+            if bytes.len() < 6 {
+                return None;
+            }
+            let tpkt_len = u16::from_be_bytes([bytes[2], bytes[3]]);
+            if tpkt_len >= 11 && bytes[5] == 0xe0 {
+                Some(Detected {
+                    protocol: "rdp",
+                    domain: None,
+                })
+            } else {
+                Some(Detected::default())
+            }
+        }
+        b'G' | b'P' | b'H' | b'O' | b'D' | b'C' | b'T' => {
+            const METHODS: &[&[u8]] = &[
+                b"GET ",
+                b"POST ",
+                b"PUT ",
+                b"PATCH ",
+                b"HEAD ",
+                b"OPTIONS ",
+                b"DELETE ",
+                b"CONNECT ",
+                b"TRACE ",
+                b"PRI ",
+            ];
+            if METHODS.iter().any(|method| bytes.starts_with(method)) {
+                let last_nl = bytes.iter().rposition(|&b| b == b'\n')?;
+                // Scan headers bytewise so a latin-1 header or binary body never allocates
+                // or makes the sniffer wait out its whole deadline.
+                let mut lines = bytes[..last_nl].split(|&b| b == b'\n');
+                let first_line_bytes = lines.next().unwrap_or_default();
+                let mut saw_end = false;
+                let mut domain = None;
+                for raw in lines {
+                    let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    if line.is_empty() {
+                        saw_end = true;
+                        break;
+                    }
+                    if let Some(colon) = line.iter().position(|&b| b == b':')
+                        && line[..colon].eq_ignore_ascii_case(b"host")
+                    {
+                        let trimmed = trim_ascii_bytes(&line[colon + 1..]);
+                        let host_bytes = match trimmed.iter().position(|&b| b == b':') {
+                            Some(i) => &trimmed[..i],
+                            None => trimmed,
+                        };
+                        domain = std::str::from_utf8(host_bytes).ok().and_then(normalize);
+                        // The Host header was found; nothing more to wait for.
+                        saw_end = true;
+                        break;
+                    }
+                }
+                if domain.is_none() && !saw_end {
+                    return None;
+                }
+                let first_line_bytes = first_line_bytes
+                    .strip_suffix(b"\r")
+                    .unwrap_or(first_line_bytes);
+                let protocol = if std::str::from_utf8(first_line_bytes)
+                    .is_ok_and(is_http_bittorrent_tracker)
+                {
+                    "bittorrent"
+                } else {
+                    "http"
+                };
+                Some(Detected { protocol, domain })
+            } else if METHODS.iter().any(|method| method.starts_with(bytes)) {
+                None
+            } else {
+                Some(Detected::default())
+            }
+        }
+        _ => Some(Detected::default()),
     }
-    if BT_HANDSHAKE_PREFIX.starts_with(bytes)
-        || METHODS.iter().any(|method| method.starts_with(bytes))
-        || [22, 3].starts_with(bytes)
-    {
-        return None;
-    }
-    Some(Detected::default())
 }
 
 #[inline]
@@ -277,7 +366,7 @@ fn normalize(domain: &str) -> Option<String> {
         && name.len() <= 253
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')))
     .then(|| name.to_ascii_lowercase())
 }
 
@@ -423,8 +512,10 @@ fn utp(data: &[u8]) -> bool {
         && !dns_query(data)
 }
 
-// Only called for SYN-shaped packets (>= 20 bytes, NSCOUNT = ARCOUNT = 0).
 fn dns_query(data: &[u8]) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
     let questions = usize::from(u16::from_be_bytes([data[4], data[5]]));
     let answers = usize::from(u16::from_be_bytes([data[6], data[7]]));
     data[2] & 0x80 == 0
@@ -432,6 +523,13 @@ fn dns_query(data: &[u8]) -> bool {
         && questions != 0
         && 12 + questions * 5 + answers * 11 <= data.len()
         && hickory_proto::op::Message::from_vec(data).is_ok()
+}
+
+fn dtls(packet: &[u8]) -> bool {
+    packet.len() >= 13
+        && packet[0] == 0x16
+        && packet[1] == 0xfe
+        && matches!(packet[2], 0xfc | 0xfd | 0xff)
 }
 
 fn dht(packet: &[u8]) -> bool {
@@ -1645,5 +1743,127 @@ Host: localhost\nfirst_name=John";
 
         // Incomplete ClientHello (5 + header_len > len) -> need more data (None)
         assert!(tcp_protocol(&[22, 3, 1, 0, 50, 1, 0, 0, 46, 3, 3, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn dest_override_accepts_ssh_rdp_dns_dtls() {
+        let s = sniffing(serde_json::json!({
+            "enabled": true,
+            "destOverride": ["SSH", "rdp", "DNS", "dtls"]
+        }));
+        for proto in ["ssh", "rdp", "dns", "dtls"] {
+            let hit = Detected {
+                protocol: proto,
+                domain: Some("a.example".into()),
+            };
+            assert_eq!(s.routing_domain(&hit, None), Some("a.example"));
+        }
+    }
+
+    #[test]
+    fn ssh_sniffer_detects_banners() {
+        let d2 = tcp_protocol(b"SSH-2.0-OpenSSH_9.6\r\n").unwrap();
+        assert_eq!(d2.protocol, "ssh");
+        assert_eq!(d2.domain, None);
+
+        let d199 = tcp_protocol(b"SSH-1.99-Cisco-1.25\r\n").unwrap();
+        assert_eq!(d199.protocol, "ssh");
+        assert_eq!(d199.domain, None);
+
+        // Partial prefix -> need more bytes
+        assert!(tcp_protocol(b"SSH-2.").is_none());
+
+        // Negative cases
+        assert_eq!(tcp_protocol(b"SSH-1.5-Old\r\n").unwrap().protocol, "");
+        assert_eq!(tcp_protocol(b"NOT-SSH-2.0\r\n").unwrap().protocol, "");
+    }
+
+    #[test]
+    fn rdp_sniffer_detects_tpkt_x224_cr() {
+        // Valid TPKT (version 3, reserved 0, len 19) + X.224 Connection Request (0xe0 at byte 5)
+        let rdp = [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08,
+            0x00, 0x03, 0x00, 0x00, 0x00,
+        ];
+        let d = tcp_protocol(&rdp).unwrap();
+        assert_eq!(d.protocol, "rdp");
+        assert_eq!(d.domain, None);
+
+        // Partial header -> need more bytes
+        assert!(tcp_protocol(&[0x03, 0x00, 0x00, 0x13]).is_none());
+
+        // Negative: length < 11
+        let short_len = [0x03, 0x00, 0x00, 0x0a, 0x05, 0xe0, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(tcp_protocol(&short_len).unwrap().protocol, "");
+
+        // Negative: byte 5 != 0xe0
+        let wrong_pdu = [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(tcp_protocol(&wrong_pdu).unwrap().protocol, "");
+    }
+
+    #[test]
+    fn udp_dns_sniffer_detects_queries() {
+        let s = sniffing(serde_json::json!({ "enabled": true }));
+        // Standard DNS A query for example.com
+        let dns = [
+            0x12, 0x34, // ID
+            0x01, 0x00, // Flags: standard query, RD=1
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x00, // ANCOUNT=0
+            0x00, 0x00, // NSCOUNT=0
+            0x00, 0x00, // ARCOUNT=0
+            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00,
+            0x01, // QTYPE=A
+            0x00, 0x01, // QCLASS=IN
+        ];
+        let d = s.udp_dns(&dns).unwrap();
+        assert_eq!(d.protocol, "dns");
+        assert_eq!(d.domain, None);
+        assert_eq!(s.udp_protocol(&dns).unwrap().protocol, "dns");
+
+        // Negative: too short
+        assert!(s.udp_dns(&[0x12, 0x34, 0x01, 0x00]).is_none());
+
+        // Negative: QR=1 (response, not query)
+        let mut resp = dns;
+        resp[2] |= 0x80;
+        assert!(s.udp_dns(&resp).is_none());
+
+        // Negative: garbage
+        assert!(s.udp_dns(b"not a dns packet at all").is_none());
+    }
+
+    #[test]
+    fn udp_dtls_sniffer_detects_handshake_records() {
+        let s = sniffing(serde_json::json!({ "enabled": true }));
+        for minor in [0xfc, 0xfd, 0xff] {
+            let mut pkt = [0u8; 16];
+            pkt[0] = 0x16;
+            pkt[1] = 0xfe;
+            pkt[2] = minor;
+            let d = s.udp_dtls(&pkt).unwrap();
+            assert_eq!(d.protocol, "dtls");
+            assert_eq!(d.domain, None);
+            assert_eq!(s.udp_protocol(&pkt).unwrap().protocol, "dtls");
+        }
+
+        // Negative: too short
+        assert!(s.udp_dtls(&[0x16, 0xfe, 0xfd, 0x00]).is_none());
+
+        // Negative: unsupported minor version
+        let mut bad_ver = [0u8; 16];
+        bad_ver[0] = 0x16;
+        bad_ver[1] = 0xfe;
+        bad_ver[2] = 0xfe;
+        assert!(s.udp_dtls(&bad_ver).is_none());
+
+        // Negative: non-handshake content type (0x17 = application data)
+        let mut app_data = [0u8; 16];
+        app_data[0] = 0x17;
+        app_data[1] = 0xfe;
+        app_data[2] = 0xfd;
+        assert!(s.udp_dtls(&app_data).is_none());
     }
 }

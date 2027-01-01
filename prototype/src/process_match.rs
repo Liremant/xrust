@@ -393,9 +393,7 @@ impl ProcessMatcher {
             {
                 matched = true;
             }
-            if !matched
-                && let Some(path) = info.process_path.as_deref()
-            {
+            if !matched && let Some(path) = info.process_path.as_deref() {
                 if self.matches_process_str(path) {
                     matched = true;
                 } else if let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str())
@@ -498,7 +496,8 @@ mod tests {
         let oct = ip6.octets();
         let mut hex = String::new();
         for i in 0..4 {
-            let w = u32::from_ne_bytes([oct[i * 4], oct[i * 4 + 1], oct[i * 4 + 2], oct[i * 4 + 3]]);
+            let w =
+                u32::from_ne_bytes([oct[i * 4], oct[i * 4 + 1], oct[i * 4 + 2], oct[i * 4 + 3]]);
             hex.push_str(&format!("{w:08X}"));
         }
         let line = format!(

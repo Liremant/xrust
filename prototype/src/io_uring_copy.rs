@@ -262,11 +262,7 @@ pub async fn copy_shaped(
 
 /// Bidirectional TCP relay using the process-wide `IoUringConfig`, automatically
 /// falling back to `crate::splice::copy_tcp` or `crate::half_close::copy`.
-pub async fn copy_tcp(
-    a: &mut TcpStream,
-    b: &mut TcpStream,
-    idle: Duration,
-) -> io::Result<Backend> {
+pub async fn copy_tcp(a: &mut TcpStream, b: &mut TcpStream, idle: Duration) -> io::Result<Backend> {
     copy_tcp_with_config(a, b, idle, global_config()).await
 }
 
@@ -478,7 +474,8 @@ mod imp {
         arg: *const libc::c_void,
         nr_args: libc::c_uint,
     ) -> io::Result<()> {
-        let ret = unsafe { libc::syscall(libc::SYS_io_uring_register, ring_fd, opcode, arg, nr_args) };
+        let ret =
+            unsafe { libc::syscall(libc::SYS_io_uring_register, ring_fd, opcode, arg, nr_args) };
         if ret < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -618,7 +615,8 @@ mod imp {
             let sqes = MmapRegion::map(fd.as_raw_fd(), sqes_len, IORING_OFF_SQES)?;
 
             let buf_count = cfg.registered_buffers.max(1);
-            let mut buffers: Vec<Vec<u8>> = (0..buf_count).map(|_| vec![0u8; cfg.buf_size]).collect();
+            let mut buffers: Vec<Vec<u8>> =
+                (0..buf_count).map(|_| vec![0u8; cfg.buf_size]).collect();
             let mut registered = false;
             if cfg.registered_buffers > 0 {
                 let iovecs: Vec<libc::iovec> = buffers
@@ -666,7 +664,8 @@ mod imp {
 
         fn submit_and_wait(&mut self, sqe: IoUringSqe) -> io::Result<i32> {
             unsafe {
-                let sq_tail = &*(self.sq_ring.ptr.add(self.sq_off.tail as usize) as *const AtomicU32);
+                let sq_tail =
+                    &*(self.sq_ring.ptr.add(self.sq_off.tail as usize) as *const AtomicU32);
                 let sq_mask = *(self.sq_ring.ptr.add(self.sq_off.ring_mask as usize) as *const u32);
                 let sq_array = self.sq_ring.ptr.add(self.sq_off.array as usize) as *mut u32;
 
@@ -1078,9 +1077,10 @@ mod tests {
         let up_payload: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
         let down_payload: Vec<u8> = (0..49_152).map(|i| ((i * 7) % 241) as u8).collect();
 
-        let relay = tokio::spawn(async move {
-            copy_bidirectional_fallback(&mut relay_a, &mut relay_b).await
-        });
+        let relay =
+            tokio::spawn(
+                async move { copy_bidirectional_fallback(&mut relay_a, &mut relay_b).await },
+            );
 
         let up_expected = up_payload.clone();
         let down_expected = down_payload.clone();

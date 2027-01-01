@@ -412,7 +412,10 @@ async fn soak_anytls_multiplexed_streams() {
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.unwrap();
             let mut stream = sess.open_stream(&target).await.expect("open_stream");
-            let payload = format!("anytls-soak-stream-{idx:04}-{}", "X".repeat((idx % 256) + 1));
+            let payload = format!(
+                "anytls-soak-stream-{idx:04}-{}",
+                "X".repeat((idx % 256) + 1)
+            );
             stream.write_all(payload.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
 
@@ -460,10 +463,8 @@ async fn soak_mieru_multiplexed_streams() {
         mtu: mieru::DEFAULT_MTU,
     });
 
-    let (client_res, server_res) = tokio::join!(
-        outbound.connect_over(client_io),
-        inbound.accept(server_io),
-    );
+    let (client_res, server_res) =
+        tokio::join!(outbound.connect_over(client_io), inbound.accept(server_io),);
     let client_sess = Arc::new(client_res.expect("mieru client connect"));
     let (_user, server_sess) = server_res.expect("mieru server accept");
 
@@ -556,7 +557,10 @@ async fn soak_naive_padded_streams() {
             // padded and unpadded passthrough phases.
             let mut expected = Vec::new();
             for frame_i in 0..10 {
-                let chunk = format!("naive-{idx:04}-f{frame_i}-{}", "N".repeat((idx + frame_i) % 64 + 1));
+                let chunk = format!(
+                    "naive-{idx:04}-f{frame_i}-{}",
+                    "N".repeat((idx + frame_i) % 64 + 1)
+                );
                 client.write_all(chunk.as_bytes()).await.unwrap();
                 client.flush().await.unwrap();
                 expected.extend_from_slice(chunk.as_bytes());

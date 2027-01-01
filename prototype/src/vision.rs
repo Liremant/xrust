@@ -302,12 +302,15 @@ impl Encoder {
             random(SEED[3])
         }
         .min(MAX_CONTENT.saturating_sub(content.len()));
+        let cl = (content.len() as u16).to_be_bytes();
+        let pl = (padding as u16).to_be_bytes();
+        let header = [command, cl[0], cl[1], pl[0], pl[1]];
+        let user_len = if self.user.is_some() { 16 } else { 0 };
+        out.reserve(user_len + header.len() + content.len() + padding);
         if let Some(user) = self.user.take() {
             out.extend_from_slice(user.as_bytes());
         }
-        out.push(command);
-        out.extend_from_slice(&(content.len() as u16).to_be_bytes());
-        out.extend_from_slice(&(padding as u16).to_be_bytes());
+        out.extend_from_slice(&header);
         out.extend_from_slice(content);
         out.resize(out.len() + padding, 0);
     }
@@ -441,7 +444,13 @@ impl Decoder {
             }
         }
         while !input.is_empty() {
-            if self.remaining_command > 0 {
+            if self.remaining_command == 5 && input.len() >= 5 {
+                self.current_command = input[0];
+                self.remaining_content = i32::from(u16::from_be_bytes([input[1], input[2]]));
+                self.remaining_padding = i32::from(u16::from_be_bytes([input[3], input[4]]));
+                self.remaining_command = 0;
+                input = &input[5..];
+            } else if self.remaining_command > 0 {
                 let data = input[0];
                 input = &input[1..];
                 match self.remaining_command {

@@ -57,28 +57,32 @@ fn semver_tag(build: &str) -> String {
     tag
 }
 
-/// `26.11.10-xrust.v42`: the Xray version with the core name and build as a
-/// semver pre-release. This is what Remnawave Node reports as the core version.
+/// `xrust-v45`: the core name and build tag without the Xray compatibility
+/// prefix or commit hash (when built from a release tag like `v45`).
+///
+/// This is what Remnawave Node, gRPC, and the first line of `xrust version`
+/// report as the core version.
 pub fn core_version() -> String {
-    format!("{XRAY}-xrust.{}", semver_tag(BUILD))
+    core_version_for(BUILD)
 }
 
-/// `XRUST Core 26.11.10-xrust.v42 (build v42)`: the first line of `xrust version`
-/// and the text of the start message.
-///
-/// Remnawave Node feeds the first line of `version` to
-/// `semver.coerce(line, {includePrerelease: true})` and shows the result as the
-/// core version, so the first version in the line carries the name of the core:
-/// the panel shows `26.11.10-xrust.v42` instead of a bare `26.11.10`.
+fn core_version_for(build: &str) -> String {
+    let trimmed = build.trim();
+    let without_prefix = trimmed.strip_prefix("xrust-").unwrap_or(trimmed);
+    format!("xrust-{}", semver_tag(without_prefix))
+}
+
+/// `XRUST Core xrust-v45 (build v45)`: short core identity used in the start
+/// message and as the prefix of `xrust version`.
 pub fn short() -> String {
     format!("XRUST Core {} (build {BUILD})", core_version())
 }
 
-/// The first line of `xrust version`, like Xray's
-/// `Xray 26.11.9 (Xray, Penetrates Everything.) a4a3dff (go1.26 linux/amd64)`.
+/// Detailed `xrust version` banner, keeping the Xray compatibility version and
+/// build/commit identifiers alongside `core_version()`.
 pub fn banner() -> String {
     format!(
-        "{} (Xray-core compatible, Rust native core) {COMMIT} (rustc {RUSTC} {TARGET})",
+        "{} (Xray-core {XRAY} compatible, Rust native core) {COMMIT} (rustc {RUSTC} {TARGET})",
         short()
     )
 }
@@ -87,133 +91,53 @@ pub fn banner() -> String {
 mod tests {
     use super::*;
 
-    /// `semver.valid(semver.coerce(text, {includePrerelease: true}))` from the
-    /// `semver` package as used by Remnawave Node: the first `X.Y.Z` not glued to
-    /// other digits, followed by the longest valid `-pre.release` (a numeric
-    /// identifier with a leading zero ends it). Build metadata is dropped.
-    fn coerce(text: &str) -> Option<String> {
-        let bytes = text.as_bytes();
-        let digits = |from: usize| {
-            bytes[from..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count()
-        };
-        for start in 0..bytes.len() {
-            if !bytes[start].is_ascii_digit() || (start > 0 && bytes[start - 1].is_ascii_digit()) {
-                continue;
-            }
-            let mut end = start;
-            let mut parts = Vec::new();
-            for index in 0..3 {
-                if index > 0 {
-                    if bytes.get(end) != Some(&b'.') {
-                        break;
-                    }
-                    end += 1;
-                }
-                let count = digits(end);
-                if count == 0 {
-                    break;
-                }
-                parts.push(text[end..end + count].parse::<u64>().ok()?.to_string());
-                end += count;
-            }
-            if parts.len() != 3 || bytes.get(end).is_some_and(u8::is_ascii_digit) {
-                continue;
-            }
-            let mut version = parts.join(".");
-            if bytes.get(end) == Some(&b'-') {
-                let mut identifiers = Vec::new();
-                let mut at = end + 1;
-                loop {
-                    let len = bytes[at..]
-                        .iter()
-                        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
-                        .count();
-                    let id = &text[at..at + len];
-                    let numeric = id.bytes().all(|b| b.is_ascii_digit());
-                    if id.is_empty() || (numeric && id.len() > 1 && id.starts_with('0')) {
-                        break;
-                    }
-                    identifiers.push(id);
-                    at += len;
-                    if bytes.get(at) != Some(&b'.') {
-                        break;
-                    }
-                    at += 1;
-                }
-                if !identifiers.is_empty() {
-                    version = format!("{version}-{}", identifiers.join("."));
-                }
-            }
-            return Some(version);
-        }
-        None
-    }
-
-    fn banner_for(build: &str) -> String {
-        format!(
-            "XRUST Core {XRAY}-xrust.{} (build {build}) (Xray-core compatible, Rust native core) {COMMIT} (rustc {RUSTC} {TARGET})",
-            semver_tag(build)
-        )
-    }
-
     #[test]
-    fn coerce_follows_semver() {
-        assert_eq!(
-            coerce("Xray 26.11.9 (Xray, Penetrates Everything.) a4a3dff").unwrap(),
-            "26.11.9"
-        );
-        assert_eq!(coerce("v 1.2.3-rc.1+meta").unwrap(), "1.2.3-rc.1");
-        assert_eq!(coerce("1.2.3-xrust.042 x").unwrap(), "1.2.3-xrust");
-        assert_eq!(coerce("a 1.2.3-a-1.b x").unwrap(), "1.2.3-a-1.b");
-    }
-
-    #[test]
-    fn panel_version_names_the_core() {
-        for (build, tag) in [
-            ("v42", "v42"),
-            ("v42-20-g37cc219", "v42-20-g37cc219"),
-            ("v42-dirty", "v42-dirty"),
-            ("v42-20-g37cc219-dirty", "v42-20-g37cc219-dirty"),
-            ("unknown", "unknown"),
-            ("37cc219", "37cc219"),
-            ("v42+local build", "v42-local-build"),
-            ("1.042.0", "1.42.0"),
-            ("..", "unknown"),
-            ("", "unknown"),
+    fn release_tag_formats_as_xrust_v_n() {
+        for (build, expected) in [
+            ("v45", "xrust-v45"),
+            ("v46", "xrust-v46"),
+            ("v47", "xrust-v47"),
+            ("xrust-v45", "xrust-v45"),
+            ("v45-20-g37cc219", "xrust-v45-20-g37cc219"),
+            ("v45-dirty", "xrust-v45-dirty"),
+            ("v45-20-g37cc219-dirty", "xrust-v45-20-g37cc219-dirty"),
+            ("unknown", "xrust-unknown"),
+            ("37cc219", "xrust-37cc219"),
+            ("v45+local build", "xrust-v45-local-build"),
+            ("1.042.0", "xrust-1.42.0"),
+            ("..", "xrust-unknown"),
+            ("", "xrust-unknown"),
         ] {
-            assert_eq!(semver_tag(build), tag, "{build}");
-            let banner = banner_for(build);
-            let shown = coerce(&banner).unwrap();
-            assert_eq!(shown, format!("{XRAY}-xrust.{tag}"), "{banner}");
-            assert!(shown.contains("xrust"), "{banner}");
+            let actual = core_version_for(build);
+            assert_eq!(actual, expected, "{build}");
+            assert!(!actual.contains(XRAY), "{actual}");
         }
     }
 
     #[test]
-    fn this_build_reaches_the_panel_whole() {
-        let banner = banner();
-        assert_eq!(coerce(&banner).unwrap(), core_version(), "{banner}");
-        assert!(core_version().starts_with(&format!("{XRAY}-xrust.")));
+    fn core_version_has_xrust_prefix_without_xray_compat() {
+        let ver = core_version();
+        assert!(ver.starts_with("xrust-"), "{ver}");
+        assert!(!ver.contains(XRAY), "{ver}");
     }
 
     #[test]
-    fn xray_version_leads_the_banner() {
-        // version.min/max and the panel compare against the Xray version.
+    fn banner_keeps_xray_compat_and_build_info() {
+        let short = short();
         let banner = banner();
-        let shown = coerce(&banner).unwrap();
-        assert_eq!(shown.split('-').next().unwrap(), XRAY, "{banner}");
-    }
-
-    #[test]
-    fn banner_names_the_build() {
-        assert!(short().contains(&format!("build {BUILD})")));
+        assert!(short.contains(&core_version()), "{short}");
+        assert!(short.contains(&format!("build {BUILD})")), "{short}");
         assert!(!BUILD.is_empty() && !COMMIT.is_empty());
         // install.py and xrust-updater.sh recognise the core by these words.
-        let banner = banner();
-        assert!(banner.contains("XRUST") && banner.contains("Rust"));
-        assert!(banner.starts_with("XRUST Core "));
+        assert!(banner.starts_with("XRUST Core "), "{banner}");
+        assert!(banner.contains(&core_version()), "{banner}");
+        assert!(
+            banner.contains("XRUST") && banner.contains("Rust"),
+            "{banner}"
+        );
+        assert!(banner.contains(XRAY), "{banner}");
+        assert!(banner.contains(COMMIT), "{banner}");
+        assert!(banner.contains(RUSTC), "{banner}");
+        assert!(banner.contains(TARGET), "{banner}");
     }
 }

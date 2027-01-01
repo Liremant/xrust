@@ -284,7 +284,11 @@ impl ShadowTlsHmac {
 
     /// Verifies `expected_tag` against `payload` in constant time.
     /// Only advances the rolling state if verification succeeds.
-    pub fn verify_and_advance(&mut self, expected_tag: &[u8; HMAC_TAG_LEN], payload: &[u8]) -> bool {
+    pub fn verify_and_advance(
+        &mut self,
+        expected_tag: &[u8; HMAC_TAG_LEN],
+        payload: &[u8],
+    ) -> bool {
         let mut candidate = self.ctx.clone();
         candidate.update(payload);
         let digest = candidate.clone().sign();
@@ -318,7 +322,9 @@ pub struct ParsedServerHello {
 }
 
 /// Reads a single raw TLS record (`header[5] + body`) from `reader`.
-pub async fn read_tls_record<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, [u8; 2], Vec<u8>)> {
+pub async fn read_tls_record<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(u8, [u8; 2], Vec<u8>)> {
     let mut header = [0u8; TLS_RECORD_HEADER_LEN];
     reader
         .read_exact(&mut header)
@@ -371,22 +377,37 @@ pub fn parse_client_hello(record_body: &[u8]) -> Result<ParsedClientHello> {
     pos += 34;
 
     // legacy_session_id
-    ensure!(body.len() >= pos + 1, "ClientHello missing session_id length");
+    ensure!(
+        body.len() >= pos + 1,
+        "ClientHello missing session_id length"
+    );
     let sid_len = body[pos] as usize;
     pos += 1;
-    ensure!(body.len() >= pos + sid_len, "ClientHello truncated session_id");
+    ensure!(
+        body.len() >= pos + sid_len,
+        "ClientHello truncated session_id"
+    );
     let session_id = body[pos..pos + sid_len].to_vec();
     pos += sid_len;
 
     // cipher_suites
-    ensure!(body.len() >= pos + 2, "ClientHello missing cipher_suites length");
+    ensure!(
+        body.len() >= pos + 2,
+        "ClientHello missing cipher_suites length"
+    );
     let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    ensure!(body.len() >= pos + cs_len, "ClientHello truncated cipher_suites");
+    ensure!(
+        body.len() >= pos + cs_len,
+        "ClientHello truncated cipher_suites"
+    );
     pos += cs_len;
 
     // compression_methods
-    ensure!(body.len() >= pos + 1, "ClientHello missing compression_methods");
+    ensure!(
+        body.len() >= pos + 1,
+        "ClientHello missing compression_methods"
+    );
     let cm_len = body[pos] as usize;
     pos += 1;
     ensure!(
@@ -464,10 +485,16 @@ pub fn parse_server_hello(record_body: &[u8]) -> Result<ParsedServerHello> {
     server_random.copy_from_slice(&body[2..34]);
 
     let mut pos = 34;
-    ensure!(body.len() >= pos + 1, "ServerHello missing session_id length");
+    ensure!(
+        body.len() >= pos + 1,
+        "ServerHello missing session_id length"
+    );
     let sid_len = body[pos] as usize;
     pos += 1;
-    ensure!(body.len() >= pos + sid_len, "ServerHello truncated session_id");
+    ensure!(
+        body.len() >= pos + sid_len,
+        "ServerHello truncated session_id"
+    );
     pos += sid_len;
 
     // cipher_suite (2) + compression_method (1)
@@ -620,9 +647,16 @@ pub fn unframe_app_data_body<'a>(
 /// Read-side state machine for `ShadowTlsStream`.
 enum ReadState {
     /// Reading the 5-byte TLS record header.
-    Header { buf: [u8; TLS_RECORD_HEADER_LEN], pos: usize },
+    Header {
+        buf: [u8; TLS_RECORD_HEADER_LEN],
+        pos: usize,
+    },
     /// Reading the record body of length `len` into `ShadowTlsStream::read_buf`.
-    Body { content_type: u8, len: usize, pos: usize },
+    Body {
+        content_type: u8,
+        len: usize,
+        pos: usize,
+    },
 }
 
 /// Authenticated ShadowTLS v3 stream wrapping an underlying async stream.
@@ -707,10 +741,7 @@ impl<S: AsyncRead + Unpin + Send> AsyncRead for ShadowTlsStream<S> {
             }
 
             match &mut this.read_state {
-                ReadState::Header {
-                    buf: hdr_buf,
-                    pos,
-                } => {
+                ReadState::Header { buf: hdr_buf, pos } => {
                     while *pos < TLS_RECORD_HEADER_LEN {
                         let mut rb = ReadBuf::new(&mut hdr_buf[*pos..]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
@@ -805,7 +836,9 @@ impl<S: AsyncRead + Unpin + Send> AsyncRead for ShadowTlsStream<S> {
                         other => {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                format!("unexpected TLS record type 0x{other:02x} in ShadowTLS stream"),
+                                format!(
+                                    "unexpected TLS record type 0x{other:02x} in ShadowTLS stream"
+                                ),
                             )));
                         }
                     }
@@ -949,7 +982,12 @@ impl ShadowTlsInbound {
         self.accept_with_dialer(client, |target| async move {
             TcpStream::connect(target.addr_string())
                 .await
-                .with_context(|| format!("connect to ShadowTLS handshake server {}", target.addr_string()))
+                .with_context(|| {
+                    format!(
+                        "connect to ShadowTLS handshake server {}",
+                        target.addr_string()
+                    )
+                })
         })
         .await
     }
@@ -1041,8 +1079,7 @@ impl ShadowTlsInbound {
                 if let Ok(payload) = unframe_app_data_body(&mut read_hmac, &c_body) {
                     let initial_data = payload.to_vec();
                     drop(hs_stream);
-                    let stream =
-                        ShadowTlsStream::new(client, read_hmac, write_hmac, initial_data);
+                    let stream = ShadowTlsStream::new(client, read_hmac, write_hmac, initial_data);
                     return Ok(ShadowTlsAcceptResult::Authenticated { user, stream });
                 } else {
                     // HMAC mismatch -> active probe / replay; fall back transparently.
@@ -1106,7 +1143,10 @@ impl ShadowTlsOutbound {
             .write_all(&ch_record)
             .await
             .context("write ShadowTLS ClientHello")?;
-        stream.flush().await.context("flush ShadowTLS ClientHello")?;
+        stream
+            .flush()
+            .await
+            .context("flush ShadowTLS ClientHello")?;
 
         // Read ServerHello to obtain ServerRandom.
         let server_random = loop {
@@ -1126,7 +1166,12 @@ impl ShadowTlsOutbound {
         let read_hmac = ShadowTlsHmac::new(&self.config.password, &server_random);
         let write_hmac = ShadowTlsHmac::new(&self.config.password, &server_random);
 
-        Ok(ShadowTlsStream::new(stream, read_hmac, write_hmac, Vec::new()))
+        Ok(ShadowTlsStream::new(
+            stream,
+            read_hmac,
+            write_hmac,
+            Vec::new(),
+        ))
     }
 }
 
@@ -1166,7 +1211,12 @@ mod tests {
         handshake.put_slice(&hs_body);
 
         let mut record = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + handshake.len());
-        encode_tls_record(TLS_CONTENT_HANDSHAKE, TLS_RECORD_VERSION, &handshake, &mut record);
+        encode_tls_record(
+            TLS_CONTENT_HANDSHAKE,
+            TLS_RECORD_VERSION,
+            &handshake,
+            &mut record,
+        );
         record.to_vec()
     }
 
@@ -1212,7 +1262,8 @@ mod tests {
         assert_eq!(body_len, HMAC_TAG_LEN + b"hello shadowtls".len());
 
         // Valid unframe succeeds.
-        let payload = unframe_app_data_body(&mut reader_hmac, &wire[TLS_RECORD_HEADER_LEN..]).unwrap();
+        let payload =
+            unframe_app_data_body(&mut reader_hmac, &wire[TLS_RECORD_HEADER_LEN..]).unwrap();
         assert_eq!(payload, b"hello shadowtls");
 
         // Tampered record is rejected and does not corrupt state.
@@ -1220,7 +1271,9 @@ mod tests {
         frame_app_data_record(&mut writer_hmac, b"second message", &mut bad_wire).unwrap();
         let mut tampered = bad_wire.clone();
         tampered[TLS_RECORD_HEADER_LEN] ^= 0xff;
-        assert!(unframe_app_data_body(&mut reader_hmac, &tampered[TLS_RECORD_HEADER_LEN..]).is_err());
+        assert!(
+            unframe_app_data_body(&mut reader_hmac, &tampered[TLS_RECORD_HEADER_LEN..]).is_err()
+        );
 
         // Original untampered second record still verifies because failed verification didn't advance state.
         let payload2 =
@@ -1243,7 +1296,8 @@ mod tests {
         assert!(cfg.strict_mode);
         assert_eq!(cfg.wildcard_sni, WildcardSni::Authed);
         assert_eq!(
-            cfg.resolve_handshake_server(Some("custom.example"), false).port,
+            cfg.resolve_handshake_server(Some("custom.example"), false)
+                .port,
             8443
         );
         assert_eq!(
@@ -1306,7 +1360,10 @@ mod tests {
                     let mut buf = vec![0u8; 1024];
                     let n = stream.read(&mut buf).await.unwrap();
                     assert_eq!(&buf[..n], b"ping from shadowtls client");
-                    stream.write_all(b"pong from shadowtls server").await.unwrap();
+                    stream
+                        .write_all(b"pong from shadowtls server")
+                        .await
+                        .unwrap();
                     stream.flush().await.unwrap();
                 }
                 ShadowTlsAcceptResult::FallbackCompleted => {

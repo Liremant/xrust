@@ -400,9 +400,8 @@ impl Keys {
         if method.is_chacha() {
             let mut nonce = [0u8; CHACHA_UDP_NONCE];
             random(&mut nonce)?;
-            let mut wire = Vec::with_capacity(
-                CHACHA_UDP_NONCE + 16 + 11 + padding + 260 + data.len() + TAG,
-            );
+            let mut wire =
+                Vec::with_capacity(CHACHA_UDP_NONCE + 16 + 11 + padding + 260 + data.len() + TAG);
             wire.extend_from_slice(&nonce);
             wire.extend_from_slice(&session.to_be_bytes());
             wire.extend_from_slice(&packet.to_be_bytes());

@@ -547,7 +547,11 @@ impl Session {
         );
         let plain = self
             .recv_key
-            .open_in_place(make_nonce(counter), Aad::empty(), &mut msg[TRANSPORT_HEADER_LEN..])
+            .open_in_place(
+                make_nonce(counter),
+                Aad::empty(),
+                &mut msg[TRANSPORT_HEADER_LEN..],
+            )
             .map_err(|_| anyhow::anyhow!("transport AEAD authentication failed"))?;
         let plain_len = plain.len();
         // Check replay window ONLY after authentication succeeds (RFC 6479 / WG spec).
