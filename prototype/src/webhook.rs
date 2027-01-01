@@ -24,19 +24,40 @@ pub struct WebhookConfig {
     url: String,
     #[serde(default)]
     deduplication: u64,
+    #[serde(default)]
+    headers: Option<HashMap<String, String>>,
 }
 
 impl WebhookConfig {
     pub(crate) fn new(url: String, deduplication: u64) -> Self {
-        Self { url, deduplication }
+        Self {
+            url,
+            deduplication,
+            headers: None,
+        }
     }
 }
 
 const MAX_SEEN: usize = 4096;
 
+#[derive(Clone)]
+enum WebhookEndpoint {
+    Abstract {
+        address: String,
+        path: String,
+    },
+    Http {
+        https: bool,
+        host: String,
+        port: u16,
+        host_header: String,
+        path: String,
+    },
+}
+
 pub struct Webhook {
-    address: String,
-    path: String,
+    endpoint: WebhookEndpoint,
+    headers: Vec<(String, String)>,
     dedup: Duration,
     seen: Mutex<HashMap<String, Instant>>,
     slots: Arc<Semaphore>,
@@ -45,20 +66,47 @@ pub struct Webhook {
 
 impl Webhook {
     pub fn compile(config: WebhookConfig) -> Result<Self> {
-        let (address, path) = config
-            .url
-            .strip_prefix('@')
-            .and_then(|url| url.split_once(':'))
-            .context("expected Remnanode webhook socket")?;
-        ensure!(
-            !address.is_empty()
-                && path.starts_with("/internal/webhook?")
-                && !path.contains(['\r', '\n', ' ']),
-            "invalid Remnanode webhook path"
-        );
+        let mut headers = Vec::new();
+        if let Some(map) = config.headers {
+            for (name, value) in map {
+                ensure!(
+                    !name.is_empty()
+                        && !name.contains(['\r', '\n', ':', ' ', '\t'])
+                        && !value.contains(['\r', '\n']),
+                    "invalid webhook header {name:?}"
+                );
+                headers.push((name, value));
+            }
+        }
+        let endpoint = if let Some(rest) = config.url.strip_prefix('@') {
+            let (address, path) = rest
+                .split_once(':')
+                .context("expected Remnanode webhook socket")?;
+            ensure!(
+                !address.is_empty()
+                    && path.starts_with("/internal/webhook?")
+                    && !path.contains(['\r', '\n', ' ']),
+                "invalid Remnanode webhook path"
+            );
+            WebhookEndpoint::Abstract {
+                address: address.into(),
+                path: path.into(),
+            }
+        } else if config.url.starts_with("http://") || config.url.starts_with("https://") {
+            let (https, host, port, host_header, path) = parse_http_url(&config.url)?;
+            WebhookEndpoint::Http {
+                https,
+                host,
+                port,
+                host_header,
+                path,
+            }
+        } else {
+            bail!("expected Remnanode webhook socket (@...) or http(s):// URL");
+        };
         Ok(Self {
-            address: address.into(),
-            path: path.into(),
+            endpoint,
+            headers,
             dedup: Duration::from_secs(config.deduplication),
             seen: Mutex::new(HashMap::new()),
             slots: Arc::new(Semaphore::new(64)),
@@ -167,23 +215,69 @@ impl Webhook {
             ban_duration_sec,
         )
         .to_string();
-        let address = self.address.clone();
-        let path = self.path.clone();
+        let endpoint = self.endpoint.clone();
+        let headers = self.headers.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let send = async {
-                let mut stream = connect_abstract(&address).await?;
-                let header = format!(
-                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(header.as_bytes()).await?;
-                stream.write_all(body.as_bytes()).await?;
                 let mut response = [0; 12];
-                stream.read_exact(&mut response).await?;
+                match endpoint {
+                    WebhookEndpoint::Abstract { address, path } => {
+                        let mut stream = connect_abstract(&address).await?;
+                        let mut req = format!(
+                            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                            body.len()
+                        );
+                        for (name, value) in &headers {
+                            req.push_str(name);
+                            req.push_str(": ");
+                            req.push_str(value);
+                            req.push_str("\r\n");
+                        }
+                        req.push_str("\r\n");
+                        stream.write_all(req.as_bytes()).await?;
+                        stream.write_all(body.as_bytes()).await?;
+                        stream.read_exact(&mut response).await?;
+                    }
+                    WebhookEndpoint::Http {
+                        https,
+                        host,
+                        port,
+                        host_header,
+                        path,
+                    } => {
+                        let mut req = format!(
+                            "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                            body.len()
+                        );
+                        for (name, value) in &headers {
+                            req.push_str(name);
+                            req.push_str(": ");
+                            req.push_str(value);
+                            req.push_str("\r\n");
+                        }
+                        req.push_str("\r\n");
+                        req.push_str(&body);
+                        let tcp = TcpStream::connect((host.as_str(), port)).await?;
+                        if https {
+                            let tls_cfg = global_ban_tls_config()?;
+                            let server_name = ServerName::try_from(host)
+                                .map_err(|_| anyhow::anyhow!("invalid TLS server name"))?;
+                            let mut tls = TlsStream::connect(tcp, tls_cfg, server_name).await?;
+                            tls.write_all(req.as_bytes()).await?;
+                            tls.flush().await?;
+                            tls.read_exact(&mut response).await?;
+                        } else {
+                            let mut tcp = tcp;
+                            tcp.write_all(req.as_bytes()).await?;
+                            tcp.flush().await?;
+                            tcp.read_exact(&mut response).await?;
+                        }
+                    }
+                }
                 ensure!(
                     &response[..7] == b"HTTP/1." && response[9] == b'2',
-                    "Remnanode rejected webhook"
+                    "webhook endpoint returned non-2xx status"
                 );
                 Ok::<_, anyhow::Error>(())
             };
@@ -785,5 +879,102 @@ mod tests {
         assert_eq!(parsed_default["banDurationSec"], 900);
         assert_eq!(parsed_default["reason"], "torrent");
         assert!(parsed_default["ts"].as_u64().is_some());
+    }
+
+    #[test]
+    fn webhook_compile_accepts_http_https_and_abstract_socket() {
+        assert!(
+            Webhook::compile(WebhookConfig {
+                url: "@remnanode:/internal/webhook?token=abc".into(),
+                deduplication: 0,
+                headers: None,
+            })
+            .is_ok()
+        );
+        assert!(
+            Webhook::compile(WebhookConfig {
+                url: "http://127.0.0.1:8080/hook".into(),
+                deduplication: 10,
+                headers: Some(HashMap::from([("X-Token".into(), "secret".into())])),
+            })
+            .is_ok()
+        );
+        assert!(
+            Webhook::compile(WebhookConfig {
+                url: "https://hooks.example.com/v1/route".into(),
+                deduplication: 0,
+                headers: None,
+            })
+            .is_ok()
+        );
+        assert!(
+            Webhook::compile(WebhookConfig {
+                url: "ftp://hooks.example.com/v1".into(),
+                deduplication: 0,
+                headers: None,
+            })
+            .is_err()
+        );
+        assert!(
+            Webhook::compile(WebhookConfig {
+                url: "http://127.0.0.1:8080/hook".into(),
+                deduplication: 0,
+                headers: Some(HashMap::from([("X-Bad".into(), "val\r\nEvil: 1".into())])),
+            })
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_fire_delivers_http_post_with_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hook = Webhook::compile(WebhookConfig {
+            url: format!("http://{addr}/events?src=xrust"),
+            deduplication: 0,
+            headers: Some(HashMap::from([("X-Hook-Secret".into(), "s3cr3t".into())])),
+        })
+        .unwrap();
+        let flow = Flow {
+            inbound: "vless-in",
+            email: "bob@example.com",
+            id: Uuid::nil(),
+            route: 0,
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), 54321),
+            listener: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443),
+        };
+        let target = Target {
+            host: crate::routing::Host::Name("example.com".into()),
+            port: 443,
+        };
+        hook.fire(
+            flow,
+            0,
+            "vless",
+            "tls",
+            "tcp",
+            &target,
+            &target,
+            "direct",
+            BanScope::Local,
+            0,
+        );
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("POST /events?src=xrust HTTP/1.1\r\n"));
+        assert!(req.contains("X-Hook-Secret: s3cr3t\r\n"));
+        assert!(req.contains("\"email\":\"bob@example.com\""));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
     }
 }

@@ -50,7 +50,20 @@ use crate::vless::{put_target, read_target, vision_first};
 
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const MAX_DATAGRAM: usize = 65_507;
-const MAX_DESTINATIONS: usize = 32;
+const DEFAULT_MAX_DESTINATIONS: usize = 256;
+
+fn parse_max_destinations(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_DESTINATIONS)
+}
+
+fn max_destinations() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_max_destinations(std::env::var("XRUST_UDP_MAX_DESTINATIONS").ok().as_deref())
+    })
+}
 
 tokio::task_local! {
     /// Policy level of the session's user. Scoped by an inbound around
@@ -71,7 +84,7 @@ pub struct ContextInfo<'a> {
 }
 
 enum Sender {
-    Datagram(Arc<UdpSocket>),
+    Datagram(Arc<UdpSocket>, SocketAddr),
     Socks(Arc<UdpSocket>, Target),
     Shadowsocks(Arc<UdpSocket>, crate::shadowsocks::Remote, Target),
     Stream(Box<dyn AsyncWrite + Send + Unpin>, Option<(Target, bool)>),
@@ -114,7 +127,7 @@ impl Sender {
                 sender.send(payload).await?;
                 Ok(payload.len())
             }
-            Self::Datagram(socket) => Ok(socket.send(payload).await?),
+            Self::Datagram(socket, dest) => Ok(socket.send_to(payload, *dest).await?),
             Self::Socks(socket, target) => {
                 let mut packet = vec![0, 0, 0];
                 put_socks_target(&mut packet, target)?;
@@ -246,6 +259,7 @@ pub(crate) struct Direct {
 struct DirectRoute {
     target: Target,
     socket: Arc<UdpSocket>,
+    dest: SocketAddr,
     meter: Meter,
     active: Arc<AtomicBool>,
 }
@@ -265,7 +279,7 @@ impl Direct {
         if route.meter.shape_chunk_limit(true).is_some() {
             return false;
         }
-        match route.socket.try_send(data) {
+        match route.socket.try_send_to(data, route.dest) {
             Ok(sent) => {
                 route.active.store(true, Relaxed);
                 route.meter.add(sent, true);
@@ -310,7 +324,7 @@ impl Direct {
 
     /// Publishes the route of `target` if the slot is free.
     fn publish(&self, target: &Target, entry: &RouteEntry) {
-        let (Sender::Datagram(socket), meter, active, _) = entry else {
+        let (Sender::Datagram(socket, dest), meter, active, _) = entry else {
             return;
         };
         let mut route = self.route.lock().unwrap();
@@ -318,6 +332,7 @@ impl Direct {
             *route = Some(DirectRoute {
                 target: target.clone(),
                 socket: socket.clone(),
+                dest: *dest,
                 meter: meter.clone(),
                 active: active.clone(),
             });
@@ -626,7 +641,15 @@ async fn relay_packets_inner(
         if !routes.contains_key(&target) {
             // A refused destination or a full table drops this packet only;
             // the other destinations of the session keep working.
-            if route_count + pending.len() >= MAX_DESTINATIONS {
+            let limit = max_destinations();
+            if route_count + pending.len() >= limit {
+                crate::log::warn(
+                    "proxy/udp",
+                    &format!(
+                        "UDP session destination limit ({limit}) reached; dropping packet to {}",
+                        target.authority()
+                    ),
+                );
                 continue;
             }
             let route = match timeout(
@@ -844,7 +867,15 @@ async fn classify(
         (Detected::default(), None)
     };
     if let Some(probe) = probe {
-        if route_count + pending.len() >= MAX_DESTINATIONS {
+        let limit = max_destinations();
+        if route_count + pending.len() >= limit {
+            crate::log::warn(
+                "proxy/udp",
+                &format!(
+                    "UDP session destination limit ({limit}) reached; dropping pending QUIC packet to {}",
+                    target.authority()
+                ),
+            );
             return Ok((target, Vec::new(), detected));
         }
         pending.insert(
@@ -895,11 +926,12 @@ async fn open(
                             socket.clone(),
                             None,
                             target,
+                            true,
                             meter.clone(),
                             active.clone(),
                             replies,
                         ));
-                        (Sender::Datagram(socket), Some(abort))
+                        (Sender::Datagram(socket, addr), Some(abort))
                     }
                     Egress::Socks(proxy) => {
                         let (control, bound) = proxy.socks_udp_associate().await?;
@@ -913,6 +945,7 @@ async fn open(
                             socket.clone(),
                             Some(control),
                             target,
+                            false,
                             meter.clone(),
                             active.clone(),
                             replies,
@@ -1215,10 +1248,25 @@ fn try_recv_scratch(socket: &UdpSocket) -> std::io::Result<Option<Vec<u8>>> {
     })
 }
 
+fn try_recv_from_scratch(socket: &UdpSocket) -> std::io::Result<Option<(Vec<u8>, SocketAddr)>> {
+    UDP_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < MAX_DATAGRAM {
+            buf.resize(MAX_DATAGRAM, 0);
+        }
+        match socket.try_recv_from(&mut buf) {
+            Ok((size, peer)) => Ok(Some((buf[..size].to_vec(), peer))),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(err),
+        }
+    })
+}
+
 async fn receive_udp(
     socket: Arc<UdpSocket>,
     mut control: Option<Box<dyn crate::backend::Tunnel>>,
     target: Target,
+    full_cone: bool,
     meter: Meter,
     active: Arc<AtomicBool>,
     replies: Replies,
@@ -1235,11 +1283,26 @@ async fn receive_udp(
         if ready.is_err() {
             break;
         }
-        let bytes = match try_recv_scratch(&socket) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => continue,
-            Err(err) if transient_recv_error(&err) => continue,
-            Err(_) => break,
+        let (bytes, reply_target) = if full_cone && control.is_none() {
+            match try_recv_from_scratch(&socket) {
+                Ok(Some((bytes, peer))) => (
+                    bytes,
+                    Target {
+                        host: crate::routing::Host::Ip(peer.ip().to_canonical()),
+                        port: peer.port(),
+                    },
+                ),
+                Ok(None) => continue,
+                Err(err) if transient_recv_error(&err) => continue,
+                Err(_) => break,
+            }
+        } else {
+            match try_recv_scratch(&socket) {
+                Ok(Some(bytes)) => (bytes, target.clone()),
+                Ok(None) => continue,
+                Err(err) if transient_recv_error(&err) => continue,
+                Err(_) => break,
+            }
         };
         let data = if control.is_some() {
             let mut payload = bytes.as_slice();
@@ -1259,7 +1322,7 @@ async fn receive_udp(
         meter.shape(data.len(), false).await;
         if replies
             .send(Packet {
-                target: target.clone(),
+                target: reply_target,
                 data,
             })
             .await
@@ -1509,10 +1572,6 @@ mod sender_tests {
         let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = Target::socket(receiver.local_addr().unwrap());
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket
-            .connect(receiver.local_addr().unwrap())
-            .await
-            .unwrap();
         let socket = Arc::new(socket);
         let traffic = Arc::new(Traffic::default());
         let meter = Meter::new(
@@ -1524,7 +1583,7 @@ mod sender_tests {
         );
         let pending_task = tokio::spawn(std::future::pending::<()>());
         let entry: RouteEntry = (
-            Sender::Datagram(socket),
+            Sender::Datagram(socket, receiver.local_addr().unwrap()),
             meter,
             Arc::new(AtomicBool::new(false)),
             Some(pending_task.abort_handle()),
@@ -1695,9 +1754,8 @@ mod sender_tests {
     async fn direct_shortcut_waits_for_queued_packets_and_matching_targets() {
         let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket.connect(sink.local_addr().unwrap()).await.unwrap();
-        // tokio's try_send needs a readiness event first (in the relay, the
-        // route's first packet went out with send().await).
+        // tokio's try_send_to needs a readiness event first (in the relay, the
+        // route's first packet went out with send_to().await).
         socket.writable().await.unwrap();
         let target = Target::socket(sink.local_addr().unwrap());
         let other = example_target();
@@ -1715,7 +1773,7 @@ mod sender_tests {
             ((), task.abort_handle())
         };
         let entry: RouteEntry = (
-            Sender::Datagram(Arc::new(socket)),
+            Sender::Datagram(Arc::new(socket), sink.local_addr().unwrap()),
             meter,
             Arc::new(AtomicBool::new(false)),
             Some(abort),
@@ -1766,5 +1824,58 @@ mod sender_tests {
         assert!(rejected.downcast_ref::<PolicyRejected>().is_some());
         let transport_err = anyhow::anyhow!("connection refused");
         assert!(transport_err.downcast_ref::<PolicyRejected>().is_none());
+    }
+
+    #[test]
+    fn max_destinations_defaults_high_and_parses_override() {
+        assert_eq!(parse_max_destinations(None), DEFAULT_MAX_DESTINATIONS);
+        assert!(DEFAULT_MAX_DESTINATIONS >= 256);
+        assert_eq!(parse_max_destinations(Some("512")), 512);
+        assert_eq!(parse_max_destinations(Some("0")), DEFAULT_MAX_DESTINATIONS);
+        assert_eq!(
+            parse_max_destinations(Some("invalid")),
+            DEFAULT_MAX_DESTINATIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn receive_udp_full_cone_preserves_responder_source_port() {
+        let local = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let other_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let orig_target = Target {
+            host: crate::routing::Host::Ip("127.0.0.1".parse().unwrap()),
+            port: 9999,
+        };
+        let traffic = Arc::new(Traffic::default());
+        let meter = Meter::new(
+            Arc::clone(&traffic),
+            "in",
+            Some("direct"),
+            "udp@test",
+            "127.0.0.1".parse().unwrap(),
+        );
+        let active = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(4);
+        let task = tokio::spawn(receive_udp(
+            local.clone(),
+            None,
+            orig_target,
+            true,
+            meter,
+            active.clone(),
+            Replies::Packets(tx),
+        ));
+        other_peer
+            .send_to(b"hello-full-cone", local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let packet = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert_eq!(packet.data, b"hello-full-cone");
+        assert_eq!(packet.target.port, other_peer.local_addr().unwrap().port());
+        assert!(active.load(Relaxed));
     }
 }

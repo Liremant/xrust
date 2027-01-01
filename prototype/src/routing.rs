@@ -2347,7 +2347,7 @@ impl Router {
                 system_dns && !ips.is_empty() && std::ptr::eq(connect_target, route_target)
             });
             addresses = direct
-                .addresses_prefetched(self, connect_target, open, prefetched)
+                .addresses_prefetched_for_network(self, connect_target, open, prefetched, network)
                 .await?;
             addresses.retain(|address| {
                 self.allow

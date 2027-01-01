@@ -1084,9 +1084,14 @@ fn split_list(text: &str) -> Vec<String> {
 }
 
 impl FinalRule {
-    /// Xray `FinalRule.Apply` for a TCP connection: empty fields match everything.
-    fn matches_tcp(&self, address: SocketAddr) -> bool {
-        (self.network.is_empty() || self.network.iter().any(|n| n == "tcp"))
+    /// Xray `FinalRule.Apply` for the given network (`"tcp"` or `"udp"`):
+    /// empty fields match everything.
+    pub(crate) fn matches(&self, network: &str, address: SocketAddr) -> bool {
+        (self.network.is_empty()
+            || self
+                .network
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(network)))
             && (self.port.trim().is_empty()
                 || self.port.split(',').any(|port| {
                     let port = port.trim();
@@ -1099,6 +1104,11 @@ impl FinalRule {
                         .is_some_and(|(first, last)| (first..=last).contains(&address.port()))
                 }))
             && (self.ip.is_empty() || self.ip.iter().any(|net| net.contains(&address.ip())))
+    }
+
+    #[cfg(test)]
+    fn matches_tcp(&self, address: SocketAddr) -> bool {
+        self.matches("tcp", address)
     }
 }
 
@@ -1174,7 +1184,18 @@ impl Direct {
         target: &Target,
         allow_private: bool,
     ) -> Result<Vec<SocketAddr>> {
-        self.addresses_prefetched(router, target, allow_private, None)
+        self.addresses_prefetched_for_network(router, target, allow_private, None, "tcp")
+            .await
+    }
+
+    pub async fn addresses_for_network(
+        &self,
+        router: &Router,
+        target: &Target,
+        allow_private: bool,
+        network: &str,
+    ) -> Result<Vec<SocketAddr>> {
+        self.addresses_prefetched_for_network(router, target, allow_private, None, network)
             .await
     }
 
@@ -1191,12 +1212,25 @@ impl Direct {
     /// Like [`Self::addresses`]; `prefetched` is the system resolver's answer for
     /// `target` that routing already has, dialed when this outbound would ask the
     /// same resolver for the same name ([`Self::dials_by_system_name`]).
+    #[cfg(test)]
     pub async fn addresses_prefetched(
         &self,
         router: &Router,
         target: &Target,
         allow_private: bool,
         prefetched: Option<&[IpAddr]>,
+    ) -> Result<Vec<SocketAddr>> {
+        self.addresses_prefetched_for_network(router, target, allow_private, prefetched, "tcp")
+            .await
+    }
+
+    pub async fn addresses_prefetched_for_network(
+        &self,
+        router: &Router,
+        target: &Target,
+        allow_private: bool,
+        prefetched: Option<&[IpAddr]>,
+        network: &str,
     ) -> Result<Vec<SocketAddr>> {
         if let Some(ips) = prefetched
             && self.dials_by_system_name(target)
@@ -1205,7 +1239,7 @@ impl Direct {
                 .iter()
                 .map(|ip| SocketAddr::new(*ip, target.port))
                 .collect();
-            return self.permitted(addresses, allow_private);
+            return self.permitted(addresses, allow_private, network);
         }
         let redirected;
         let effective = if self.redirect_host.is_some() || self.redirect_port != 0 {
@@ -1230,19 +1264,20 @@ impl Direct {
             self.target_strategy
         };
         let addresses = router.resolve_as(effective, strategy).await?;
-        self.permitted(addresses, allow_private)
+        self.permitted(addresses, allow_private, network)
     }
 
     fn permitted(
         &self,
         mut addresses: Vec<SocketAddr>,
         allow_private: bool,
+        network: &str,
     ) -> Result<Vec<SocketAddr>> {
         addresses.retain(|address| {
             let matched = self
                 .final_rules
                 .iter()
-                .find(|rule| rule.matches_tcp(*address));
+                .find(|rule| rule.matches(network, *address));
             match matched {
                 Some(rule) => rule.action == "allow",
                 None => allow_private || !private_address(address.ip()),
@@ -1280,6 +1315,8 @@ impl Direct {
         Ok(socket)
     }
 
+    /// Opens an unconnected UDP socket bound to `sendThrough` (or unspecified)
+    /// so full-cone NAT replies from any remote IP/port are accepted.
     pub async fn udp_socket(&self, address: SocketAddr) -> Result<UdpSocket> {
         let source = match self.send_through {
             Some(source) if source.is_ipv4() != address.is_ipv4() => {
@@ -1295,11 +1332,10 @@ impl Direct {
             &self.sockopt.interface,
         )
         .await?;
-        socket.connect(address).await?;
         for noise in &self.compiled_noises {
             if noise.matches(address) {
                 let data = noise.bytes();
-                let _ = socket.send(&data).await;
+                let _ = socket.send_to(&data, address).await;
                 let delay = noise.delay.random();
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_millis(delay as u64)).await;
@@ -4933,7 +4969,7 @@ mod send_through_tests {
         assert_eq!(hit("8.8.8.8:8080"), Some("block"));
         assert_eq!(hit("8.8.8.8:443"), None);
         assert_eq!(hit("192.168.1.1:8443"), Some("allow"));
-        // A rule restricted to UDP never matches this TCP dial.
+        // A rule restricted to UDP never matches TCP, and matches UDP.
         let udp = FinalRule::try_from(
             serde_json::from_value::<FinalRuleConfig>(
                 json!({"action": "block", "network": ["udp"]}),
@@ -4942,6 +4978,80 @@ mod send_through_tests {
         )
         .unwrap();
         assert!(!udp.matches_tcp("1.1.1.1:53".parse().unwrap()));
+        assert!(udp.matches("udp", "1.1.1.1:53".parse().unwrap()));
+        assert!(!udp.matches("tcp", "1.1.1.1:53".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn final_rules_network_udp_blocks_udp_only() {
+        let direct = freedom_with(json!({
+            "firewall": [
+                {"action": "block", "network": "udp", "port": "53"},
+                {"action": "block", "network": "tcp", "port": "25"},
+            ]
+        }));
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        let dns_target = Target {
+            host: Host::Ip("1.1.1.1".parse().unwrap()),
+            port: 53,
+        };
+        assert!(
+            direct
+                .addresses_for_network(&router, &dns_target, true, "udp")
+                .await
+                .is_err()
+        );
+        assert!(
+            direct
+                .addresses_for_network(&router, &dns_target, true, "tcp")
+                .await
+                .is_ok()
+        );
+        let smtp_target = Target {
+            host: Host::Ip("1.1.1.1".parse().unwrap()),
+            port: 25,
+        };
+        assert!(
+            direct
+                .addresses_for_network(&router, &smtp_target, true, "tcp")
+                .await
+                .is_err()
+        );
+        assert!(
+            direct
+                .addresses_for_network(&router, &smtp_target, true, "udp")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn freedom_udp_socket_is_full_cone_unconnected() {
+        let direct = freedom_with(json!({}));
+        let dest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = direct.udp_socket(dest.local_addr().unwrap()).await.unwrap();
+        let local = sock.local_addr().unwrap();
+
+        sock.send_to(b"ping", dest.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, from) = dest.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        assert_eq!(from.port(), local.port());
+
+        // Reply from a different port (full-cone NAT behavior) must be received.
+        other_peer.send_to(b"pong", from).await.unwrap();
+        let (n, reply_from) = sock.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"pong");
+        assert_eq!(reply_from, other_peer.local_addr().unwrap());
     }
 
     #[tokio::test]
