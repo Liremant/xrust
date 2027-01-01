@@ -42,6 +42,10 @@ const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SESSION_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum time allowed to read a single `packet-up` POST body.
 const PACKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time a newly opened XHTTP tunnel may sit idle before sending initial
+/// (pre-auth) payload bytes, preventing unauthenticated clients from holding
+/// tunnel slots until the 300s/120s idle timeout.
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_WINDOW: u32 = bdp::H2_BASE_WINDOW;
 
@@ -518,10 +522,17 @@ pub struct Stream {
     /// How the upload ended, met while filling a read that already had data; the
     /// next read reports it.
     ended: Option<io::Result<()>>,
+    /// Deadline for receiving the first non-empty bytes on a newly opened tunnel.
+    /// Cleared as soon as initial data arrives.
+    first_read_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Stream {
     fn new(source: Source, sink: Sink) -> Self {
+        Self::with_first_read_timeout(source, sink, PRE_AUTH_TIMEOUT)
+    }
+
+    fn with_first_read_timeout(source: Source, sink: Sink, timeout: Duration) -> Self {
         Self {
             source,
             sink,
@@ -530,6 +541,7 @@ impl Stream {
             writing: false,
             closed: false,
             ended: None,
+            first_read_deadline: Some(Box::pin(tokio::time::sleep(timeout))),
         }
     }
 
@@ -581,13 +593,30 @@ impl AsyncRead for Stream {
         }
         while self.pending.is_empty() {
             match self.poll_source(cx) {
-                Poll::Ready(Some(data)) => self.pending = data?,
+                Poll::Ready(Some(data)) => {
+                    let data = data?;
+                    if !data.is_empty() {
+                        self.first_read_deadline = None;
+                    }
+                    self.pending = data;
+                }
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 // Nothing else ends an upload queue whose client has left.
                 Poll::Pending if matches!(self.source, Source::Queue(_)) && self.poll_gone(cx) => {
                     return Poll::Ready(Ok(()));
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if let Some(deadline) = &mut self.first_read_deadline
+                        && deadline.as_mut().poll(cx).is_ready()
+                    {
+                        self.first_read_deadline = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "xhttp pre-auth tunnel timed out waiting for initial data",
+                        )));
+                    }
+                    return Poll::Pending;
+                }
             }
         }
         loop {
@@ -743,27 +772,24 @@ async fn receive_packet(
         return Ok((StatusCode::TOO_MANY_REQUESTS, false));
     }
     if wants_body {
+        // Never reserve the full untrusted Content-Length upfront before bytes
+        // arrive; cap pre-allocation and incremental budget reservations to CHUNK.
+        let max_total = declared
+            .map(|length| before.saturating_add(length as usize).min(config.max_post))
+            .unwrap_or(config.max_post);
         if let Some(length) = declared {
-            let total = before + length as usize;
-            let extra = total.saturating_sub(reserved.len);
-            if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
-                return Ok((StatusCode::TOO_MANY_REQUESTS, false));
-            }
-            // One allocation of the declared size: growth by doubling leaves up to
-            // twice the packet resident for as long as it waits in the queue.
-            data.reserve_exact(length as usize);
+            data.reserve((length as usize).min(CHUNK));
         }
         let mut body = body;
         loop {
-            if declared.is_none() {
-                // Make room for the next bounded read chunk before asking the
-                // transport for it, so blocked uploads hold no unaccounted body.
-                let target = data.len().saturating_add(CHUNK).min(config.max_post);
-                if target > reserved.len {
-                    let extra = target - reserved.len;
-                    if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
-                        return Ok((StatusCode::TOO_MANY_REQUESTS, false));
-                    }
+            // Make room for at most one bounded read chunk ahead before asking
+            // the transport for it, so stalled uploads with large Content-Length
+            // cannot exhaust the shared buffer budget before sending bytes.
+            let target = data.len().saturating_add(CHUNK).min(max_total);
+            if target > reserved.len {
+                let extra = target - reserved.len;
+                if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
+                    return Ok((StatusCode::TOO_MANY_REQUESTS, false));
                 }
             }
             let next = timeout_at(deadline, std::future::poll_fn(|cx| body.poll_data(cx))).await;
@@ -1657,5 +1683,82 @@ mod window_tests {
             20_000_000,
             session_buffer_limit(&config)
         ));
+    }
+
+    #[tokio::test]
+    async fn pre_auth_tunnel_times_out_without_initial_data() {
+        let (_packets, queue_rx) = mpsc::channel(4);
+        let source = Source::Queue(Box::new(Queue {
+            packets: queue_rx,
+            early: BTreeMap::new(),
+            next: 0,
+            limit: 4,
+            stream: None,
+        }));
+        let (pipe, _peer) = tokio::io::duplex(1024);
+        let (_gone_tx, gone_rx) = oneshot::channel();
+        let mut stream = Stream::with_first_read_timeout(
+            source,
+            Sink::Pipe(pipe, gone_rx),
+            Duration::from_millis(40),
+        );
+        let mut buf = [0u8; 16];
+        let err = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn pre_auth_tunnel_clears_timeout_after_initial_data() {
+        let (packets, queue_rx) = mpsc::channel(4);
+        let source = Source::Queue(Box::new(Queue {
+            packets: queue_rx,
+            early: BTreeMap::new(),
+            next: 0,
+            limit: 4,
+            stream: None,
+        }));
+        let (pipe, _peer) = tokio::io::duplex(1024);
+        let (_gone_tx, gone_rx) = oneshot::channel();
+        let mut stream = Stream::with_first_read_timeout(
+            source,
+            Sink::Pipe(pipe, gone_rx),
+            Duration::from_millis(50),
+        );
+
+        let global = Arc::new(AtomicUsize::new(0));
+        let sess = Arc::new(AtomicUsize::new(0));
+        packets
+            .send(Packet::Data(
+                0,
+                BudgetedBytes {
+                    bytes: Bytes::from_static(b"hello"),
+                    len: 0,
+                    global: global.clone(),
+                    session: sess.clone(),
+                },
+            ))
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 16];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        // Wait past the initial pre-auth timeout; subsequent reads must still succeed.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        packets
+            .send(Packet::Data(
+                1,
+                BudgetedBytes {
+                    bytes: Bytes::from_static(b"world"),
+                    len: 0,
+                    global,
+                    session: sess,
+                },
+            ))
+            .await
+            .unwrap();
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"world");
     }
 }

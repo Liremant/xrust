@@ -401,25 +401,41 @@ impl ConfigReloader {
         true
     }
 
-    /// Resolves when an inbound task exits on its own. Inbounds stopped by a
-    /// reload or shutdown leave `running` first, so they are never reported.
+    /// Monitors inbound listener tasks. When a single inbound exits on its own,
+    /// the failure is logged and the failed inbound is isolated so other healthy
+    /// inbounds continue serving. Only resolves with an error if all inbounds
+    /// have exited.
     pub async fn wait_inbound_failure(&self) -> anyhow::Error {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let mut mgr = self.inbounds.lock().await;
+            let mut last_error = None;
+            let mut dead_tags = Vec::new();
             for (tag, running) in &mut mgr.running {
-                let Some(index) = running.tasks.iter().position(|task| task.is_finished()) else {
-                    continue;
-                };
-                let context = format!(
-                    "inbound '{}' unexpectedly exited",
-                    crate::state::display_tag(tag)
-                );
-                return match running.tasks.swap_remove(index).await {
-                    Ok(Ok(())) => anyhow::anyhow!(context),
-                    Ok(Err(error)) => error.context(context),
-                    Err(error) => anyhow::Error::new(error).context(context),
-                };
+                while let Some(index) = running.tasks.iter().position(|task| task.is_finished()) {
+                    let context = format!(
+                        "inbound '{}' unexpectedly exited",
+                        crate::state::display_tag(tag)
+                    );
+                    let err = match running.tasks.swap_remove(index).await {
+                        Ok(Ok(())) => anyhow::anyhow!(context),
+                        Ok(Err(error)) => error.context(context),
+                        Err(error) => anyhow::Error::new(error).context(context),
+                    };
+                    crate::log::error("inbound", &format!("{err:#}"));
+                    last_error = Some(err);
+                }
+                if running.tasks.is_empty() {
+                    dead_tags.push(tag.clone());
+                }
+            }
+            for tag in dead_tags {
+                mgr.running.remove(&tag);
+            }
+            if let Some(err) = last_error
+                && mgr.running.is_empty()
+            {
+                return err;
             }
         }
     }
@@ -777,13 +793,23 @@ impl ConfigReloader {
                         // with exactly the configured users (the old ones were cancelled).
                         existing_users.write().unwrap().clear();
                         config_users.clear();
+                        self.state.removed_users.write().unwrap().remove(&tag);
                     }
                     if !dynamic_tags.contains(&tag) {
+                        let removed_users = self
+                            .state
+                            .removed_users
+                            .read()
+                            .unwrap()
+                            .get(&tag)
+                            .cloned()
+                            .unwrap_or_default();
                         sync_vless_users(
                             existing_users,
                             &inbound.users,
                             &self.state.stats,
                             config_users,
+                            &removed_users,
                         );
                     }
                     let mut updated = inbound;
@@ -1209,11 +1235,14 @@ fn carry_users(old: &RunningKind, new: &RunningKind, stats: &crate::state::Traff
 
 /// Brings `existing` to the configured users. Users that were not configured at the
 /// previous start/reload (added through gRPC AddUser) are kept, as Xray keeps them.
+/// Users that were explicitly removed through gRPC RemoveUser (`removed_users`) are
+/// not resurrected on reload.
 fn sync_vless_users(
     existing: &Users,
     next: &Users,
     stats: &crate::state::Traffic,
     config_users: &mut HashSet<uuid::Uuid>,
+    removed_users: &HashSet<uuid::Uuid>,
 ) {
     let next_guard = next.read().unwrap();
     let mut old_guard = existing.write().unwrap();
@@ -1232,6 +1261,9 @@ fn sync_vless_users(
         }
     });
     for (key, new_user) in next_guard.iter() {
+        if removed_users.contains(key) {
+            continue;
+        }
         if let Some(old_user) = old_guard.get(key)
             && !old_user.is_dynamic()
             && old_user.id == new_user.id
@@ -2168,7 +2200,13 @@ mod tests {
             let resolver = resolver.clone();
             async move {
                 resolver
-                    .lookup_with(name, true, true, |_, _| true, |_, _| true)
+                    .lookup_with(
+                        name,
+                        true,
+                        true,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default()),
+                    )
                     .await
                     .unwrap()
             }
@@ -2824,12 +2862,13 @@ mod tests {
         let Backend::Native(router) = backend.as_ref() else {
             panic!("native backend expected");
         };
-        // Server replies are on by default, client advertisement is opt-in.
+        // Hints are disabled by default on both server and client until explicitly enabled.
         assert!(!router.hints_enabled());
-        assert!(state.stats.load_sampler.current_hint().is_some());
+        assert!(state.stats.load_sampler.current_hint().is_none());
         config["hints"] = serde_json::json!({});
         reloader.reload_value(config.clone()).await.unwrap();
         assert!(router.hints_enabled());
+        assert!(state.stats.load_sampler.current_hint().is_some());
 
         config["hints"] = serde_json::json!({"enabled": false});
         reloader.reload_value(config.clone()).await.unwrap();
@@ -3045,7 +3084,13 @@ mod tests {
             .clone();
         // New config only lists `a`.
         let next = user_map(&[(cfg_a, "a")]);
-        sync_vless_users(&existing, &next, &traffic, &mut config_users);
+        sync_vless_users(
+            &existing,
+            &next,
+            &traffic,
+            &mut config_users,
+            &HashSet::new(),
+        );
         let guard = existing.read().unwrap();
         assert!(guard.contains_key(&crate::state::user_key(uuid::Uuid::from_u128(api))));
         assert!(guard.contains_key(&crate::state::user_key(uuid::Uuid::from_u128(cfg_a))));
@@ -3061,6 +3106,84 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), b_user.revoked())
             .await
             .expect("removed config user must be cancelled");
+    }
+
+    #[tokio::test]
+    async fn sync_vless_users_respects_api_removed_users() {
+        let traffic = crate::state::Traffic::default();
+        let (cfg_a, cfg_b) = (10, 20);
+        let key_a = crate::state::user_key(uuid::Uuid::from_u128(cfg_a));
+        let key_b = crate::state::user_key(uuid::Uuid::from_u128(cfg_b));
+        // Simulate `cfg_b` having been removed via gRPC RemoveUser.
+        let existing = user_map(&[(cfg_a, "a")]);
+        let mut config_users: HashSet<uuid::Uuid> = [key_a, key_b].into_iter().collect();
+        let removed_users: HashSet<uuid::Uuid> = [key_b].into_iter().collect();
+
+        // Reload with the original config that still lists both `a` and `b`.
+        let next = user_map(&[(cfg_a, "a"), (cfg_b, "b")]);
+        sync_vless_users(
+            &existing,
+            &next,
+            &traffic,
+            &mut config_users,
+            &removed_users,
+        );
+
+        let guard = existing.read().unwrap();
+        assert!(guard.contains_key(&key_a));
+        assert!(
+            !guard.contains_key(&key_b),
+            "API-removed user must not reappear after config reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_inbound_failure_isolates_single_dead_listener() {
+        let _log = crate::log::test_log_guard();
+        let port1 = free_tcp_port();
+        let port2 = free_tcp_port();
+        let config = serde_json::json!({
+            "inbounds": [
+                {"tag": "socks-1", "protocol": "socks", "listen": "127.0.0.1", "port": port1},
+                {"tag": "socks-2", "protocol": "socks", "listen": "127.0.0.1", "port": port2}
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&config).await;
+
+        // Abort only `socks-1`; `socks-2` remains healthy.
+        {
+            let mgr = reloader.inbounds.lock().await;
+            mgr.running["socks-1"]
+                .tasks
+                .iter()
+                .for_each(|task| task.abort());
+        }
+        // wait_inbound_failure must NOT terminate the process while `socks-2` is alive.
+        let res =
+            tokio::time::timeout(Duration::from_secs(3), reloader.wait_inbound_failure()).await;
+        assert!(
+            res.is_err(),
+            "single dead listener must be isolated while other inbounds are healthy"
+        );
+        {
+            let mgr = reloader.inbounds.lock().await;
+            assert!(!mgr.running.contains_key("socks-1"));
+            assert!(mgr.running.contains_key("socks-2"));
+        }
+
+        // Now abort the last remaining inbound; wait_inbound_failure should report the failure.
+        {
+            let mgr = reloader.inbounds.lock().await;
+            mgr.running["socks-2"]
+                .tasks
+                .iter()
+                .for_each(|task| task.abort());
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), reloader.wait_inbound_failure())
+            .await
+            .expect("all dead inbounds must be reported");
+        assert!(error.to_string().contains("socks-2"), "{error:#}");
     }
 
     #[test]

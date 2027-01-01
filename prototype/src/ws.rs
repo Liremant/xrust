@@ -1228,10 +1228,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Ws<S> {
         let size = bytes.len().min(64 * 1024);
         self.outgoing.extend_from_slice(&bytes[..size]);
         let payload = self.outgoing.split().freeze();
-        Pin::new(&mut self.stream)
-            .start_send(Message::Binary(payload))
-            .map_err(io_error)?;
-        Poll::Ready(Ok(size))
+        match Pin::new(&mut self.stream).start_send(Message::Binary(payload)) {
+            Ok(()) => Poll::Ready(Ok(size)),
+            Err(Error::WriteBufferFull(_)) => {
+                ready!(Pin::new(&mut self.stream).poll_flush(cx)).map_err(io_error)?;
+                self.outgoing.extend_from_slice(&bytes[..size]);
+                let retry_payload = self.outgoing.split().freeze();
+                Pin::new(&mut self.stream)
+                    .start_send(Message::Binary(retry_payload))
+                    .map_err(io_error)?;
+                Poll::Ready(Ok(size))
+            }
+            Err(err) => Poll::Ready(Err(io_error(err))),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

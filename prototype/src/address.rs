@@ -54,6 +54,36 @@ pub fn protect_raw_fd(_fd: i32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Connects a TCP stream to `address` with outbound socket options applied.
+pub async fn connect_tcp_with(
+    address: SocketAddr,
+    options: &Options,
+) -> std::io::Result<TcpStream> {
+    if let Some(source) = options.bind
+        && source.is_ipv4() != address.is_ipv4()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination does not match sendThrough address family",
+        ));
+    }
+    dial(address, options.clone()).await
+}
+
+/// Connects a TCP stream to the first reachable `(address, options)` pair.
+pub async fn connect_tcp_any_with(targets: &[(SocketAddr, Options)]) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for (addr, options) in targets {
+        match connect_tcp_with(*addr, options).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no addresses to connect")
+    }))
+}
+
 /// Connects a TCP stream to `address`, invoking the FD protector if registered.
 pub async fn connect_tcp(address: SocketAddr) -> std::io::Result<TcpStream> {
     if !has_fd_protector() {
@@ -413,7 +443,7 @@ impl HappyEyeballs {
 }
 
 /// Options that only take effect when set before connecting, as Xray sets them.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub max_segment: u32,
     pub user_timeout_ms: u64,

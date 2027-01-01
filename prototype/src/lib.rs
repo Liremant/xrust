@@ -118,7 +118,46 @@ use vless::read_target_allow_zero_port;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INBOUND_CONNECTIONS: usize = 32_768;
+const MAX_FALLBACK_CONNECTIONS_CAP: usize = 4_096;
 const LISTEN_BACKLOG: i32 = 65_535;
+
+pub(crate) fn parse_max_inbound_connections(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_INBOUND_CONNECTIONS)
+}
+
+pub(crate) fn max_inbound_connections() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_max_inbound_connections(
+            std::env::var("XRUST_MAX_INBOUND_CONNECTIONS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+pub(crate) fn parse_max_fallback_connections(raw: Option<&str>, inbound_limit: usize) -> usize {
+    let default_limit = (inbound_limit / 4).clamp(1, MAX_FALLBACK_CONNECTIONS_CAP);
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(inbound_limit.max(1)))
+        .unwrap_or(default_limit)
+}
+
+fn fallback_slots() -> &'static Semaphore {
+    static SLOTS: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let limit = parse_max_fallback_connections(
+            std::env::var("XRUST_MAX_FALLBACK_CONNECTIONS")
+                .ok()
+                .as_deref(),
+            max_inbound_connections(),
+        );
+        Semaphore::new(limit)
+    })
+}
 
 fn remnanode_api_socket(configured: Option<String>, environment: Option<String>) -> Option<String> {
     configured.or_else(|| {
@@ -533,15 +572,23 @@ pub async fn run_cli() -> Result<()> {
     config.state.stats.start_housekeeping();
     tblocker::registry().attach_state(&config.state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let net_backend = config.backend.clone();
-    let _net_monitor = net_monitor::spawn_default(
-        shutdown_rx.clone(),
-        Arc::new(move |_kind| {
-            if let Backend::Native(router) = net_backend.as_ref() {
-                router.on_network_changed();
-            }
-        }),
-    );
+    let net_monitor_enabled = std::env::var("XRUST_NET_MONITOR")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let _net_monitor = if net_monitor_enabled {
+        let net_backend = config.backend.clone();
+        Some(net_monitor::spawn_default(
+            shutdown_rx.clone(),
+            Arc::new(move |_kind| {
+                if let Backend::Native(router) = net_backend.as_ref() {
+                    router.on_network_changed();
+                }
+            }),
+        ))
+    } else {
+        None
+    };
     let config_watch_interval = watch_secs
         .or_else(|| {
             std::env::var("XRUST_CONFIG_WATCH_SECS")
@@ -656,21 +703,28 @@ pub async fn run_cli() -> Result<()> {
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
         let mut shutdown = shutdown_rx.clone();
+        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
         services.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    accepted = listener.accept() => {
+                    accepted = accept_tcp(&listener) => {
                         let (tcp, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 log::warn("proxy/anytls", &format!("accept failed: {err}"));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
                         };
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             match inbound.accept(tcp).await {
                                 Ok((user_name, session)) => {
                                     if let Some(mut accept_rx) = session.take_accept_rx() {
@@ -718,21 +772,28 @@ pub async fn run_cli() -> Result<()> {
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
         let mut shutdown = shutdown_rx.clone();
+        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
         services.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    accepted = listener.accept() => {
+                    accepted = accept_tcp(&listener) => {
                         let (tcp, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 log::warn("proxy/shadowtls", &format!("accept failed: {err}"));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
                         };
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             match inbound.accept(tcp).await {
                                 Ok(shadowtls::ShadowTlsAcceptResult::Authenticated {
                                     user,
@@ -793,22 +854,29 @@ pub async fn run_cli() -> Result<()> {
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
         let mut shutdown = shutdown_rx.clone();
+        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
         services.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    accepted = listener.accept() => {
+                    accepted = accept_tcp(&listener) => {
                         let (tcp, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 log::warn("proxy/naive", &format!("accept failed: {err}"));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
                         };
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         let tag = tag.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             let res = inbound
                                 .accept_h2(tcp, move |target_str, user, stream| {
                                     let backend = backend.clone();
@@ -851,21 +919,28 @@ pub async fn run_cli() -> Result<()> {
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
         let mut shutdown = shutdown_rx.clone();
+        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
         services.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    accepted = listener.accept() => {
+                    accepted = accept_tcp(&listener) => {
                         let (tcp, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 log::warn("proxy/mieru", &format!("accept failed: {err}"));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
                         };
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             match inbound.accept(tcp).await {
                                 Ok((user, session)) => {
                                     while let Some((target, stream)) = session.accept_stream().await
@@ -1166,7 +1241,7 @@ pub(crate) async fn serve_unix(
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let slots = Arc::new(Semaphore::new(max_inbound_connections()));
     let (tag, label) = {
         let cur = live.read().unwrap();
         (cur.tag.clone(), cur.transport.label())
@@ -1247,7 +1322,7 @@ pub(crate) async fn serve_http3(
         "transport/internet/splithttp",
         &format!("listening udp (HTTP/3) on {}", endpoint.local_addr()?),
     );
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let slots = Arc::new(tokio::sync::Semaphore::new(max_inbound_connections()));
     let (tag, label) = {
         let cur = live.read().unwrap();
         (cur.tag.clone(), cur.transport.label())
@@ -1542,6 +1617,9 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 listener,
             };
             let mut target = site.open_with_retry(&[]).await?;
+            let _fallback_slot = fallback_slots()
+                .try_acquire()
+                .map_err(|_| anyhow::anyhow!("fallback connection limit reached"))?;
             let (mut client_read, mut client_write) = tokio::io::split(stream);
             let (mut target_read, mut target_write) = tokio::io::split(target.io());
             let progress = half_close::Progress::default();
@@ -1558,7 +1636,13 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Ok::<_, anyhow::Error>(())
             };
             half_close::until_idle(
-                half_close::join(up, down, progress.clone()),
+                half_close::join_with_timeouts(
+                    up,
+                    down,
+                    progress.clone(),
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                ),
                 progress.clone(),
                 FALLBACK_CONN_IDLE,
             )
@@ -2167,6 +2251,8 @@ async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 /// Xray `connIdle` default; bounds fallback/probe pass-through so a silent peer cannot pin a slot.
 const FALLBACK_CONN_IDLE: Duration = Duration::from_secs(300);
+/// Short half-close/drain timeout after one side sends FIN in unauthenticated fallback pass-through.
+const FALLBACK_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut socket: Io,
@@ -2174,6 +2260,9 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     limits: fallback_limit::Limits,
     fragment: Option<&finalmask::Fragment>,
 ) -> Result<()> {
+    let _fallback_slot = fallback_slots()
+        .try_acquire()
+        .map_err(|_| anyhow::anyhow!("fallback connection limit reached"))?;
     if let (Some(fragment), false) = (fragment, limits.enabled()) {
         let (mut client_read, mut client_write) = tokio::io::split(socket);
         let (mut site_read, mut site_write) = tokio::io::split(site.io());
@@ -2196,7 +2285,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             Ok::<_, anyhow::Error>(())
         };
         half_close::until_idle(
-            half_close::join(up, down, progress.clone()),
+            half_close::join_with_timeouts(
+                up,
+                down,
+                progress.clone(),
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+            ),
             progress.clone(),
             FALLBACK_CONN_IDLE,
         )
@@ -2228,7 +2323,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             Ok::<_, anyhow::Error>(())
         };
         half_close::until_idle(
-            half_close::join(up, down, progress.clone()),
+            half_close::join_with_timeouts(
+                up,
+                down,
+                progress.clone(),
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+            ),
             progress.clone(),
             FALLBACK_CONN_IDLE,
         )
@@ -2241,7 +2342,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 && let Some(tcp) =
                     (&mut socket as &mut dyn std::any::Any).downcast_mut::<TcpStream>()
             {
-                splice::copy_tcp(tcp, &mut site, FALLBACK_CONN_IDLE).await?;
+                splice::copy_tcp_with_half_close(
+                    tcp,
+                    &mut site,
+                    FALLBACK_CONN_IDLE,
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                )
+                .await?;
             } else {
                 let (mut cr, mut cw) = tokio::io::split(socket);
                 let (mut sr, mut sw) = site.split();
@@ -2259,7 +2366,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     Ok::<_, anyhow::Error>(())
                 };
                 half_close::until_idle(
-                    half_close::join(up, down, progress.clone()),
+                    half_close::join_with_timeouts(
+                        up,
+                        down,
+                        progress.clone(),
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                    ),
                     progress.clone(),
                     FALLBACK_CONN_IDLE,
                 )
@@ -2284,7 +2397,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Ok::<_, anyhow::Error>(())
             };
             half_close::until_idle(
-                half_close::join(up, down, progress.clone()),
+                half_close::join_with_timeouts(
+                    up,
+                    down,
+                    progress.clone(),
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                ),
                 progress.clone(),
                 FALLBACK_CONN_IDLE,
             )
@@ -2744,7 +2863,7 @@ async fn vless_session_inner(
                 Backend::Go(_) => None,
             }
             .with_context(|| format!("VLESS reverse portal {reverse_tag:?} not found"))?;
-            reply(&mut stream, server_hint).await?;
+            let stream = CoalescingReply::new(stream, reply_header(server_hint));
             let mut bridge = Metered::new(
                 portal.accept_bridge().await?,
                 Meter::new_with_id_level(
@@ -2814,7 +2933,7 @@ async fn vless_session_inner(
                 })
                 .flatten();
             if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
-                reply(&mut stream, server_hint).await?;
+                let stream = CoalescingReply::new(stream, reply_header(server_hint));
                 if pending.is_empty() {
                     return Box::pin(relay_sniffed_tcp_level(
                         stream,
@@ -2854,7 +2973,7 @@ async fn vless_session_inner(
                 user.level,
             )
             .await?;
-            reply(&mut stream, server_hint).await?;
+            let stream = CoalescingReply::new(stream, reply_header(server_hint));
             if vision {
                 if pending.is_empty() {
                     Box::pin(relay_vision_tcp(
@@ -2884,7 +3003,7 @@ async fn vless_session_inner(
                 Box::pin(relay_plain_tcp(stream, origin)).await
             }
         } else if command == 2 {
-            reply(&mut stream, server_hint).await?;
+            let stream = CoalescingReply::new(stream, reply_header(server_hint));
             let ctx = udp::ContextInfo {
                 backend,
                 traffic,
@@ -2903,7 +3022,6 @@ async fn vless_session_inner(
             Box::pin(udp::USER_LEVEL.scope(user.level, udp::relay(read, write, target, ctx, None)))
                 .await
         } else {
-            reply(&mut stream, server_hint).await?;
             let context = mux::Context {
                 inbound: inbound.clone(),
                 backend: backend.clone(),
@@ -2923,6 +3041,10 @@ async fn vless_session_inner(
             } else {
                 None
             };
+            let mut stream = CoalescingReply::new(stream, reply_header(server_hint));
+            if sing {
+                stream.flush().await?;
+            }
             let (read, write) = split_stream(stream);
             let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
                 read
@@ -3037,12 +3159,36 @@ async fn open_sniffed_tcp_level(
     Ok(origin)
 }
 
-/// Reads until the ClientHello can be judged; every byte read stays in `bytes`.
-/// Returns it only for an authentic REALITY client.
-async fn client_hello<Io: AsyncRead + Unpin>(
+/// Validates the TLS Handshake record header prefix so malformed records
+/// (e.g. `16 03 01 ff ff` with an oversized length > 16384) fail fast instead
+/// of waiting for `CONNECT_TIMEOUT`.
+fn valid_tls_handshake_prefix(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes[0] != 22 {
+        return false;
+    }
+    if bytes.len() >= 2 && bytes[1] != 0x03 {
+        return false;
+    }
+    if bytes.len() >= 3 && bytes[2] > 0x04 {
+        return false;
+    }
+    if bytes.len() >= 5 {
+        let record_len = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
+        if record_len == 0 || record_len > 16_384 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads until a TLS ClientHello can be parsed or rejected; every byte read
+/// stays in `bytes`.
+async fn read_client_hello_probe<Io: AsyncRead + Unpin>(
     socket: &mut Io,
     bytes: &mut Vec<u8>,
-    verifier: &VerifyServerName,
 ) -> Result<Option<RealityClientHelloProbe>> {
     // Read straight into `bytes`: a buffer on the stack would sit in every
     // handshake's future.
@@ -3052,18 +3198,29 @@ async fn client_hello<Io: AsyncRead + Unpin>(
         if size == 0 {
             break;
         }
-        if bytes[0] != 22 {
+        if !valid_tls_handshake_prefix(bytes) {
             break;
         }
         match RealityClientHelloProbe::from_tls_records(bytes) {
-            Ok(Some(hello)) => {
-                return Ok(matches!(verifier.accepts(&hello), Ok(true)).then_some(hello));
-            }
+            Ok(Some(hello)) => return Ok(Some(hello)),
             Ok(None) => {}
             Err(_) => break,
         }
     }
     Ok(None)
+}
+
+/// Reads until the ClientHello can be judged; every byte read stays in `bytes`.
+/// Returns it only for an authentic REALITY client.
+async fn client_hello<Io: AsyncRead + Unpin>(
+    socket: &mut Io,
+    bytes: &mut Vec<u8>,
+    verifier: &VerifyServerName,
+) -> Result<Option<RealityClientHelloProbe>> {
+    let Some(hello) = read_client_hello_probe(socket, bytes).await? else {
+        return Ok(None);
+    };
+    Ok(matches!(verifier.accepts(&hello), Ok(true)).then_some(hello))
 }
 
 async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Result<F::Output> {
@@ -3229,22 +3386,132 @@ async fn request_header(reader: &mut (impl AsyncRead + Unpin)) -> Result<ParsedV
     })
 }
 
-async fn reply(
-    writer: &mut (impl AsyncWrite + Unpin),
-    hint: Option<crate::hints::NodeHint>,
-) -> Result<()> {
+fn reply_header(hint: Option<crate::hints::NodeHint>) -> Vec<u8> {
     if let Some(hint) = hint {
         let addons = crate::hints::encode_response_addons(&hint);
-        let mut header = [0u8; 2 + xcommon::hints::RESPONSE_ADDONS_V1_LEN];
-        header[0] = 0;
-        header[1] = addons.len() as u8;
-        header[2..].copy_from_slice(&addons);
-        writer.write_all(&header).await?;
+        let mut header = Vec::with_capacity(2 + addons.len());
+        header.push(0);
+        header.push(addons.len() as u8);
+        header.extend_from_slice(&addons);
+        header
     } else {
-        writer.write_all(&[0, 0]).await?;
+        vec![0, 0]
     }
-    writer.flush().await?;
-    Ok(())
+}
+
+/// Coalesces the VLESS response header (`[0, 0]` or with addons) into the first
+/// outgoing payload write so it is not emitted as a separate 24-byte TLS / 26-byte
+/// WS record. Still flushes the header on explicit flush or shutdown.
+struct CoalescingReply<S> {
+    inner: S,
+    header: Vec<u8>,
+    header_pos: usize,
+}
+
+impl<S> CoalescingReply<S> {
+    fn new(inner: S, header: Vec<u8>) -> Self {
+        Self {
+            inner,
+            header,
+            header_pos: 0,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CoalescingReply<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CoalescingReply<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.header_pos >= self.header.len() {
+            return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        loop {
+            let rem_header = &self.header[self.header_pos..];
+            if rem_header.is_empty() {
+                self.header = Vec::new();
+                return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            let mut combined = [0u8; 4096];
+            let header_len = rem_header.len();
+            let take = buf.len().min(combined.len().saturating_sub(header_len));
+            combined[..header_len].copy_from_slice(rem_header);
+            combined[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            let total = header_len + take;
+            match std::pin::Pin::new(&mut self.inner).poll_write(cx, &combined[..total]) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Ready(Ok(0)) => return std::task::Poll::Ready(Ok(0)),
+                std::task::Poll::Ready(Ok(n)) => {
+                    if n <= header_len {
+                        self.header_pos += n;
+                        continue;
+                    }
+                    self.header_pos = self.header.len();
+                    self.header = Vec::new();
+                    return std::task::Poll::Ready(Ok(n - header_len));
+                }
+            }
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        while self.header_pos < self.header.len() {
+            let this = self.as_mut().get_mut();
+            let rem = &this.header[this.header_pos..];
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, rem) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+                std::task::Poll::Ready(Ok(n)) => {
+                    this.header_pos += n;
+                }
+            }
+        }
+        self.header = Vec::new();
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        while self.header_pos < self.header.len() {
+            let this = self.as_mut().get_mut();
+            let rem = &this.header[this.header_pos..];
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, rem) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+                std::task::Poll::Ready(Ok(n)) => {
+                    this.header_pos += n;
+                }
+            }
+        }
+        self.header = Vec::new();
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 async fn strip_vision(
@@ -4252,5 +4519,161 @@ mod listen_sockopt_tests {
         let parts = crate::config::parse_reload_parts(profile("0.0.0.0")).unwrap();
         let listener = bind(&parts.inbounds[0], parts.inbounds[0].addresses[0]).unwrap();
         assert!(!SockRef::from(&listener).only_v6().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod inbound_limit_tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_inbound_connections_defaults_and_overrides() {
+        assert_eq!(parse_max_inbound_connections(None), MAX_INBOUND_CONNECTIONS);
+        assert_eq!(
+            parse_max_inbound_connections(Some("")),
+            MAX_INBOUND_CONNECTIONS
+        );
+        assert_eq!(
+            parse_max_inbound_connections(Some("0")),
+            MAX_INBOUND_CONNECTIONS
+        );
+        assert_eq!(
+            parse_max_inbound_connections(Some("invalid")),
+            MAX_INBOUND_CONNECTIONS
+        );
+        assert_eq!(parse_max_inbound_connections(Some("8192")), 8_192);
+        assert_eq!(parse_max_inbound_connections(Some(" 65536 ")), 65_536);
+    }
+
+    #[test]
+    fn parse_max_fallback_connections_bounds_unauthenticated_budget() {
+        // Default is 1/4 of inbound limit, capped at MAX_FALLBACK_CONNECTIONS_CAP.
+        assert_eq!(
+            parse_max_fallback_connections(None, 32_768),
+            MAX_FALLBACK_CONNECTIONS_CAP
+        );
+        assert_eq!(parse_max_fallback_connections(None, 1_000), 250);
+        assert_eq!(parse_max_fallback_connections(None, 2), 1);
+        // Explicit override is clamped to inbound_limit.
+        assert_eq!(parse_max_fallback_connections(Some("512"), 32_768), 512);
+        assert_eq!(parse_max_fallback_connections(Some("99999"), 1_000), 1_000);
+        assert_eq!(parse_max_fallback_connections(Some("0"), 1_000), 250);
+    }
+
+    #[tokio::test]
+    async fn copy_tcp_with_half_close_exits_promptly_after_target_fin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, (mut relay_client, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let (mut relay_target, (mut target, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+
+        // Target closes immediately (sends FIN), while client stays silent and open.
+        target.shutdown().await.unwrap();
+        drop(target);
+
+        let started = Instant::now();
+        let res = splice::copy_tcp_with_half_close(
+            &mut relay_client,
+            &mut relay_target,
+            Duration::from_secs(300),
+            Duration::from_millis(80),
+        )
+        .await;
+        drop(client);
+
+        assert!(
+            res.is_err(),
+            "silent client after target FIN should time out promptly"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "half-close drain took too long: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod stealth_resilience_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        shutdown: bool,
+    }
+
+    impl RecordingWriter {
+        fn new() -> Self {
+            Self {
+                writes: Vec::new(),
+                shutdown: false,
+            }
+        }
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.shutdown = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn coalescing_reply_merges_vless_header_with_first_payload() {
+        let mut writer = CoalescingReply::new(RecordingWriter::new(), reply_header(None));
+        writer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        writer.write_all(b"body").await.unwrap();
+        assert_eq!(writer.inner.writes.len(), 2);
+        assert_eq!(writer.inner.writes[0], b"\x00\x00HTTP/1.1 200 OK\r\n");
+        assert_eq!(writer.inner.writes[1], b"body");
+    }
+
+    #[tokio::test]
+    async fn coalescing_reply_flushes_header_on_shutdown_without_payload() {
+        let mut writer = CoalescingReply::new(RecordingWriter::new(), reply_header(None));
+        writer.shutdown().await.unwrap();
+        assert!(writer.inner.shutdown);
+        assert_eq!(writer.inner.writes, vec![vec![0, 0]]);
+    }
+
+    #[tokio::test]
+    async fn reality_client_hello_rejects_oversized_record_immediately() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        // Malformed TLS ClientHello record with length 0xffff (65535 > 16384),
+        // keeping `client` open so a blocking reader would hang until timeout.
+        client
+            .write_all(&[0x16, 0x03, 0x01, 0xff, 0xff])
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            read_client_hello_probe(&mut server, &mut bytes),
+        )
+        .await
+        .expect("malformed ClientHello must fail immediately without waiting 5s")
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(bytes, vec![0x16, 0x03, 0x01, 0xff, 0xff]);
     }
 }

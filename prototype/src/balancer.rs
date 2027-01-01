@@ -928,15 +928,21 @@ impl Balancer {
                 if let Some(hints) = hints {
                     prefer(&|tag| !hints.is_overloaded_or_draining(tag));
                 }
-                let index = match &self.strategy {
-                    Strategy::RoundRobin => self.next.fetch_add(1, Relaxed),
-                    _ => {
-                        let mut random = [0; 8];
-                        aws_lc_rs::rand::fill(&mut random).ok()?;
-                        usize::from_ne_bytes(random)
-                    }
-                };
-                pool.get(index.checked_rem(pool.len())?).copied()
+                if pool.is_empty() {
+                    None
+                } else {
+                    let index = match &self.strategy {
+                        Strategy::RoundRobin => self.next.fetch_add(1, Relaxed),
+                        _ => {
+                            let mut random = [0; 8];
+                            aws_lc_rs::rand::fill(&mut random).ok()?;
+                            usize::from_ne_bytes(random)
+                        }
+                    };
+                    index
+                        .checked_rem(pool.len())
+                        .and_then(|i| pool.get(i).copied())
+                }
             }
         };
         picked.or_else(|| self.fallback.as_deref().filter(|fb| !is_excluded(fb)))
@@ -2937,5 +2943,46 @@ mod tests {
         probe_abort.abort();
         abort_a.abort();
         abort_b.abort();
+    }
+
+    #[test]
+    fn random_and_round_robin_use_fallback_when_all_candidates_dead() {
+        let outbounds = vec!["node-a".to_owned(), "node-b".to_owned(), "fb".to_owned()];
+        let obs = Observatory::new(
+            ObservatoryConfig {
+                subject_selector: StringList(vec!["node-".to_owned()]),
+                probe_url: "http://127.0.0.1/".to_owned(),
+                probe_interval: "10s".to_owned(),
+                enable_concurrency: false,
+            },
+            &outbounds,
+        );
+        {
+            let mut status = obs.status.write().unwrap();
+            status.insert("node-a".to_owned(), None);
+            status.insert("node-b".to_owned(), None);
+        }
+        let observer = Observer::Observatory(obs);
+
+        for strategy in ["random", "roundRobin"] {
+            let config: BalancerConfig = serde_json::from_value(serde_json::json!({
+                "tag": "bal",
+                "selector": ["node-"],
+                "fallbackTag": "fb",
+                "strategy": { "type": strategy }
+            }))
+            .unwrap();
+            let (_, balancer) = Balancer::compile(config, outbounds.iter()).unwrap();
+            assert_eq!(
+                balancer.pick(Some(&observer), None).as_deref(),
+                Some("fb"),
+                "strategy {strategy} should fall back to fallbackTag when all candidates are dead"
+            );
+            assert_eq!(
+                balancer.pick_excluding(Some(&observer), None, &["fb".to_owned()]),
+                None,
+                "strategy {strategy} should return None when fallbackTag is also excluded"
+            );
+        }
     }
 }

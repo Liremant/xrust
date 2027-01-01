@@ -535,6 +535,7 @@ struct PooledH2 {
     id: u64,
     generation: u64,
     peer: SocketAddr,
+    options: crate::address::Options,
     sender: h2::client::SendRequest<bytes::Bytes>,
     _driver: AbortOnDrop<Result<(), h2::Error>>,
     last_used: Instant,
@@ -543,7 +544,7 @@ struct PooledH2 {
 struct HttpsUpstream {
     tls: TlsUpstream,
     uri: http::Uri,
-    pool: tokio::sync::Mutex<Option<PooledH2>>,
+    pool: Mutex<Option<PooledH2>>,
     next_id: AtomicU64,
     generation: AtomicU64,
 }
@@ -559,7 +560,7 @@ impl HttpsUpstream {
         Ok(Self {
             tls,
             uri,
-            pool: tokio::sync::Mutex::new(None),
+            pool: Mutex::new(None),
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
         })
@@ -569,7 +570,14 @@ struct TlsUpstream {
     host: String,
     port: u16,
     server_name: ServerName<'static>,
-    pool: Mutex<Vec<(SocketAddr, TlsStream<rustls::ClientSide>, Instant)>>,
+    pool: Mutex<
+        Vec<(
+            SocketAddr,
+            crate::address::Options,
+            TlsStream<rustls::ClientSide>,
+            Instant,
+        )>,
+    >,
 }
 
 impl TlsUpstream {
@@ -624,22 +632,33 @@ impl TlsUpstream {
 
     fn take_pooled(
         &self,
-        allow_tcp: &impl Fn(SocketAddr) -> bool,
-    ) -> Option<(SocketAddr, TlsStream<rustls::ClientSide>)> {
+        allow_tcp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    ) -> Option<(
+        SocketAddr,
+        crate::address::Options,
+        TlsStream<rustls::ClientSide>,
+    )> {
         let mut pool = self.pool.lock().unwrap();
         let now = Instant::now();
-        pool.retain(|(_, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
-        let pos = pool.iter().rposition(|(peer, _, _)| allow_tcp(*peer))?;
-        let (peer, stream, _) = pool.swap_remove(pos);
-        Some((peer, stream))
+        pool.retain(|(_, _, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
+        let pos = pool
+            .iter()
+            .rposition(|(peer, opts, _, _)| allow_tcp(*peer).as_ref() == Some(opts))?;
+        let (peer, opts, stream, _) = pool.swap_remove(pos);
+        Some((peer, opts, stream))
     }
 
-    fn put_pooled(&self, peer: SocketAddr, stream: TlsStream<rustls::ClientSide>) {
+    fn put_pooled(
+        &self,
+        peer: SocketAddr,
+        options: crate::address::Options,
+        stream: TlsStream<rustls::ClientSide>,
+    ) {
         let mut pool = self.pool.lock().unwrap();
         let now = Instant::now();
-        pool.retain(|(_, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
+        pool.retain(|(_, _, _, used)| now.duration_since(*used) < POOL_IDLE_TTL);
         if pool.len() < POOL_MAX_IDLE {
-            pool.push((peer, stream, now));
+            pool.push((peer, options, stream, now));
         }
     }
 }
@@ -1234,8 +1253,8 @@ impl Resolver {
         &self,
         name: &str,
         ipv4_only: bool,
-        allow_udp: impl Fn(&str, SocketAddr) -> bool,
-        allow_tcp: impl Fn(&str, SocketAddr) -> bool,
+        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
     ) -> Result<Vec<IpAddr>> {
         self.lookup_with(name, ipv4_only, false, allow_udp, allow_tcp)
             .await
@@ -1248,8 +1267,8 @@ impl Resolver {
         name: &str,
         ipv4_only: bool,
         fake: bool,
-        allow_udp: impl Fn(&str, SocketAddr) -> bool,
-        allow_tcp: impl Fn(&str, SocketAddr) -> bool,
+        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
     ) -> Result<Vec<IpAddr>> {
         self.lookup_shared(name, ipv4_only, fake, allow_udp, allow_tcp)
             .await
@@ -1262,8 +1281,8 @@ impl Resolver {
         name: &str,
         ipv4_only: bool,
         fake: bool,
-        allow_udp: impl Fn(&str, SocketAddr) -> bool,
-        allow_tcp: impl Fn(&str, SocketAddr) -> bool,
+        allow_udp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_tcp: impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
     ) -> Result<Arc<[IpAddr]>> {
         let mut name = normalized_name(name);
         ensure!(!name.is_empty(), "empty domain name");
@@ -1439,8 +1458,8 @@ impl Resolver {
         v4: bool,
         v6: bool,
         fake: bool,
-        allow_udp: &impl Fn(&str, SocketAddr) -> bool,
-        allow_tcp: &impl Fn(&str, SocketAddr) -> bool,
+        allow_udp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
+        allow_tcp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
     ) -> Result<Option<(Vec<IpAddr>, u32)>> {
         let (sv4, sv6) = match server.query_strategy {
             Some(Strategy::UseIP) => (v4, v6),
@@ -1482,12 +1501,14 @@ impl Resolver {
             }
             address => {
                 let transport = match address {
-                    ServerAddress::Udp(address) if allow_udp(*address) => {
-                        QueryTransport::Udp(*address)
-                    }
-                    ServerAddress::Tcp(address) if allow_tcp(*address) => {
-                        QueryTransport::Tcp(*address)
-                    }
+                    ServerAddress::Udp(address) => match allow_udp(*address) {
+                        Some(options) => QueryTransport::Udp(*address, options),
+                        None => return Ok(None),
+                    },
+                    ServerAddress::Tcp(address) => match allow_tcp(*address) {
+                        Some(options) => QueryTransport::Tcp(*address, options),
+                        None => return Ok(None),
+                    },
                     ServerAddress::Tls(upstream) => QueryTransport::Tls(
                         upstream,
                         self.tls
@@ -1571,9 +1592,7 @@ impl Resolver {
                 }
                 ServerAddress::Https(upstream) => {
                     upstream.generation.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut guard) = upstream.pool.try_lock() {
-                        *guard = None;
-                    }
+                    *upstream.pool.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 ServerAddress::Quic(upstream) => {
                     upstream.generation.fetch_add(1, Ordering::Relaxed);
@@ -1610,9 +1629,7 @@ impl Resolver {
                 }
                 ServerAddress::Https(upstream) => {
                     upstream.generation.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut guard) = upstream.pool.try_lock() {
-                        *guard = None;
-                    }
+                    *upstream.pool.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 ServerAddress::Quic(upstream) => {
                     if let Ok(mut guard) = upstream.pool.try_lock() {
@@ -1696,10 +1713,10 @@ impl Resolver {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum QueryTransport<'a> {
-    Udp(SocketAddr),
-    Tcp(SocketAddr),
+    Udp(SocketAddr, crate::address::Options),
+    Tcp(SocketAddr, crate::address::Options),
     Tls(&'a TlsUpstream, &'a Arc<ClientConfig>),
     Https(&'a HttpsUpstream, &'a Arc<ClientConfig>),
     Quic(&'a QuicUpstream, &'a quinn::ClientConfig),
@@ -1718,27 +1735,30 @@ async fn resolve_records(
     transport: QueryTransport<'_>,
     query: &Name,
     options: QueryOptions,
-    allow_udp: &impl Fn(SocketAddr) -> bool,
-    allow_tcp: &impl Fn(SocketAddr) -> bool,
+    allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_tcp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> (Vec<IpAddr>, u32, bool) {
-    let find = |enabled, kind| async move {
-        if enabled {
-            timeout(
-                options.timeout,
-                resolve(
-                    transport,
-                    query.clone(),
-                    kind,
-                    options.client_subnet,
-                    allow_udp,
-                    allow_tcp,
-                ),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-        } else {
-            None
+    let find = |enabled, kind| {
+        let transport = transport.clone();
+        async move {
+            if enabled {
+                timeout(
+                    options.timeout,
+                    resolve(
+                        transport,
+                        query.clone(),
+                        kind,
+                        options.client_subnet,
+                        allow_udp,
+                        allow_tcp,
+                    ),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+            } else {
+                None
+            }
         }
     };
     let (a, aaaa) = tokio::join!(
@@ -1762,13 +1782,13 @@ async fn resolve(
     mut name: Name,
     kind: RecordType,
     client_subnet: Option<ClientSubnet>,
-    allow_udp: impl Fn(SocketAddr) -> bool,
-    allow_tcp: impl Fn(SocketAddr) -> bool,
+    allow_udp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<(Vec<IpAddr>, u32)> {
     let mut ttl = u32::MAX;
     for _ in 0..8 {
         let answer = exchange(
-            transport,
+            transport.clone(),
             Query::query(name.clone(), kind),
             client_subnet,
             &allow_udp,
@@ -1807,6 +1827,37 @@ struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+struct H2EvictGuard<'a> {
+    upstream: &'a HttpsUpstream,
+    conn_id: u64,
+    armed: bool,
+}
+
+impl<'a> H2EvictGuard<'a> {
+    fn new(upstream: &'a HttpsUpstream, conn_id: u64) -> Self {
+        Self {
+            upstream,
+            conn_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for H2EvictGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|c| c.id == self.conn_id) {
+                *guard = None;
+            }
+        }
     }
 }
 
@@ -1955,7 +2006,7 @@ async fn doq_exchange(
     config: &quinn::ClientConfig,
     bytes: &[u8],
     query: &Query,
-    allow_udp: &impl Fn(SocketAddr) -> bool,
+    allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<Message> {
     let current_gen = upstream.generation.load(Ordering::Relaxed);
     let pooled = {
@@ -1964,7 +2015,7 @@ async fn doq_exchange(
             && conn.generation == current_gen
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
-            && (upstream.local || allow_udp(conn.peer))
+            && (upstream.local || allow_udp(conn.peer).is_some())
         {
             conn.last_used = Instant::now();
             Some((conn.id, conn.conn.clone()))
@@ -2003,7 +2054,7 @@ async fn doq_exchange(
                 .is_none_or(|(tried_id, _)| conn.id != *tried_id)
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
-            && (upstream.local || allow_udp(conn.peer))
+            && (upstream.local || allow_udp(conn.peer).is_some())
         {
             conn.last_used = Instant::now();
             Some(conn.conn.clone())
@@ -2024,7 +2075,7 @@ async fn doq_exchange(
     // Bootstrap with system DNS so resolving a DoQ domain name never recurses into itself.
     let addresses: Vec<SocketAddr> = if let Ok(ip) = upstream.host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, upstream.port);
-        if upstream.local || allow_udp(addr) {
+        if upstream.local || allow_udp(addr).is_some() {
             vec![addr]
         } else {
             Vec::new()
@@ -2032,7 +2083,7 @@ async fn doq_exchange(
     } else {
         lookup_host((upstream.host.as_str(), upstream.port))
             .await?
-            .filter(|address| upstream.local || allow_udp(*address))
+            .filter(|address| upstream.local || allow_udp(*address).is_some())
             .collect()
     };
     ensure!(!addresses.is_empty(), "DoQ upstream is blocked by routing");
@@ -2176,7 +2227,7 @@ async fn doh3_exchange(
     id: u16,
     bytes: &[u8],
     query: &Query,
-    allow_udp: &impl Fn(SocketAddr) -> bool,
+    allow_udp: &impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<Message> {
     let current_gen = upstream.generation.load(Ordering::Relaxed);
     let pooled = {
@@ -2185,7 +2236,7 @@ async fn doh3_exchange(
             && conn.generation == current_gen
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
-            && (upstream.local || allow_udp(conn.peer))
+            && (upstream.local || allow_udp(conn.peer).is_some())
         {
             conn.last_used = Instant::now();
             Some((conn.id, conn.sender.clone()))
@@ -2222,7 +2273,7 @@ async fn doh3_exchange(
                 .is_none_or(|(tried_id, _)| conn.id != *tried_id)
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
-            && (upstream.local || allow_udp(conn.peer))
+            && (upstream.local || allow_udp(conn.peer).is_some())
         {
             conn.last_used = Instant::now();
             Some(conn.sender.clone())
@@ -2242,7 +2293,7 @@ async fn doh3_exchange(
 
     let addresses: Vec<SocketAddr> = if let Ok(ip) = upstream.host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, upstream.port);
-        if upstream.local || allow_udp(addr) {
+        if upstream.local || allow_udp(addr).is_some() {
             vec![addr]
         } else {
             Vec::new()
@@ -2250,7 +2301,7 @@ async fn doh3_exchange(
     } else {
         lookup_host((upstream.host.as_str(), upstream.port))
             .await?
-            .filter(|address| upstream.local || allow_udp(*address))
+            .filter(|address| upstream.local || allow_udp(*address).is_some())
             .collect()
     };
     ensure!(!addresses.is_empty(), "DoH3 upstream is blocked by routing");
@@ -2318,8 +2369,8 @@ async fn exchange(
     transport: QueryTransport<'_>,
     query: Query,
     client_subnet: Option<ClientSubnet>,
-    allow_udp: impl Fn(SocketAddr) -> bool,
-    allow_tcp: impl Fn(SocketAddr) -> bool,
+    allow_udp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
+    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<Message> {
     let id = if matches!(transport, QueryTransport::Quic(..)) {
         // RFC 9250 §4.2.1: queries sent over DoQ MUST set the DNS Message ID to 0.
@@ -2341,48 +2392,55 @@ async fn exchange(
     }
     let bytes = message.to_vec()?;
     let reply = match transport {
-        QueryTransport::Udp(address) => {
-            udp_exchange(address, &bytes, id, &query, allow_tcp).await?
+        QueryTransport::Udp(address, options) => {
+            udp_exchange(address, &options, &bytes, id, &query, allow_tcp).await?
         }
-        QueryTransport::Tcp(address) => {
-            ensure!(allow_tcp(address), "TCP DNS upstream is blocked by routing");
-            let mut socket = crate::nodelay(crate::address::connect_tcp(address).await?)?;
+        QueryTransport::Tcp(address, options) => {
+            let mut socket =
+                crate::nodelay(crate::address::connect_tcp_with(address, &options).await?)?;
             checked_reply(&tcp_exchange(&mut socket, &bytes).await?, id, &query)?
         }
         QueryTransport::Tls(upstream, tls) => {
-            if let Some((peer, mut stream)) = upstream.take_pooled(&allow_tcp)
+            if let Some((peer, options, mut stream)) = upstream.take_pooled(&allow_tcp)
                 && let Ok(raw) = tcp_exchange(&mut stream, &bytes).await
                 && let Ok(reply) = checked_reply(&raw, id, &query)
             {
-                upstream.put_pooled(peer, stream);
+                upstream.put_pooled(peer, options, stream);
                 reply
             } else {
                 // Bootstrap with system DNS so resolving the DoT name never recurses into itself.
-                let addresses: Vec<_> = lookup_host((upstream.host.as_str(), upstream.port))
-                    .await?
-                    .filter(|address| allow_tcp(*address))
-                    .collect();
-                ensure!(!addresses.is_empty(), "DoT upstream is blocked by routing");
-                let socket =
-                    crate::nodelay(crate::address::connect_tcp_any(addresses.as_slice()).await?)?;
+                let targets: Vec<(SocketAddr, crate::address::Options)> =
+                    lookup_host((upstream.host.as_str(), upstream.port))
+                        .await?
+                        .filter_map(|address| allow_tcp(address).map(|opts| (address, opts)))
+                        .collect();
+                ensure!(!targets.is_empty(), "DoT upstream is blocked by routing");
+                let socket = crate::nodelay(
+                    crate::address::connect_tcp_any_with(targets.as_slice()).await?,
+                )?;
                 let peer = socket.peer_addr()?;
+                let options = targets
+                    .iter()
+                    .find(|(addr, _)| *addr == peer)
+                    .map(|(_, opts)| opts.clone())
+                    .unwrap_or_default();
                 let mut stream =
                     TlsStream::connect(socket, tls.clone(), upstream.server_name.clone())
                         .await
                         .context("DoT TLS handshake failed")?;
                 let reply = checked_reply(&tcp_exchange(&mut stream, &bytes).await?, id, &query)?;
-                upstream.put_pooled(peer, stream);
+                upstream.put_pooled(peer, options, stream);
                 reply
             }
         }
         QueryTransport::Https(upstream, tls) => {
             let current_gen = upstream.generation.load(Ordering::Relaxed);
             let pooled = {
-                let mut guard = upstream.pool.lock().await;
+                let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(conn) = guard.as_mut()
                     && conn.generation == current_gen
                     && conn.last_used.elapsed() < POOL_IDLE_TTL
-                    && allow_tcp(conn.peer)
+                    && allow_tcp(conn.peer).as_ref() == Some(&conn.options)
                 {
                     conn.last_used = Instant::now();
                     Some((conn.id, conn.sender.clone()))
@@ -2392,52 +2450,61 @@ async fn exchange(
                 }
             };
             let pooled_reply = if let Some((tried_id, sender)) = &pooled {
-                send_doh_request(sender.clone(), &upstream.uri, &bytes)
+                // Evict the pooled connection if the request fails or is cancelled by timeout.
+                let mut evict = H2EvictGuard::new(upstream, *tried_id);
+                let result = send_doh_request(sender.clone(), &upstream.uri, &bytes)
                     .await
-                    .and_then(|answer| checked_reply(&answer, id, &query))
-                    .ok()
-                    .map(|reply| (*tried_id, reply))
+                    .and_then(|answer| checked_reply(&answer, id, &query));
+                match result {
+                    Ok(reply) => {
+                        evict.disarm();
+                        Some(reply)
+                    }
+                    Err(_) => {
+                        drop(evict);
+                        None
+                    }
+                }
             } else {
                 None
             };
-            if let Some((_, reply)) = pooled_reply {
+            if let Some(reply) = pooled_reply {
                 reply
             } else {
                 let existing = {
-                    let mut guard = upstream.pool.lock().await;
-                    if let Some(conn) = guard.as_mut()
-                        && let Some((tried_id, _)) = pooled.as_ref()
-                        && conn.id == *tried_id
-                    {
-                        *guard = None;
-                    }
+                    let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
                     let dial_gen = upstream.generation.load(Ordering::Relaxed);
                     if let Some(conn) = guard.as_mut()
                         && conn.generation == dial_gen
                         && conn.last_used.elapsed() < POOL_IDLE_TTL
-                        && allow_tcp(conn.peer)
+                        && allow_tcp(conn.peer).as_ref() == Some(&conn.options)
                     {
                         conn.last_used = Instant::now();
-                        Some(conn.sender.clone())
+                        Some((conn.id, conn.sender.clone()))
                     } else {
                         None
                     }
                 };
-                let sender = if let Some(sender) = existing {
-                    sender
+                let (conn_id, sender) = if let Some(existing) = existing {
+                    existing
                 } else {
                     let dial_gen = upstream.generation.load(Ordering::Relaxed);
                     // Dial outside the pool mutex so slow upstreams cannot stall concurrent queries.
-                    let addresses: Vec<_> =
+                    let targets: Vec<(SocketAddr, crate::address::Options)> =
                         lookup_host((upstream.tls.host.as_str(), upstream.tls.port))
                             .await?
-                            .filter(|address| allow_tcp(*address))
+                            .filter_map(|address| allow_tcp(address).map(|opts| (address, opts)))
                             .collect();
-                    ensure!(!addresses.is_empty(), "DoH upstream is blocked by routing");
+                    ensure!(!targets.is_empty(), "DoH upstream is blocked by routing");
                     let socket = crate::nodelay(
-                        crate::address::connect_tcp_any(addresses.as_slice()).await?,
+                        crate::address::connect_tcp_any_with(targets.as_slice()).await?,
                     )?;
                     let peer = socket.peer_addr()?;
+                    let options = targets
+                        .iter()
+                        .find(|(addr, _)| *addr == peer)
+                        .map(|(_, opts)| opts.clone())
+                        .unwrap_or_default();
                     let stream =
                         TlsStream::connect(socket, tls.clone(), upstream.tls.server_name.clone())
                             .await
@@ -2446,30 +2513,34 @@ async fn exchange(
                     builder.enable_push(false).max_send_buffer_size(64 * 1024);
                     let (sender, connection) = builder.handshake::<_, bytes::Bytes>(stream).await?;
                     let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
-                    let mut guard = upstream.pool.lock().await;
+                    let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(existing) = guard.as_mut()
                         && existing.generation == dial_gen
-                        && allow_tcp(existing.peer)
+                        && allow_tcp(existing.peer).as_ref() == Some(&existing.options)
                     {
                         existing.last_used = Instant::now();
-                        existing.sender.clone()
+                        (existing.id, existing.sender.clone())
                     } else if upstream.generation.load(Ordering::Relaxed) == dial_gen {
                         *guard = Some(PooledH2 {
                             id: conn_id,
                             generation: dial_gen,
                             peer,
+                            options,
                             sender: sender.clone(),
                             _driver: AbortOnDrop(tokio::spawn(connection)),
                             last_used: Instant::now(),
                         });
-                        sender
+                        (conn_id, sender)
                     } else {
                         tokio::spawn(connection);
-                        sender
+                        (conn_id, sender)
                     }
                 };
+                let mut evict = H2EvictGuard::new(upstream, conn_id);
                 let answer = send_doh_request(sender, &upstream.uri, &bytes).await?;
-                checked_reply(&answer, id, &query)?
+                let reply = checked_reply(&answer, id, &query)?;
+                evict.disarm();
+                reply
             }
         }
         QueryTransport::Quic(upstream, config) => {
@@ -2516,17 +2587,21 @@ async fn system_lookup(host: &str, port: u16, limit: Duration) -> Result<Vec<Soc
 
 async fn udp_exchange(
     address: SocketAddr,
+    options: &crate::address::Options,
     bytes: &[u8],
     id: u16,
     query: &Query,
-    allow_tcp: impl Fn(SocketAddr) -> bool,
+    allow_tcp: impl Fn(SocketAddr) -> Option<crate::address::Options>,
 ) -> Result<Message> {
-    let bind: SocketAddr = if address.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
+    let bind: SocketAddr = match options.bind {
+        Some(source) if source.is_ipv4() != address.is_ipv4() => {
+            bail!("UDP DNS destination does not match sendThrough address family");
+        }
+        Some(source) => SocketAddr::new(source, 0),
+        None if address.is_ipv4() => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        None => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let socket = crate::address::bind_udp(bind).await?;
+    let socket = crate::address::bind_udp_with(bind, options.mark, &options.device).await?;
     socket.connect(address).await?;
     socket.send(bytes).await?;
     let mut buffer = [0u8; 4096];
@@ -2541,8 +2616,9 @@ async fn udp_exchange(
     if !reply.metadata.truncation {
         return Ok(reply);
     }
-    ensure!(allow_tcp(address), "DNS TCP fallback is blocked by routing");
-    let mut stream = crate::nodelay(crate::address::connect_tcp(address).await?)?;
+    let tcp_options = allow_tcp(address).context("DNS TCP fallback is blocked by routing")?;
+    let mut stream =
+        crate::nodelay(crate::address::connect_tcp_with(address, &tcp_options).await?)?;
     checked_reply(&tcp_exchange(&mut stream, bytes).await?, id, query)
 }
 
@@ -2661,7 +2737,13 @@ pub async fn handle_dns_packet(
     let mut rcode = ResponseCode::NoError;
     let resolved: Arc<[IpAddr]> = if let Some(resolver) = resolver {
         match resolver
-            .lookup_shared(domain, ipv4_only, true, |_, _| true, |_, _| true)
+            .lookup_shared(
+                domain,
+                ipv4_only,
+                true,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
             .await
         {
             Ok(ips) => ips,
@@ -2873,7 +2955,14 @@ mod tests {
                 }
                 Ok::<_, anyhow::Error>(())
             };
-            let lookup = || resolver.lookup("priority.test", false, |_, _| true, |_, _| true);
+            let lookup = || {
+                resolver.lookup(
+                    "priority.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default()),
+                )
+            };
             let (ips, ()) = tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::try_join!(lookup(), serve)
             })
@@ -2913,7 +3002,14 @@ mod tests {
         let matched_ip = Ipv4Addr::new(4, 3, 2, 1);
         let fallback = tokio::spawn(reply_once(fallback, fallback_ip));
         let matched = tokio::spawn(reply_once(matched, matched_ip));
-        let lookup = |name| resolver.lookup(name, false, |_, _| true, |_, _| true);
+        let lookup = |name| {
+            resolver.lookup(
+                name,
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
+        };
         assert_eq!(lookup("example.ru").await?, [IpAddr::V4(matched_ip)]);
         assert_eq!(lookup("EXAMPLE.RU.").await?, [IpAddr::V4(matched_ip)]);
         assert_eq!(lookup("example.com").await?, [IpAddr::V4(fallback_ip)]);
@@ -3058,7 +3154,12 @@ mod pool_tests {
         for name in ["a.test", "b.test", "c.test"] {
             assert_eq!(
                 resolver
-                    .lookup(name, false, |_, _| true, |_, _| true)
+                    .lookup(
+                        name,
+                        false,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default())
+                    )
                     .await?,
                 [IpAddr::V4(ip)]
             );
@@ -3118,7 +3219,12 @@ mod pool_tests {
         for name in ["a.test", "b.test", "c.test"] {
             assert_eq!(
                 resolver
-                    .lookup(name, false, |_, _| true, |_, _| true)
+                    .lookup(
+                        name,
+                        false,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default())
+                    )
                     .await?,
                 [IpAddr::V4(ip)]
             );
@@ -3173,7 +3279,12 @@ mod pool_tests {
         dot_resolver.tls = Some(dot_cli_tls);
         assert_eq!(
             dot_resolver
-                .lookup("one.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "one.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             [IpAddr::V4(dot_ip)]
         );
@@ -3181,7 +3292,12 @@ mod pool_tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             dot_resolver
-                .lookup("two.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "two.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             [IpAddr::V4(dot_ip)]
         );
@@ -3237,14 +3353,24 @@ mod pool_tests {
         doh_resolver.doh_tls = Some(doh_cli_tls);
         assert_eq!(
             doh_resolver
-                .lookup("one.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "one.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             [IpAddr::V4(doh_ip)]
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             doh_resolver
-                .lookup("two.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "two.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             [IpAddr::V4(doh_ip)]
         );
@@ -3265,7 +3391,12 @@ mod pool_tests {
         let resolver = Resolver::compile(config, &mut Geodata::default())?;
         assert_eq!(
             resolver
-                .lookup("dns.google", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "dns.google",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![
                 "8.8.8.8".parse::<IpAddr>()?,
@@ -3274,19 +3405,34 @@ mod pool_tests {
         );
         assert_eq!(
             resolver
-                .lookup("dns.google", true, |_, _| true, |_, _| true)
+                .lookup(
+                    "dns.google",
+                    true,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec!["8.8.8.8".parse::<IpAddr>()?]
         );
         assert_eq!(
             resolver
-                .lookup("sub.alias.test", true, |_, _| true, |_, _| true)
+                .lookup(
+                    "sub.alias.test",
+                    true,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec!["8.8.8.8".parse::<IpAddr>()?]
         );
         assert_eq!(
             resolver
-                .lookup("single.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "single.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec!["1.1.1.1".parse::<IpAddr>()?]
         );
@@ -3698,7 +3844,7 @@ mod doq_tests {
         local_resolver.doq = Some(client_cfg.clone());
 
         let ips = local_resolver
-            .lookup("dual.test", false, |_, _| false, |_, _| false)
+            .lookup("dual.test", false, |_, _| None, |_, _| None)
             .await?;
         assert_eq!(ips, vec![IpAddr::V4(ip4), IpAddr::V6(ip6)]);
 
@@ -3731,13 +3877,23 @@ mod doq_tests {
 
         assert!(
             routed_resolver
-                .lookup("blocked.test", false, |_, _| false, |_, _| true)
+                .lookup(
+                    "blocked.test",
+                    false,
+                    |_, _| None,
+                    |_, _| Some(Default::default())
+                )
                 .await
                 .is_err()
         );
         assert_eq!(
             routed_resolver
-                .lookup("allowed.test", false, |_, _| true, |_, _| false)
+                .lookup(
+                    "allowed.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| None
+                )
                 .await?,
             vec![IpAddr::V4(ip4)]
         );
@@ -3769,9 +3925,24 @@ mod doq_tests {
 
         // Concurrent cold-start queries (each issuing A + AAAA = 6 streams total) must coalesce onto 1 QUIC connection.
         let (r1, r2, r3) = tokio::join!(
-            resolver.lookup("c1.test", false, |_, _| true, |_, _| true),
-            resolver.lookup("c2.test", false, |_, _| true, |_, _| true),
-            resolver.lookup("c3.test", false, |_, _| true, |_, _| true),
+            resolver.lookup(
+                "c1.test",
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default())
+            ),
+            resolver.lookup(
+                "c2.test",
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default())
+            ),
+            resolver.lookup(
+                "c3.test",
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default())
+            ),
         );
         for res in [r1, r2, r3] {
             assert_eq!(res?, vec![IpAddr::V4(ip4), IpAddr::V6(ip6)]);
@@ -3781,7 +3952,12 @@ mod doq_tests {
         for name in ["s1.test", "s2.test"] {
             assert_eq!(
                 resolver
-                    .lookup(name, true, |_, _| true, |_, _| true)
+                    .lookup(
+                        name,
+                        true,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default())
+                    )
                     .await?,
                 vec![IpAddr::V4(ip4)]
             );
@@ -3816,7 +3992,12 @@ mod doq_tests {
 
         assert_eq!(
             resolver
-                .lookup("first.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "first.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3824,7 +4005,12 @@ mod doq_tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
             resolver
-                .lookup("second.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "second.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3862,7 +4048,12 @@ mod doq_tests {
         // Connection #1: full 1-RTT handshake; server issues a 0-RTT-capable NewSessionTicket and then closes.
         assert_eq!(
             resolver
-                .lookup("ticket.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "ticket.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3871,7 +4062,12 @@ mod doq_tests {
         // Connection #2: resumes via 0-RTT and server accepts early data.
         assert_eq!(
             resolver
-                .lookup("zero-rtt-ok.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "zero-rtt-ok.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3895,7 +4091,12 @@ mod doq_tests {
         // client cleanly retries over the established 1-RTT connection.
         assert_eq!(
             resolver
-                .lookup("zero-rtt-reject.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "zero-rtt-reject.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -3935,13 +4136,23 @@ mod doq_tests {
 
         assert_eq!(
             resolver
-                .lookup("sub.override.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "sub.override.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
         assert_eq!(
             resolver
-                .lookup("default.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "default.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4020,21 +4231,36 @@ mod doq_tests {
         // Matches special_srv and satisfies expectIPs.
         assert_eq!(
             resolver
-                .lookup("ok.special.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "ok.special.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(special_ok_ip)]
         );
         // Matches special_srv, fails expectIPs -> falls back to fallback_srv (skipping skip_srv).
         assert_eq!(
             resolver
-                .lookup("mismatch.special.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "mismatch.special.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(fallback_ip)]
         );
         // Unmatched domain uses fallback_srv and never queries skip_srv.
         assert_eq!(
             resolver
-                .lookup("general.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "general.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(fallback_ip)]
         );
@@ -4043,7 +4269,12 @@ mod doq_tests {
         // Domain explicitly matching skip_srv still queries it.
         assert_eq!(
             resolver
-                .lookup("a.only.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "a.only.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(skip_ip)]
         );
@@ -4076,7 +4307,12 @@ mod doq_tests {
 
         assert_eq!(
             resolver
-                .lookup("boot1.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "boot1.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4086,7 +4322,12 @@ mod doq_tests {
         resolver.reset_pools();
         assert_eq!(
             resolver
-                .lookup("boot2.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "boot2.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4114,7 +4355,12 @@ mod doq_tests {
             resolver6.doq = Some(client_cfg);
             assert_eq!(
                 resolver6
-                    .lookup("v6.test", false, |_, _| true, |_, _| true)
+                    .lookup(
+                        "v6.test",
+                        false,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default())
+                    )
                     .await?,
                 vec![IpAddr::V4(ip)]
             );
@@ -4148,7 +4394,12 @@ mod doq_tests {
         // First query establishes DoQ connection and populates cache.
         assert_eq!(
             resolver
-                .lookup("fastrebind.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "fastrebind.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4157,7 +4408,12 @@ mod doq_tests {
         // Cached lookup hits cache (no extra stream).
         assert_eq!(
             resolver
-                .lookup("fastrebind.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "fastrebind.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4168,7 +4424,12 @@ mod doq_tests {
         resolver.on_network_changed();
         assert_eq!(
             resolver
-                .lookup("fastrebind.test", false, |_, _| true, |_, _| true)
+                .lookup(
+                    "fastrebind.test",
+                    false,
+                    |_, _| Some(Default::default()),
+                    |_, _| Some(Default::default())
+                )
                 .await?,
             vec![IpAddr::V4(ip)]
         );
@@ -4199,7 +4460,12 @@ mod doq_tests {
             &mut Geodata::default(),
         )?;
         let ips = resolver
-            .lookup("example.com", false, |_, _| true, |_, _| true)
+            .lookup(
+                "example.com",
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
             .await?;
         assert!(!ips.is_empty(), "expected at least one IP from public DoQ");
         Ok(())
@@ -4216,7 +4482,14 @@ mod audit_fix_tests {
     }
 
     async fn look(resolver: &Resolver, name: &str) -> Result<Vec<IpAddr>> {
-        resolver.lookup(name, false, |_, _| true, |_, _| true).await
+        resolver
+            .lookup(
+                name,
+                false,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
+            .await
     }
 
     #[test]
@@ -4302,7 +4575,13 @@ mod audit_fix_tests {
         let resolver = compile(serde_json::json!({"servers": ["fakedns"], "hosts": {}}))?;
         assert!(look(&resolver, "fake.test").await.is_err());
         let ips = resolver
-            .lookup_with("fake.test", true, true, |_, _| true, |_, _| true)
+            .lookup_with(
+                "fake.test",
+                true,
+                true,
+                |_, _| Some(Default::default()),
+                |_, _| Some(Default::default()),
+            )
             .await?;
         assert_eq!(ips.len(), 1);
         assert!(resolver.fakedns().unwrap().lookup(ips[0]).is_some());
@@ -4366,7 +4645,7 @@ mod audit_fix_tests {
         let query = Query::query(Name::from_ascii("spoof.test.")?, RecordType::A);
         let reply = timeout(
             Duration::from_secs(3),
-            udp_exchange(address, &bytes, 7, &query, |_| false),
+            udp_exchange(address, &Default::default(), &bytes, 7, &query, |_| None),
         )
         .await??;
         assert_eq!(reply.metadata.id, 7);
@@ -4584,6 +4863,39 @@ mod audit_fix_tests {
         );
         high_task.await??;
         fallback_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doh_evict_guard_evicts_on_drop_and_keeps_when_disarmed() -> Result<()> {
+        let upstream = HttpsUpstream::parse("https://127.0.0.1:443/dns-query", None)?;
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let (sender, conn) = h2::client::Builder::new()
+            .handshake::<_, bytes::Bytes>(client_io)
+            .await?;
+
+        *upstream.pool.lock().unwrap() = Some(PooledH2 {
+            id: 7,
+            generation: 0,
+            peer: SocketAddr::from(([127, 0, 0, 1], 443)),
+            options: crate::address::Options::default(),
+            sender,
+            _driver: AbortOnDrop(tokio::spawn(conn)),
+            last_used: Instant::now(),
+        });
+
+        // Disarmed guard keeps the pooled connection.
+        {
+            let mut guard = H2EvictGuard::new(&upstream, 7);
+            guard.disarm();
+        }
+        assert!(upstream.pool.lock().unwrap().is_some());
+
+        // Armed guard (simulating timeout cancellation or error) evicts the connection.
+        {
+            let _guard = H2EvictGuard::new(&upstream, 7);
+        }
+        assert!(upstream.pool.lock().unwrap().is_none());
         Ok(())
     }
 }

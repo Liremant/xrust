@@ -3150,6 +3150,10 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
         matches!(default_flow.as_str(), "" | VISION),
         "unsupported inbound flow"
     );
+    ensure!(
+        decryption.is_none() || default_flow != VISION,
+        "VLESS settings: Vision flow (xtls-rprx-vision) cannot be used together with VLESS decryption"
+    );
     let (addresses, unix) = listen_addresses(config.listen.as_deref(), &config.port)?;
     let mut stream = config.stream_settings;
     let transport = stream.transport(&addresses)?;
@@ -3177,6 +3181,10 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
         } else {
             &client.flow
         };
+        ensure!(
+            decryption.is_none() || flow != VISION,
+            "VLESS settings: Vision flow (xtls-rprx-vision) cannot be used together with VLESS decryption"
+        );
         let flow = if flow.is_empty() || vision_capable(&transport) {
             flow
         } else {
@@ -4349,7 +4357,28 @@ fn resolve_max_conns_per_user(policy: Option<&PolicyConfig>) -> Result<usize> {
     Ok(0)
 }
 
+fn reject_unsupported_inbound_stream_security(
+    protocol: &str,
+    value: &serde_json::Value,
+) -> Result<()> {
+    if let Some(security) = value
+        .get("streamSettings")
+        .and_then(|s| s.get("security"))
+        .and_then(|v| v.as_str())
+    {
+        let security = security.trim();
+        if !security.is_empty() && !security.eq_ignore_ascii_case("none") {
+            bail!(
+                "{protocol} inbound does not support streamSettings.security={security:?}; \
+                 terminate TLS in front of this inbound or remove streamSettings.security"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn parse_anytls_inbound(value: serde_json::Value) -> Result<crate::anytls::AnyTlsInboundConfig> {
+    reject_unsupported_inbound_stream_security("anytls", &value)?;
     let settings = value
         .get("settings")
         .cloned()
@@ -4407,12 +4436,19 @@ fn parse_shadowtls_inbound(
 }
 
 fn parse_naive_inbound(value: serde_json::Value) -> Result<crate::naive::NaiveInboundConfig> {
+    reject_unsupported_inbound_stream_security("naive", &value)?;
     let settings = value
         .get("settings")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     let mut cfg: crate::naive::NaiveInboundConfig =
         serde_json::from_value(settings).context("invalid naive inbound settings")?;
+    if cfg.users.is_empty() && !cfg.allow_anonymous {
+        bail!(
+            "naive inbound requires at least one entry in settings.users \
+             (set settings.allowAnonymous=true to explicitly allow unauthenticated access)"
+        );
+    }
     if cfg.tag.is_empty() {
         if let Some(tag) = value.get("tag").and_then(|v| v.as_str()) {
             cfg.tag = tag.to_owned();
@@ -4511,6 +4547,7 @@ fn assemble(
         configured_inbounds: std::sync::RwLock::new(HashMap::new()),
         dynamic_inbounds: std::sync::RwLock::new(HashMap::new()),
         removed_inbounds: std::sync::RwLock::new(std::collections::HashSet::new()),
+        removed_users: std::sync::RwLock::new(std::collections::HashMap::new()),
         mutations: tokio::sync::Mutex::new(()),
         stats: Arc::new(Traffic::default()),
         started: Instant::now(),
@@ -5603,5 +5640,207 @@ mod sockopt_null_tests {
         let reloaded = parse_reload_parts(value).unwrap();
         assert!(reloaded.observatory.is_some());
         assert!(reloaded.burst_observatory.is_some());
+    }
+
+    #[test]
+    fn anytls_and_naive_reject_unsupported_stream_security() {
+        let anytls_tls = serde_json::json!({
+            "listen": "127.0.0.1",
+            "port": 8443,
+            "protocol": "anytls",
+            "settings": { "users": [{ "name": "alice", "password": "secret" }] },
+            "streamSettings": { "security": "tls" }
+        });
+        let err = parse_anytls_inbound(anytls_tls).unwrap_err();
+        assert!(
+            err.to_string().contains("streamSettings.security"),
+            "unexpected error: {err:#}"
+        );
+
+        let naive_tls = serde_json::json!({
+            "listen": "127.0.0.1",
+            "port": 8444,
+            "protocol": "naive",
+            "settings": { "users": [{ "username": "alice", "password": "secret" }] },
+            "streamSettings": { "security": "tls" }
+        });
+        let err = parse_naive_inbound(naive_tls).unwrap_err();
+        assert!(
+            err.to_string().contains("streamSettings.security"),
+            "unexpected error: {err:#}"
+        );
+
+        // security: "none" is explicitly allowed.
+        let anytls_none = serde_json::json!({
+            "listen": "127.0.0.1",
+            "port": 8443,
+            "protocol": "anytls",
+            "settings": { "users": [{ "name": "alice", "password": "secret" }] },
+            "streamSettings": { "security": "none" }
+        });
+        assert!(parse_anytls_inbound(anytls_none).is_ok());
+    }
+
+    #[test]
+    fn naive_inbound_rejects_empty_users_unless_allow_anonymous() {
+        let empty_users = serde_json::json!({
+            "listen": "127.0.0.1",
+            "port": 8444,
+            "protocol": "naive",
+            "settings": { "users": [] }
+        });
+        let err = parse_naive_inbound(empty_users).unwrap_err();
+        assert!(
+            err.to_string().contains("settings.users"),
+            "unexpected error: {err:#}"
+        );
+
+        let allow_anon = serde_json::json!({
+            "listen": "127.0.0.1",
+            "port": 8444,
+            "protocol": "naive",
+            "settings": { "users": [], "allowAnonymous": true }
+        });
+        assert!(parse_naive_inbound(allow_anon).is_ok());
+    }
+
+    #[test]
+    fn vless_inbound_rejects_vision_with_decryption() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        let decryption = format!(
+            "mlkem768x25519plus.native.600s.100-35-50.{}",
+            x25519.private_key
+        );
+
+        let client_vision = serde_json::json!({
+            "inbounds": [{
+                "tag": "vless-enc-vision",
+                "listen": "127.0.0.1",
+                "port": 14443,
+                "protocol": "vless",
+                "settings": {
+                    "decryption": decryption,
+                    "clients": [{
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "flow": "xtls-rprx-vision",
+                        "email": "alice@example.com"
+                    }]
+                },
+                "streamSettings": { "network": "raw", "security": "none" }
+            }],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+        });
+        let err = parse_reload_parts(client_vision)
+            .err()
+            .expect("client Vision + decryption should fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Vision flow") && msg.contains("decryption"),
+            "unexpected error: {msg}"
+        );
+
+        let default_vision = serde_json::json!({
+            "inbounds": [{
+                "tag": "vless-enc-default-vision",
+                "listen": "127.0.0.1",
+                "port": 14444,
+                "protocol": "vless",
+                "settings": {
+                    "decryption": decryption,
+                    "flow": "xtls-rprx-vision",
+                    "clients": []
+                },
+                "streamSettings": { "network": "raw", "security": "none" }
+            }],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+        });
+        let err = parse_reload_parts(default_vision)
+            .err()
+            .expect("default Vision + decryption should fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Vision flow") && msg.contains("decryption"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_tls_rejects_disable_system_root() {
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "local",
+                "listen": "127.0.0.1",
+                "port": 1080,
+                "protocol": "socks",
+                "settings": {}
+            }],
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "example.com",
+                        "port": 443,
+                        "users": [{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "example.com",
+                        "disableSystemRoot": true
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let err = match load_json(&cfg).await {
+            Ok(_) => panic!("disableSystemRoot: true should be rejected"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("disableSystemRoot"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn outbound_tls_and_sockopt_unsupported_fields_are_accepted_with_warnings() {
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "local",
+                "listen": "127.0.0.1",
+                "port": 1080,
+                "protocol": "socks",
+                "settings": {}
+            }],
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "example.com",
+                        "port": 443,
+                        "users": [{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "example.com",
+                        "verifyPeerCertByName": "example.com",
+                        "certificates": [{"usage": "verify"}],
+                        "cipherSuites": "TLS_AES_128_GCM_SHA256",
+                        "masterKeyLog": "/tmp/keylog"
+                    },
+                    "sockopt": {
+                        "tcpFastOpen": true,
+                        "tcpWindowClamp": 65535
+                    }
+                }
+            }]
+        })
+        .to_string();
+        assert!(load_json(&cfg).await.is_ok());
     }
 }

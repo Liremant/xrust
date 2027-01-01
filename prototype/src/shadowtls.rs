@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::hmac::{self, HMAC_SHA1_FOR_LEGACY_USE_ONLY};
@@ -68,6 +69,9 @@ pub const MAX_APP_DATA_CHUNK: usize = MAX_TLS_RECORD_PAYLOAD - HMAC_TAG_LEN;
 
 /// Maximum TLS record length accepted from the wire (16 KiB + 256 bytes AEAD/overhead slack).
 const MAX_WIRE_RECORD_LEN: usize = MAX_TLS_RECORD_PAYLOAD + 256;
+
+/// Default timeout for the initial ShadowTLS v3 handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Configuration structs
@@ -996,7 +1000,7 @@ impl ShadowTlsInbound {
     /// and custom outbound routing).
     pub async fn accept_with_dialer<S, H, F, Fut>(
         &self,
-        mut client: S,
+        client: S,
         dial_handshake: F,
     ) -> Result<ShadowTlsAcceptResult<S>>
     where
@@ -1005,8 +1009,29 @@ impl ShadowTlsInbound {
         F: FnOnce(ShadowTlsHandshakeServer) -> Fut,
         Fut: std::future::Future<Output = Result<H>>,
     {
+        self.accept_with_dialer_timeout(client, dial_handshake, HANDSHAKE_TIMEOUT)
+            .await
+    }
+
+    /// Accepts an inbound connection with an explicit handshake timeout.
+    pub async fn accept_with_dialer_timeout<S, H, F, Fut>(
+        &self,
+        mut client: S,
+        dial_handshake: F,
+        handshake_timeout: Duration,
+    ) -> Result<ShadowTlsAcceptResult<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        H: AsyncRead + AsyncWrite + Unpin + Send,
+        F: FnOnce(ShadowTlsHandshakeServer) -> Fut,
+        Fut: std::future::Future<Output = Result<H>>,
+    {
+        let deadline = tokio::time::Instant::now() + handshake_timeout;
+
         // 1. Read initial TLS record (expected ClientHello).
-        let (ct, ver, ch_body) = read_tls_record(&mut client).await?;
+        let (ct, ver, ch_body) = tokio::time::timeout_at(deadline, read_tls_record(&mut client))
+            .await
+            .map_err(|_| anyhow::anyhow!("ShadowTLS handshake timed out reading ClientHello"))??;
         let mut raw_ch = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + ch_body.len());
         encode_tls_record(ct, ver, &ch_body, &mut raw_ch);
 
@@ -1026,10 +1051,14 @@ impl ShadowTlsInbound {
             .resolve_handshake_server(sni, matched_user.is_some());
 
         // 2. Connect to the real handshake server and forward the ClientHello verbatim.
-        let mut hs_stream = dial_handshake(hs_target).await?;
-        hs_stream
-            .write_all(&raw_ch)
+        let mut hs_stream = tokio::time::timeout_at(deadline, dial_handshake(hs_target))
             .await
+            .map_err(|_| {
+                anyhow::anyhow!("ShadowTLS handshake timed out connecting to handshake server")
+            })??;
+        tokio::time::timeout_at(deadline, hs_stream.write_all(&raw_ch))
+            .await
+            .map_err(|_| anyhow::anyhow!("ShadowTLS handshake timed out forwarding ClientHello"))?
             .context("forward ClientHello to handshake server")?;
         hs_stream.flush().await.ok();
 
@@ -1042,12 +1071,17 @@ impl ShadowTlsInbound {
         // 4. Relay handshake from handshake_server -> client to capture ServerHello & ServerRandom.
         let mut server_random: Option<[u8; SERVER_RANDOM_LEN]> = None;
         loop {
-            let (s_ct, s_ver, s_body) = read_tls_record(&mut hs_stream).await?;
+            let (s_ct, s_ver, s_body) =
+                tokio::time::timeout_at(deadline, read_tls_record(&mut hs_stream))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("ShadowTLS handshake timed out reading ServerHello")
+                    })??;
             let mut raw_rec = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + s_body.len());
             encode_tls_record(s_ct, s_ver, &s_body, &mut raw_rec);
-            client
-                .write_all(&raw_rec)
+            tokio::time::timeout_at(deadline, client.write_all(&raw_rec))
                 .await
+                .map_err(|_| anyhow::anyhow!("ShadowTLS handshake timed out relaying ServerHello"))?
                 .context("relay handshake server record to client")?;
             client.flush().await.ok();
 
@@ -1074,7 +1108,14 @@ impl ShadowTlsInbound {
         // 6. Wait for client's first ApplicationData record carrying a valid ShadowTLS HMAC tag.
         //    Any non-ApplicationData records (e.g. ChangeCipherSpec) are forwarded to hs_stream.
         loop {
-            let (c_ct, c_ver, c_body) = read_tls_record(&mut client).await?;
+            let (c_ct, c_ver, c_body) =
+                tokio::time::timeout_at(deadline, read_tls_record(&mut client))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "ShadowTLS handshake timed out waiting for client ApplicationData"
+                        )
+                    })??;
             if c_ct == TLS_CONTENT_APPLICATION_DATA {
                 if let Ok(payload) = unframe_app_data_body(&mut read_hmac, &c_body) {
                     let initial_data = payload.to_vec();
@@ -1433,5 +1474,42 @@ mod tests {
         assert_eq!(resp, b"real-server-response");
 
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shadowtls_accept_times_out_on_silent_client() {
+        let (_client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let inbound = ShadowTlsInbound::new(ShadowTlsInboundConfig {
+            listen: None,
+            port: 0,
+            users: vec![ShadowTlsUser {
+                name: "alice".to_owned(),
+                password: "secret-password".to_owned(),
+            }],
+            handshake: ShadowTlsHandshakeServer {
+                server: "example.com".to_owned(),
+                port: 443,
+            },
+            handshake_for_server_name: HashMap::new(),
+            strict_mode: false,
+            wildcard_sni: WildcardSni::Off,
+        });
+
+        let err = inbound
+            .accept_with_dialer_timeout(
+                server_io,
+                |_target| async move {
+                    let (_a, b) = tokio::io::duplex(1024);
+                    Ok(b)
+                },
+                Duration::from_millis(40),
+            )
+            .await
+            .err()
+            .expect("silent client must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err:#}"
+        );
     }
 }
