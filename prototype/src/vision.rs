@@ -612,6 +612,68 @@ mod tests {
         assert_eq!(decode(&frame, Some(user)).0, vec![(CONTINUE, Vec::new())]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn direct_releases_relay_buffer_while_splice_is_pending() -> anyhow::Result<()> {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        if !crate::splice::enabled() {
+            return Ok(());
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (mut source, (origin, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+        let (mut dest, (client, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+        let direct = crate::DirectWrite {
+            switch: Arc::new(AtomicBool::new(false)),
+            socket: Some(Arc::new(client.into_std()?)),
+        };
+        let meter = crate::Meter::new(Arc::default(), "in", None, "", addr.ip());
+        let mut encoder = Encoder::new(Uuid::nil(), true);
+        encoder.encode(&server_hello(0x1301, true));
+        let encoder = Mutex::new(encoder);
+        let mut data = application_data(100);
+        let tail = [0x17, 3, 3, 0];
+        data.extend(tail);
+        let mut padded = Vec::new();
+        // The current-thread runtime uses the same LIFO pool for both futures.
+        let buffer = crate::half_close::take_buffer();
+        let ptr = buffer.as_ptr() as usize;
+        crate::half_close::give_buffer(buffer);
+        let peer = async {
+            source.write_all(b"ping").await?;
+            let mut reply = [0; 4];
+            dest.read_exact(&mut reply).await?;
+            assert_eq!(reply, *b"ping");
+            let reused = crate::half_close::take_buffer();
+            assert_eq!(reused.as_ptr() as usize, ptr);
+            source.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let mut input = data.as_slice();
+        let progress = crate::half_close::Progress::default();
+        let relay = crate::relay_vision_padded(
+            &mut input,
+            &mut padded,
+            &encoder,
+            Some(direct),
+            Some((Arc::new(origin.into_std()?), meter)),
+            &progress,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::try_join!(relay, peer)
+        })
+        .await??;
+        let (frames, raw) = decode(&padded, None);
+        assert_eq!(frames, vec![(DIRECT, application_data(100))]);
+        assert_eq!(raw, tail);
+        Ok(())
+    }
+
     #[test]
     fn tls12_ends_padding_without_direct() {
         let mut encoder = Encoder::new(Uuid::from_u128(1), true);

@@ -3731,6 +3731,10 @@ async fn relay_vision_padded(
                     .write_all(&buffer[output.raw_tail_start..length])
                     .await?;
             }
+            // Neither allocation is needed after the raw tail. Splice may
+            // stay pending for the rest of the connection.
+            drop(output);
+            half_close::give_buffer(std::mem::take(&mut buffer));
             // Both descriptors join the reactor only now, as this flow splices.
             let spliced = match (splice::enabled(), direct.socket, origin.take()) {
                 (true, Some(client), Some((origin, meter))) => splice::register_shared(client)
