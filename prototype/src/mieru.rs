@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -76,6 +76,9 @@ const WRITER_CHANNEL_CAP: usize = 256;
 
 /// Channel capacity for newly accepted inbound streams.
 const ACCEPT_CHANNEL_CAP: usize = 128;
+
+/// Default timeout for the initial Mieru handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // SOCKS5 address type bytes.
 const ATYP_IPV4: u8 = 0x01;
@@ -1167,67 +1170,85 @@ impl MieruInbound {
     ///
     /// Active-probing resistance: on any authentication, replay, or decryption
     /// failure, returns an error without writing any protocol response.
-    pub async fn accept<IO>(&self, mut io: IO) -> Result<(MieruUser, MieruSession)>
+    pub async fn accept<IO>(&self, io: IO) -> Result<(MieruUser, MieruSession)>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let mut salt = [0u8; SALT_LEN];
-        io.read_exact(&mut salt)
-            .await
-            .context("read Mieru session salt")?;
+        self.accept_with_timeout(io, HANDSHAKE_TIMEOUT).await
+    }
 
-        let now = current_unix_secs();
-        self.replay_guard.check_and_insert(salt, now)?;
+    /// Authenticates an incoming Mieru connection with an explicit handshake timeout.
+    pub async fn accept_with_timeout<IO>(
+        &self,
+        mut io: IO,
+        handshake_timeout: Duration,
+    ) -> Result<(MieruUser, MieruSession)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (user, cipher) = tokio::time::timeout(handshake_timeout, async {
+            let mut salt = [0u8; SALT_LEN];
+            io.read_exact(&mut salt)
+                .await
+                .context("read Mieru session salt")?;
 
-        let mut wire_meta = [0u8; METADATA_WIRE_LEN];
-        io.read_exact(&mut wire_meta)
-            .await
-            .context("read Mieru initial metadata")?;
+            let now = current_unix_secs();
+            self.replay_guard.check_and_insert(salt, now)?;
 
-        let current_win = time_window(now, DEFAULT_TIME_WINDOW_SECS);
-        let candidate_windows = [
-            current_win,
-            current_win.saturating_sub(1),
-            current_win.saturating_add(1),
-        ];
+            let mut wire_meta = [0u8; METADATA_WIRE_LEN];
+            io.read_exact(&mut wire_meta)
+                .await
+                .context("read Mieru initial metadata")?;
 
-        let mut matched: Option<(
-            MieruUser,
-            SegmentCipher,
-            SegmentMetadata,
-            [u8; METADATA_PLAIN_LEN],
-        )> = None;
+            let current_win = time_window(now, DEFAULT_TIME_WINDOW_SECS);
+            let candidate_windows = [
+                current_win,
+                current_win.saturating_sub(1),
+                current_win.saturating_add(1),
+            ];
 
-        'outer: for user in &self.config.users {
-            let cred_hash = user.credential_hash();
-            for &win in &candidate_windows {
-                let key = derive_session_key(&cred_hash, &salt, win)?;
-                let cipher = SegmentCipher::new(&key)?;
-                if let Ok((meta, meta_plain)) = cipher.open_metadata(&wire_meta) {
-                    matched = Some((user.clone(), cipher, meta, meta_plain));
-                    break 'outer;
+            let mut matched: Option<(
+                MieruUser,
+                SegmentCipher,
+                SegmentMetadata,
+                [u8; METADATA_PLAIN_LEN],
+            )> = None;
+
+            'outer: for user in &self.config.users {
+                let cred_hash = user.credential_hash();
+                for &win in &candidate_windows {
+                    let key = derive_session_key(&cred_hash, &salt, win)?;
+                    let cipher = SegmentCipher::new(&key)?;
+                    if let Ok((meta, meta_plain)) = cipher.open_metadata(&wire_meta) {
+                        matched = Some((user.clone(), cipher, meta, meta_plain));
+                        break 'outer;
+                    }
                 }
             }
-        }
 
-        let (user, cipher, meta, meta_plain) =
-            matched.ok_or_else(|| anyhow::anyhow!("Mieru authentication failed"))?;
+            let (user, cipher, meta, meta_plain) =
+                matched.ok_or_else(|| anyhow::anyhow!("Mieru authentication failed"))?;
 
-        // Consume and authenticate the initial handshake segment body (if any).
-        let body_plain_len = meta.payload_len as usize + meta.padding_len as usize;
-        if body_plain_len > 0 {
-            let mut wire_body = vec![0u8; NONCE_LEN + body_plain_len + TAG_LEN];
-            io.read_exact(&mut wire_body)
-                .await
-                .context("read Mieru initial body")?;
-            let _ = cipher.open_body(&meta, &meta_plain, &wire_body)?;
-        }
+            // Consume and authenticate the initial handshake segment body (if any).
+            let body_plain_len = meta.payload_len as usize + meta.padding_len as usize;
+            if body_plain_len > 0 {
+                let mut wire_body = vec![0u8; NONCE_LEN + body_plain_len + TAG_LEN];
+                io.read_exact(&mut wire_body)
+                    .await
+                    .context("read Mieru initial body")?;
+                let _ = cipher.open_body(&meta, &meta_plain, &wire_body)?;
+            }
 
-        ensure!(
-            meta.protocol == SegmentProtocol::AckClientToServer,
-            "unexpected initial Mieru handshake segment: {:?}",
-            meta.protocol
-        );
+            ensure!(
+                meta.protocol == SegmentProtocol::AckClientToServer,
+                "unexpected initial Mieru handshake segment: {:?}",
+                meta.protocol
+            );
+
+            Ok::<_, anyhow::Error>((user, cipher))
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Mieru handshake timed out"))??;
 
         let session = MieruSession::spawn(SessionRole::Server, io, cipher);
         Ok((user, session))
@@ -1500,5 +1521,27 @@ mod tests {
         s1.shutdown().await.unwrap();
         s2.shutdown().await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mieru_accept_times_out_on_silent_client() {
+        let (_client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let inbound = MieruInbound::new(MieruInboundConfig {
+            users: vec![MieruUser {
+                name: "alice".to_owned(),
+                password: "secret-password".to_owned(),
+            }],
+            ..Default::default()
+        });
+
+        let err = inbound
+            .accept_with_timeout(server_io, Duration::from_millis(40))
+            .await
+            .err()
+            .expect("silent client must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err:#}"
+        );
     }
 }

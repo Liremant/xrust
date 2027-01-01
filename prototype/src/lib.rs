@@ -130,7 +130,11 @@ pub(crate) fn parse_max_inbound_connections(raw: Option<&str>) -> usize {
 pub(crate) fn max_inbound_connections() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        parse_max_inbound_connections(std::env::var("XRUST_MAX_INBOUND_CONNECTIONS").ok().as_deref())
+        parse_max_inbound_connections(
+            std::env::var("XRUST_MAX_INBOUND_CONNECTIONS")
+                .ok()
+                .as_deref(),
+        )
     })
 }
 
@@ -146,7 +150,9 @@ fn fallback_slots() -> &'static Semaphore {
     static SLOTS: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
     SLOTS.get_or_init(|| {
         let limit = parse_max_fallback_connections(
-            std::env::var("XRUST_MAX_FALLBACK_CONNECTIONS").ok().as_deref(),
+            std::env::var("XRUST_MAX_FALLBACK_CONNECTIONS")
+                .ok()
+                .as_deref(),
             max_inbound_connections(),
         );
         Semaphore::new(limit)
@@ -697,21 +703,28 @@ pub async fn run_cli() -> Result<()> {
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
         let mut shutdown = shutdown_rx.clone();
+        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
         services.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    accepted = listener.accept() => {
+                    accepted = accept_tcp(&listener) => {
                         let (tcp, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 log::warn("proxy/anytls", &format!("accept failed: {err}"));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
                         };
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             match inbound.accept(tcp).await {
                                 Ok((user_name, session)) => {
                                     if let Some(mut accept_rx) = session.take_accept_rx() {
@@ -759,21 +772,28 @@ pub async fn run_cli() -> Result<()> {
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
         let mut shutdown = shutdown_rx.clone();
+        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
         services.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    accepted = listener.accept() => {
+                    accepted = accept_tcp(&listener) => {
                         let (tcp, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 log::warn("proxy/shadowtls", &format!("accept failed: {err}"));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
                         };
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             match inbound.accept(tcp).await {
                                 Ok(shadowtls::ShadowTlsAcceptResult::Authenticated {
                                     user,
@@ -834,22 +854,29 @@ pub async fn run_cli() -> Result<()> {
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
         let mut shutdown = shutdown_rx.clone();
+        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
         services.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    accepted = listener.accept() => {
+                    accepted = accept_tcp(&listener) => {
                         let (tcp, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 log::warn("proxy/naive", &format!("accept failed: {err}"));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
                         };
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         let tag = tag.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             let res = inbound
                                 .accept_h2(tcp, move |target_str, user, stream| {
                                     let backend = backend.clone();
@@ -892,21 +919,28 @@ pub async fn run_cli() -> Result<()> {
         let local_addr = listener.local_addr().unwrap_or(addr);
         let backend = config.backend.clone();
         let mut shutdown = shutdown_rx.clone();
+        let slots = Arc::new(Semaphore::new(max_inbound_connections()));
         services.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    accepted = listener.accept() => {
+                    accepted = accept_tcp(&listener) => {
                         let (tcp, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
                                 log::warn("proxy/mieru", &format!("accept failed: {err}"));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
+                        };
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
                         };
                         let inbound = inbound.clone();
                         let backend = backend.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             match inbound.accept(tcp).await {
                                 Ok((user, session)) => {
                                     while let Some((target, stream)) = session.accept_stream().await
@@ -4624,7 +4658,10 @@ mod stealth_resilience_tests {
         let (mut client, mut server) = tokio::io::duplex(64);
         // Malformed TLS ClientHello record with length 0xffff (65535 > 16384),
         // keeping `client` open so a blocking reader would hang until timeout.
-        client.write_all(&[0x16, 0x03, 0x01, 0xff, 0xff]).await.unwrap();
+        client
+            .write_all(&[0x16, 0x03, 0x01, 0xff, 0xff])
+            .await
+            .unwrap();
         let mut bytes = Vec::new();
         let result = tokio::time::timeout(
             Duration::from_millis(200),
