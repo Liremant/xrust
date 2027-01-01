@@ -18,13 +18,39 @@ pub struct Range {
     pub to: u32,
 }
 
+/// Fast non-cryptographic thread-local PRNG (SplitMix64) seeded once per thread
+/// from CSPRNG, used for non-secret range selections (padding lengths, pool
+/// choices, jitter intervals).
+fn fast_rand_u64() -> u64 {
+    use std::cell::Cell;
+    thread_local! {
+        static STATE: Cell<u64> = {
+            let mut seed = [0u8; 8];
+            let _ = aws_lc_rs::rand::fill(&mut seed);
+            let mut v = u64::from_ne_bytes(seed);
+            if v == 0 {
+                v = 0x9e37_79b9_7f4a_7c15;
+            }
+            Cell::new(v)
+        };
+    }
+    STATE.with(|cell| {
+        let s = cell.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        cell.set(s);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    })
+}
+
 impl Range {
     pub fn random(self) -> usize {
-        let mut bytes = [0; 4];
-        // A failed generator only narrows the choice to the lower bound.
-        let _ = aws_lc_rs::rand::fill(&mut bytes);
-        let span = u64::from(self.to.saturating_sub(self.from)) + 1;
-        (u64::from(self.from) + u64::from(u32::from_ne_bytes(bytes)) % span) as usize
+        if self.from >= self.to {
+            return self.from as usize;
+        }
+        let span = u64::from(self.to - self.from) + 1;
+        (u64::from(self.from) + fast_rand_u64() % span) as usize
     }
 
     fn or(self, from: u32, to: u32) -> Self {

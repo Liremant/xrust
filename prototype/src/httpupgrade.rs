@@ -2,6 +2,7 @@
 //! the bare byte stream with no framing at all.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -29,20 +30,38 @@ pub struct Settings {
     pub accept_proxy_protocol: bool,
 }
 
+fn write_normalized_path(out: &mut String, raw_path: &str) {
+    let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    out.push('/');
+    out.push_str(path.trim_start_matches('/'));
+    let mut first = true;
+    for pair in query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("ed="))
+    {
+        out.push(if first { '?' } else { '&' });
+        out.push_str(pair);
+        first = false;
+    }
+}
+
+fn path_matches(request_path: &str, configured_path: &str) -> bool {
+    let expected_tail = configured_path
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('/');
+    request_path
+        .strip_prefix('/')
+        .is_some_and(|tail| tail == expected_tail)
+}
+
 impl Settings {
     /// The path with a leading slash and without `ed`, which asks a client to
     /// send data early; this one waits for the answer, which any server allows.
     pub fn normalized_path(&self) -> String {
-        let (path, query) = self.path.split_once('?').unwrap_or((&self.path, ""));
-        let mut normalized = format!("/{}", path.trim_start_matches('/'));
-        let query: Vec<&str> = query
-            .split('&')
-            .filter(|pair| !pair.is_empty() && !pair.starts_with("ed="))
-            .collect();
-        if !query.is_empty() {
-            normalized.push('?');
-            normalized.push_str(&query.join("&"));
-        }
+        let mut normalized = String::with_capacity(self.path.len() + 1);
+        write_normalized_path(&mut normalized, &self.path);
         normalized
     }
 
@@ -66,16 +85,27 @@ impl Settings {
 /// The header block and whatever arrived after it.
 async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<(String, Vec<u8>)> {
     let mut data = Vec::with_capacity(1024);
+    let mut scan_from = 0usize;
     loop {
-        if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-            let rest = data.split_off(end + 4);
-            return Ok((String::from_utf8_lossy(&data).into_owned(), rest));
+        if let Some(rel) = data[scan_from..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let end = scan_from + rel + 4;
+            let rest = data.split_off(end);
+            let head = match String::from_utf8(data) {
+                Ok(text) => text,
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            };
+            return Ok((head, rest));
         }
         ensure!(data.len() < HEADER_LIMIT, "oversized HTTPUpgrade header");
+        let prev_len = data.len();
         ensure!(
             stream.read_buf(&mut data).await? != 0,
             "closed during HTTPUpgrade"
         );
+        scan_from = prev_len.saturating_sub(3);
     }
 }
 
@@ -86,15 +116,20 @@ fn headers(head: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|(name, value)| (name.trim(), value.trim()))
 }
 
-fn header<'a>(head: &'a str, wanted: &str) -> Option<&'a str> {
-    headers(head)
-        .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-        .map(|(_, value)| value)
-}
-
 fn upgrades(head: &str) -> bool {
-    header(head, "connection").is_some_and(|value| value.eq_ignore_ascii_case("upgrade"))
-        && header(head, "upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+    let mut has_connection = None;
+    let mut has_upgrade = None;
+    for (name, value) in headers(head) {
+        if has_connection.is_none() && name.eq_ignore_ascii_case("connection") {
+            has_connection = Some(value.eq_ignore_ascii_case("upgrade"));
+        } else if has_upgrade.is_none() && name.eq_ignore_ascii_case("upgrade") {
+            has_upgrade = Some(value.eq_ignore_ascii_case("websocket"));
+        }
+        if has_connection.is_some() && has_upgrade.is_some() {
+            break;
+        }
+    }
+    has_connection == Some(true) && has_upgrade == Some(true)
 }
 
 /// The server's side. The address is the client a trusted proxy names.
@@ -107,17 +142,51 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (head, rest) = read_head(&mut stream).await?;
-    let mut request = head.split("\r\n").next().unwrap_or_default().split(' ');
+    let mut lines = head.split("\r\n");
+    let mut request = lines.next().unwrap_or_default().split(' ');
     let (method, target) = (request.next(), request.next().unwrap_or_default());
     let path = target.split('?').next().unwrap_or_default();
-    let normalized = settings.normalized_path();
-    let expected = normalized.split('?').next().unwrap_or_default();
     ensure!(
-        method == Some("GET") && path == expected,
+        method == Some("GET") && path_matches(path, &settings.path),
         "bad HTTPUpgrade path"
     );
+
+    let mut host_header: Option<&str> = None;
+    let mut connection_header: Option<&str> = None;
+    let mut upgrade_header: Option<&str> = None;
+    let mut ws_key: Option<&str> = None;
+    let mut forwarding_headers: Option<http::HeaderMap> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if host_header.is_none() && name.eq_ignore_ascii_case("host") {
+            host_header = Some(value);
+        } else if connection_header.is_none() && name.eq_ignore_ascii_case("connection") {
+            connection_header = Some(value);
+        } else if upgrade_header.is_none() && name.eq_ignore_ascii_case("upgrade") {
+            upgrade_header = Some(value);
+        } else if ws_key.is_none() && name.eq_ignore_ascii_case("sec-websocket-key") {
+            ws_key = Some(value);
+        } else if !trusted_forwarding_headers.is_empty()
+            && trusted_forwarding_headers
+                .iter()
+                .any(|trusted| trusted.eq_ignore_ascii_case(name))
+        {
+            if let (Ok(hname), Ok(hval)) = (
+                http::HeaderName::from_bytes(name.as_bytes()),
+                http::HeaderValue::from_str(value),
+            ) {
+                forwarding_headers
+                    .get_or_insert_with(http::HeaderMap::new)
+                    .append(hname, hval);
+            }
+        }
+    }
+
     if !settings.host.is_empty() {
-        let host = header(&head, "host")
+        let host = host_header
             .and_then(|host| host.parse::<http::uri::Authority>().ok())
             .context("HTTPUpgrade request without a host")?;
         ensure!(
@@ -125,21 +194,19 @@ where
             "bad HTTPUpgrade host"
         );
     }
-    ensure!(upgrades(&head), "not an upgrade request");
-    let mut map = http::HeaderMap::new();
-    for (name, value) in headers(&head) {
-        if let (Ok(name), Ok(value)) = (
-            http::HeaderName::from_bytes(name.as_bytes()),
-            http::HeaderValue::from_str(value),
-        ) {
-            map.append(name, value);
-        }
-    }
-    let forwarded = crate::ws::forwarded_client_ip(&map, trusted_forwarding_headers);
-    let mut response = String::from(
+    ensure!(
+        connection_header.is_some_and(|value| value.eq_ignore_ascii_case("upgrade"))
+            && upgrade_header.is_some_and(|value| value.eq_ignore_ascii_case("websocket")),
+        "not an upgrade request"
+    );
+    let forwarded = forwarding_headers
+        .as_ref()
+        .and_then(|map| crate::ws::forwarded_client_ip(map, trusted_forwarding_headers));
+    let mut response = String::with_capacity(140);
+    response.push_str(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
     );
-    if let Some(key) = header(&head, "sec-websocket-key") {
+    if let Some(key) = ws_key {
         response.push_str("Sec-WebSocket-Accept: ");
         response.push_str(&derive_accept_key(key.as_bytes()));
         response.push_str("\r\n");
@@ -160,36 +227,50 @@ pub async fn connect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut nonce = [0; 16];
-    aws_lc_rs::rand::fill(&mut nonce).map_err(|_| anyhow::anyhow!("random generator failed"))?;
     let host = if settings.host.is_empty() {
         host
     } else {
         &settings.host
     };
-    let mut request = format!(
-        "GET {} HTTP/1.1\r\nHost: {host}\r\n",
-        settings.normalized_path()
+    let extra_headers_len: usize = settings
+        .headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 4)
+        .sum();
+    let mut request = String::with_capacity(
+        160 + settings.path.len() + host.len() + agent.len() + extra_headers_len,
     );
-    let given = |wanted: &str| {
-        settings
-            .headers
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case(wanted))
-    };
+    request.push_str("GET ");
+    write_normalized_path(&mut request, &settings.path);
+    let _ = write!(request, " HTTP/1.1\r\nHost: {host}\r\n");
+    let (mut has_user_agent, mut has_ws_key, mut has_ws_version) = (false, false, false);
     for (name, value) in &settings.headers {
+        if name.eq_ignore_ascii_case("user-agent") {
+            has_user_agent = true;
+        } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+            has_ws_key = true;
+        } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+            has_ws_version = true;
+        }
         if !name.eq_ignore_ascii_case("connection") && !name.eq_ignore_ascii_case("upgrade") {
-            request.push_str(&format!("{name}: {value}\r\n"));
+            let _ = write!(request, "{name}: {value}\r\n");
         }
     }
-    if !given("user-agent") {
-        request.push_str(&format!("User-Agent: {agent}\r\n"));
+    if !has_user_agent {
+        let _ = write!(request, "User-Agent: {agent}\r\n");
     }
-    if !given("sec-websocket-key") {
-        let key = base64::engine::general_purpose::STANDARD.encode(nonce);
-        request.push_str(&format!("Sec-WebSocket-Key: {key}\r\n"));
+    if !has_ws_key {
+        let mut nonce = [0; 16];
+        aws_lc_rs::rand::fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("random generator failed"))?;
+        let mut key_buf = [0u8; 24];
+        let key_len = base64::engine::general_purpose::STANDARD
+            .encode_slice(nonce, &mut key_buf)
+            .expect("24 bytes holds 16-byte base64");
+        let key = std::str::from_utf8(&key_buf[..key_len]).expect("base64 is ASCII");
+        let _ = write!(request, "Sec-WebSocket-Key: {key}\r\n");
     }
-    if !given("sec-websocket-version") {
+    if !has_ws_version {
         request.push_str("Sec-WebSocket-Version: 13\r\n");
     }
     request.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
@@ -270,5 +351,33 @@ mod tests {
             accept(far, &settings, &[]),
         );
         assert!(client.is_err() && server.is_err());
+    }
+
+    #[tokio::test]
+    async fn split_header_terminator_and_trusted_forwarding_headers() {
+        let settings = Settings {
+            path: "///u?ed=2048".into(),
+            host: "a.test".into(),
+            ..Default::default()
+        };
+        let (mut near, far) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            accept(far, &settings, &["X-Forwarded-For".into()])
+                .await
+                .unwrap()
+        });
+        // Split right inside the `\r\n\r\n` terminator to exercise `scan_from`.
+        near.write_all(
+            b"GET /u HTTP/1.1\r\nHost: A.TEST:443\r\nX-Forwarded-For: 203.0.113.5, 10.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r",
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        near.write_all(b"\nrest").await.unwrap();
+        let (mut stream, forwarded) = server.await.unwrap();
+        assert_eq!(forwarded, Some("203.0.113.5".parse().unwrap()));
+        let mut got = [0u8; 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"rest");
     }
 }

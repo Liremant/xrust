@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant, SystemTime};
@@ -48,9 +49,18 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const MAX_NONCE: [u8; 12] = [255; 12];
 const MAX_RECORD_PLAIN: usize = 8192;
+const MAX_WRITE_BATCH_PLAIN: usize = 8 * MAX_RECORD_PLAIN;
+const READ_AHEAD_CAP: usize = 64 * 1024;
 
-/// Go's `blake3.DeriveKey(out, string(ctx), key)` over a byte context.
-pub(crate) use xcommon::blake3_ctx::derive_key as blake3_derive_key_raw;
+/// Go's `blake3.DeriveKey(out, string(ctx), key)` over a byte context, using
+/// `blake3`'s SIMD backend for the material stage.
+pub(crate) fn blake3_derive_key_raw(ctx: &[u8], material: &[u8]) -> [u8; 32] {
+    use blake3::hazmat::HasherExt;
+    let context_key = xcommon::blake3_ctx::context_key(ctx);
+    let mut hasher = blake3::Hasher::new_from_context_key(&context_key);
+    hasher.update(material);
+    *hasher.finalize().as_bytes()
+}
 use xcommon::vless_enc::{Padding, encode_header};
 
 // ============================================================================
@@ -130,21 +140,6 @@ impl AeadState {
         self.nonce
     }
 
-    fn seal_in_place(
-        &mut self,
-        explicit_nonce: Option<[u8; 12]>,
-        aad: &[u8],
-        buf: &mut Vec<u8>,
-    ) -> Result<()> {
-        let n = match explicit_nonce {
-            Some(n) => n,
-            None => self.next_nonce(),
-        };
-        self.key
-            .seal_in_place_append_tag(Nonce::assume_unique_for_key(n), Aad::from(aad), buf)
-            .map_err(|_| anyhow!("VLESS encryption seal failed"))
-    }
-
     fn seal_in_place_separate_tag(
         &mut self,
         explicit_nonce: Option<[u8; 12]>,
@@ -202,14 +197,28 @@ impl AesCtr {
         if data.is_empty() {
             return Ok(());
         }
-        let mut out = vec![0u8; data.len() + 16];
-        let updated = self
-            .cipher
-            .less_safe_update(data, &mut out)
-            .map_err(|_| anyhow!("AES-256-CTR update failed"))?;
-        let written = updated.written();
-        ensure!(written.len() == data.len(), "AES-256-CTR length mismatch");
-        data.copy_from_slice(written);
+        if data.len() <= 32 {
+            let mut out = [0u8; 32 + 16];
+            let updated = self
+                .cipher
+                .less_safe_update(data, &mut out[..data.len() + 16])
+                .map_err(|_| anyhow!("AES-256-CTR update failed"))?;
+            let written = updated.written();
+            ensure!(written.len() == data.len(), "AES-256-CTR length mismatch");
+            data.copy_from_slice(written);
+            return Ok(());
+        }
+        const CHUNK_SIZE: usize = 1024;
+        let mut out = [0u8; CHUNK_SIZE + 16];
+        for chunk in data.chunks_mut(CHUNK_SIZE) {
+            let updated = self
+                .cipher
+                .less_safe_update(chunk, &mut out[..chunk.len() + 16])
+                .map_err(|_| anyhow!("AES-256-CTR update failed"))?;
+            let written = updated.written();
+            ensure!(written.len() == chunk.len(), "AES-256-CTR length mismatch");
+            chunk.copy_from_slice(written);
+        }
         Ok(())
     }
 }
@@ -234,6 +243,17 @@ fn parse_padding(padding: &str) -> Result<Padding> {
 }
 
 fn create_padding(padding: &Padding) -> (usize, Vec<usize>, Vec<Duration>) {
+    let mut buf = [0u8; 64];
+    let mut pos = buf.len();
+    let mut next_u64 = || -> u64 {
+        if pos + 8 > buf.len() {
+            let _ = rand::fill(&mut buf);
+            pos = 0;
+        }
+        let val = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        val
+    };
     xcommon::vless_enc::create_padding(padding, &mut next_u64)
 }
 
@@ -244,7 +264,8 @@ fn create_padding(padding: &Padding) -> (usize, Vec<usize>, Vec<Duration>) {
 struct XorHalf {
     ctr: AesCtr,
     skip: usize,
-    header: Vec<u8>,
+    header: [u8; 5],
+    header_len: usize,
 }
 
 impl XorHalf {
@@ -252,7 +273,8 @@ impl XorHalf {
         Self {
             ctr,
             skip,
-            header: Vec::with_capacity(5),
+            header: [0u8; 5],
+            header_len: 0,
         }
     }
 
@@ -265,18 +287,16 @@ impl XorHalf {
             }
             p = &mut p[self.skip..];
             self.skip = 0;
-            let need = 5 - self.header.len();
+            let need = 5 - self.header_len;
             if p.len() < need {
-                self.header.extend_from_slice(p);
+                self.header[self.header_len..self.header_len + p.len()].copy_from_slice(p);
+                self.header_len += p.len();
                 self.ctr.xor_in_place(p)?;
                 break;
             }
-            let mut full = [0u8; 5];
-            let have = self.header.len();
-            full[..have].copy_from_slice(&self.header);
-            full[have..].copy_from_slice(&p[..need]);
-            self.skip = decode_header(&full).unwrap_or(0);
-            self.header.clear();
+            self.header[self.header_len..5].copy_from_slice(&p[..need]);
+            self.skip = decode_header(&self.header).unwrap_or(0);
+            self.header_len = 0;
             self.ctr.xor_in_place(&mut p[..need])?;
             p = &mut p[need..];
         }
@@ -292,19 +312,17 @@ impl XorHalf {
             }
             p = &mut p[self.skip..];
             self.skip = 0;
-            let need = 5 - self.header.len();
+            let need = 5 - self.header_len;
             if p.len() < need {
                 self.ctr.xor_in_place(p)?;
-                self.header.extend_from_slice(p);
+                self.header[self.header_len..self.header_len + p.len()].copy_from_slice(p);
+                self.header_len += p.len();
                 break;
             }
             self.ctr.xor_in_place(&mut p[..need])?;
-            let mut full = [0u8; 5];
-            let have = self.header.len();
-            full[..have].copy_from_slice(&self.header);
-            full[have..].copy_from_slice(&p[..need]);
-            self.skip = decode_header(&full).unwrap_or(0);
-            self.header.clear();
+            self.header[self.header_len..5].copy_from_slice(&p[..need]);
+            self.skip = decode_header(&self.header).unwrap_or(0);
+            self.header_len = 0;
             p = &mut p[need..];
         }
         Ok(())
@@ -317,7 +335,7 @@ impl XorHalf {
 
 enum ClientRelayKey {
     X25519([u8; 32]),
-    MlKem768(Vec<u8>),
+    MlKem768(EncapsulationKey),
 }
 
 struct ClientTicketState {
@@ -394,10 +412,10 @@ impl ClientInstance {
                 keys.push(ClientRelayKey::X25519(arr));
                 relays_length += 32 + 32;
             } else {
-                // Validate encapsulation key format up front.
-                EncapsulationKey::new(&ML_KEM_768, k)
+                // Pre-parse and store encapsulation key once.
+                let ek = EncapsulationKey::new(&ML_KEM_768, k)
                     .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key"))?;
-                keys.push(ClientRelayKey::MlKem768(k.clone()));
+                keys.push(ClientRelayKey::MlKem768(ek));
                 relays_length += 1088 + 32;
             }
             hash32s.push(*blake3::hash(k).as_bytes());
@@ -454,9 +472,7 @@ impl ClientInstance {
                     )?;
                     32
                 }
-                ClientRelayKey::MlKem768(ek_bytes) => {
-                    let ek = EncapsulationKey::new(&ML_KEM_768, ek_bytes)
-                        .map_err(|_| anyhow!("invalid ML-KEM-768 key"))?;
+                ClientRelayKey::MlKem768(ek) => {
                     let (ct, ss) = ek
                         .encapsulate()
                         .map_err(|_| anyhow!("ML-KEM-768 encapsulate failed"))?;
@@ -504,18 +520,26 @@ impl ClientInstance {
                 united_key.extend_from_slice(&pfs_key);
                 united_key.extend_from_slice(&nfs_key);
 
-                let mut enc_len = vec![0u8, 32u8];
-                nfs_aead.seal_in_place(None, &[], &mut enc_len)?;
-                let mut enc_ticket = ticket.to_vec();
-                nfs_aead.seal_in_place(None, &[], &mut enc_ticket)?;
-
                 let mut pre_write = Vec::with_capacity(iv_and_relays_len + 18 + 32);
                 pre_write.extend_from_slice(&iv);
                 pre_write.extend_from_slice(&relays);
-                pre_write.extend_from_slice(&enc_len);
-                pre_write.extend_from_slice(&enc_ticket);
 
-                let aead = AeadState::new(&enc_ticket, &united_key, use_aes);
+                let len_start = pre_write.len();
+                pre_write.extend_from_slice(&[0u8, 32u8]);
+                let len_tag =
+                    nfs_aead.seal_in_place_separate_tag(None, &[], &mut pre_write[len_start..])?;
+                pre_write.extend_from_slice(&len_tag);
+
+                let ticket_start = pre_write.len();
+                pre_write.extend_from_slice(&ticket);
+                let ticket_tag = nfs_aead.seal_in_place_separate_tag(
+                    None,
+                    &[],
+                    &mut pre_write[ticket_start..],
+                )?;
+                pre_write.extend_from_slice(&ticket_tag);
+
+                let aead = AeadState::new(&pre_write[ticket_start..], &united_key, use_aes);
                 let out_xor = if self.xor_mode == 2 {
                     Some(XorHalf::new(
                         AesCtr::new(&united_key, &iv)?,
@@ -541,9 +565,10 @@ impl ClientInstance {
                     write_pos: 0,
                     read_stage: ReadStage::WaitServerRandom,
                     read_buf: Vec::new(),
-                    read_filled: 0,
-                    read_plain: Vec::new(),
-                    read_plain_pos: 0,
+                    read_raw_start: 0,
+                    read_plain_start: 0,
+                    read_plain_end: 0,
+                    pending_read_err: None,
                 });
             }
         }
@@ -565,23 +590,33 @@ impl ClientInstance {
         pfs_public_key.extend_from_slice(mlkem_ek_bytes.as_ref());
         pfs_public_key.extend_from_slice(x25519_pub.as_ref());
 
-        let mut pfs_len_enc = ((pfs_kex_len - 18) as u16).to_be_bytes().to_vec();
-        nfs_aead.seal_in_place(None, &[], &mut pfs_len_enc)?;
-        let mut pfs_pub_enc = pfs_public_key.clone();
-        nfs_aead.seal_in_place(None, &[], &mut pfs_pub_enc)?;
-
-        let mut pad_len_enc = ((padding_len - 18) as u16).to_be_bytes().to_vec();
-        nfs_aead.seal_in_place(None, &[], &mut pad_len_enc)?;
-        let mut pad_body_enc = vec![0u8; padding_len - 18 - 16];
-        nfs_aead.seal_in_place(None, &[], &mut pad_body_enc)?;
-
         let mut client_hello = Vec::with_capacity(iv_and_relays_len + pfs_kex_len + padding_len);
         client_hello.extend_from_slice(&iv);
         client_hello.extend_from_slice(&relays);
-        client_hello.extend_from_slice(&pfs_len_enc);
-        client_hello.extend_from_slice(&pfs_pub_enc);
-        client_hello.extend_from_slice(&pad_len_enc);
-        client_hello.extend_from_slice(&pad_body_enc);
+
+        let pfs_len_start = client_hello.len();
+        client_hello.extend_from_slice(&((pfs_kex_len - 18) as u16).to_be_bytes());
+        let tag =
+            nfs_aead.seal_in_place_separate_tag(None, &[], &mut client_hello[pfs_len_start..])?;
+        client_hello.extend_from_slice(&tag);
+
+        let pfs_pub_start = client_hello.len();
+        client_hello.extend_from_slice(&pfs_public_key);
+        let tag =
+            nfs_aead.seal_in_place_separate_tag(None, &[], &mut client_hello[pfs_pub_start..])?;
+        client_hello.extend_from_slice(&tag);
+
+        let pad_len_start = client_hello.len();
+        client_hello.extend_from_slice(&((padding_len - 18) as u16).to_be_bytes());
+        let tag =
+            nfs_aead.seal_in_place_separate_tag(None, &[], &mut client_hello[pad_len_start..])?;
+        client_hello.extend_from_slice(&tag);
+
+        let pad_body_start = client_hello.len();
+        client_hello.resize(pad_body_start + (padding_len - 18 - 16), 0);
+        let tag =
+            nfs_aead.seal_in_place_separate_tag(None, &[], &mut client_hello[pad_body_start..])?;
+        client_hello.extend_from_slice(&tag);
 
         padding_lens[0] += iv_and_relays_len + pfs_kex_len;
         let mut offset = 0usize;
@@ -673,15 +708,16 @@ impl ClientInstance {
                 ReadStage::WaitHeader
             },
             read_buf: Vec::new(),
-            read_filled: 0,
-            read_plain: Vec::new(),
-            read_plain_pos: 0,
+            read_raw_start: 0,
+            read_plain_start: 0,
+            read_plain_end: 0,
+            pending_read_err: None,
         })
     }
 }
 
 enum ServerRelayKey {
-    X25519([u8; 32]),
+    X25519(agreement::PrivateKey),
     MlKem768(DecapsulationKey),
 }
 
@@ -727,6 +763,7 @@ struct ServerSession {
     pfs_key: Vec<u8>,
     expire: TicketExpiry,
     seen_nfs_keys: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+    seen_nfs_keys_len: AtomicUsize,
 }
 
 impl ServerSession {
@@ -734,7 +771,7 @@ impl ServerSession {
     /// client is told to drop its ticket instead of having the connection cut.
     fn is_resumable(&self, now_mono: Instant, now_wall: SystemTime) -> bool {
         self.expire.is_valid(now_mono, now_wall)
-            && self.seen_nfs_keys.lock().unwrap().len() < MAX_SEEN_NFS_KEYS_PER_SESSION
+            && self.seen_nfs_keys_len.load(Ordering::Acquire) < MAX_SEEN_NFS_KEYS_PER_SESSION
     }
 
     fn record_nfs_key(&self, nfs_arr: [u8; 32]) -> Result<()> {
@@ -748,6 +785,7 @@ impl ServerSession {
             "VLESS encryption 0-RTT session nfs_key limit exceeded"
         );
         seen.insert(nfs_arr);
+        self.seen_nfs_keys_len.store(seen.len(), Ordering::Release);
         Ok(())
     }
 }
@@ -789,6 +827,7 @@ impl ServerInstance {
                 pfs_key,
                 expire,
                 seen_nfs_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+                seen_nfs_keys_len: AtomicUsize::new(0),
             }),
         );
     }
@@ -857,7 +896,7 @@ impl ServerInstance {
                 let pub_vec = pub_key.as_ref().to_vec();
                 hash32s.push(*blake3::hash(&pub_vec).as_bytes());
                 pub_keys_bytes.push(pub_vec);
-                keys.push(ServerRelayKey::X25519(sk_bytes));
+                keys.push(ServerRelayKey::X25519(priv_key));
                 relays_length += 32 + 32;
             } else {
                 let mut seed = [0u8; 64];
@@ -892,7 +931,7 @@ impl ServerInstance {
         conn.read_exact(&mut iv_and_relays).await?;
         let mut iv = [0u8; 16];
         iv.copy_from_slice(&iv_and_relays[..16]);
-        let mut relays = iv_and_relays[16..].to_vec();
+        let relays = &mut iv_and_relays[16..];
 
         let mut nfs_key = Vec::new();
         let mut last_ctr: Option<AesCtr> = None;
@@ -911,15 +950,13 @@ impl ServerInstance {
                     .xor_in_place(&mut relays[pos..pos + index])?;
             }
             match key {
-                ServerRelayKey::X25519(sk_bytes) => {
+                ServerRelayKey::X25519(priv_key) => {
                     ensure!(
                         relays[pos + 31] <= 127,
                         "the highest bit of the last byte of peer X25519 public key is not 0"
                     );
-                    let priv_key = agreement::PrivateKey::from_private_key(&X25519, sk_bytes)
-                        .map_err(|_| anyhow!("invalid X25519 private key"))?;
                     nfs_key = agreement::agree(
-                        &priv_key,
+                        priv_key,
                         &UnparsedPublicKey::new(&X25519, &relays[pos..pos + 32]),
                         anyhow!("X25519 ECDH failed"),
                         |secret| Ok(secret.to_vec()),
@@ -1034,9 +1071,10 @@ impl ServerInstance {
                 write_pos: 0,
                 read_stage: ReadStage::WaitHeader,
                 read_buf: Vec::new(),
-                read_filled: 0,
-                read_plain: Vec::new(),
-                read_plain_pos: 0,
+                read_raw_start: 0,
+                read_plain_start: 0,
+                read_plain_end: 0,
+                pending_read_err: None,
             });
         }
 
@@ -1071,15 +1109,19 @@ impl ServerInstance {
         pfs_key.extend_from_slice(mlkem_ss.as_ref());
         pfs_key.extend_from_slice(&x25519_ss);
 
-        let mut server_pfs_pub = Vec::with_capacity(1088 + 32);
-        server_pfs_pub.extend_from_slice(mlkem_ct.as_ref());
-        server_pfs_pub.extend_from_slice(x25519_pub.as_ref());
-
         let mut united_key = Vec::with_capacity(64 + nfs_key.len());
         united_key.extend_from_slice(&pfs_key);
         united_key.extend_from_slice(&nfs_key);
 
-        let mut aead = AeadState::new(&server_pfs_pub, &united_key, use_aes);
+        let pfs_kex_len = 1088 + 32 + 16;
+        let enc_ticket_len = 32;
+        let (padding_len, mut padding_lens, padding_gaps) = create_padding(&self.padding);
+
+        let mut server_hello = Vec::with_capacity(pfs_kex_len + enc_ticket_len + padding_len);
+        server_hello.extend_from_slice(mlkem_ct.as_ref());
+        server_hello.extend_from_slice(x25519_pub.as_ref());
+
+        let mut aead = AeadState::new(&server_hello, &united_key, use_aes);
         let peer_aead = AeadState::new(&client_pfs_plain[..1184 + 32], &united_key, use_aes);
 
         let mut ticket = [0u8; 16];
@@ -1102,24 +1144,24 @@ impl ServerInstance {
             self.store_session(ticket, pfs_key, now_mono, now_wall, expire);
         }
 
-        let pfs_kex_len = 1088 + 32 + 16;
-        let enc_ticket_len = 32;
-        let (padding_len, mut padding_lens, padding_gaps) = create_padding(&self.padding);
+        let tag = nfs_aead.seal_in_place_separate_tag(Some(MAX_NONCE), &[], &mut server_hello)?;
+        server_hello.extend_from_slice(&tag);
 
-        let mut enc_server_pfs = server_pfs_pub;
-        nfs_aead.seal_in_place(Some(MAX_NONCE), &[], &mut enc_server_pfs)?;
-        let mut enc_ticket = ticket.to_vec();
-        aead.seal_in_place(None, &[], &mut enc_ticket)?;
-        let mut enc_pad_len = ((padding_len - 18) as u16).to_be_bytes().to_vec();
-        aead.seal_in_place(None, &[], &mut enc_pad_len)?;
-        let mut enc_pad_body = vec![0u8; padding_len - 18 - 16];
-        aead.seal_in_place(None, &[], &mut enc_pad_body)?;
+        let ticket_start = server_hello.len();
+        server_hello.extend_from_slice(&ticket);
+        let tag = aead.seal_in_place_separate_tag(None, &[], &mut server_hello[ticket_start..])?;
+        server_hello.extend_from_slice(&tag);
 
-        let mut server_hello = Vec::with_capacity(pfs_kex_len + enc_ticket_len + padding_len);
-        server_hello.extend_from_slice(&enc_server_pfs);
-        server_hello.extend_from_slice(&enc_ticket);
-        server_hello.extend_from_slice(&enc_pad_len);
-        server_hello.extend_from_slice(&enc_pad_body);
+        let pad_len_start = server_hello.len();
+        server_hello.extend_from_slice(&((padding_len - 18) as u16).to_be_bytes());
+        let tag = aead.seal_in_place_separate_tag(None, &[], &mut server_hello[pad_len_start..])?;
+        server_hello.extend_from_slice(&tag);
+
+        let pad_body_start = server_hello.len();
+        server_hello.resize(pad_body_start + (padding_len - 18 - 16), 0);
+        let tag =
+            aead.seal_in_place_separate_tag(None, &[], &mut server_hello[pad_body_start..])?;
+        server_hello.extend_from_slice(&tag);
 
         padding_lens[0] += pfs_kex_len + enc_ticket_len;
         let mut offset = 0usize;
@@ -1171,9 +1213,10 @@ impl ServerInstance {
             write_pos: 0,
             read_stage: ReadStage::WaitHeader,
             read_buf: Vec::new(),
-            read_filled: 0,
-            read_plain: Vec::new(),
-            read_plain_pos: 0,
+            read_raw_start: 0,
+            read_plain_start: 0,
+            read_plain_end: 0,
+            pending_read_err: None,
         })
     }
 }
@@ -1204,10 +1247,15 @@ pub struct EncryptedStream<S> {
     write_buf: Vec<u8>,
     write_pos: usize,
     read_stage: ReadStage,
+    /// Reused read-ahead buffer holding:
+    /// `[read_plain_start..read_plain_end]` (leftover decrypted plaintext, if any)
+    /// and `[read_raw_start..read_buf.len()]` (unread ciphertext).
+    /// Invariant: `0 <= read_plain_start <= read_plain_end <= read_raw_start <= read_buf.len()`.
     read_buf: Vec<u8>,
-    read_filled: usize,
-    read_plain: Vec<u8>,
-    read_plain_pos: usize,
+    read_raw_start: usize,
+    read_plain_start: usize,
+    read_plain_end: usize,
+    pending_read_err: Option<io::Error>,
 }
 
 impl<S: AsyncWrite + Unpin> EncryptedStream<S> {
@@ -1241,39 +1289,50 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         }
         ready!(self.poll_drain_write(cx))?;
 
-        let chunk_len = buf.len().min(MAX_RECORD_PLAIN);
-        let header = encode_header(chunk_len + 16);
-        let is_max = self.aead.nonce == MAX_NONCE;
-
+        let total = buf.len().min(MAX_WRITE_BATCH_PLAIN);
+        let num_records = total.div_ceil(MAX_RECORD_PLAIN);
         let this = self.get_mut();
         this.write_buf.clear();
-        let pre_len = if let Some(pre) = this.pre_write.take() {
-            let len = pre.len();
+        let pre_len = this.pre_write.as_ref().map_or(0, Vec::len);
+        this.write_buf
+            .reserve(pre_len + total + num_records * (5 + 16));
+        if let Some(pre) = this.pre_write.take() {
             this.write_buf.extend_from_slice(&pre);
-            len
-        } else {
-            0
-        };
-        this.write_buf.reserve(5 + chunk_len + 16);
-        this.write_buf.extend_from_slice(&header);
-        let payload_start = this.write_buf.len();
-        this.write_buf.extend_from_slice(&buf[..chunk_len]);
-        let tag = match this.aead.seal_in_place_separate_tag(
-            None,
-            &header,
-            &mut this.write_buf[payload_start..],
-        ) {
-            Ok(t) => t,
-            Err(e) => return Poll::Ready(Err(io::Error::other(e))),
-        };
-        this.write_buf.extend_from_slice(&tag);
+        }
 
-        if is_max {
-            this.aead = AeadState::new(&this.write_buf[pre_len..], &this.united_key, this.use_aes);
+        for chunk in buf[..total].chunks(MAX_RECORD_PLAIN) {
+            let header = encode_header(chunk.len() + 16);
+            let is_max = this.aead.nonce == MAX_NONCE;
+            let record_start = this.write_buf.len();
+            this.write_buf.extend_from_slice(&header);
+            let payload_start = this.write_buf.len();
+            this.write_buf.extend_from_slice(chunk);
+            let tag = match this.aead.seal_in_place_separate_tag(
+                None,
+                &header,
+                &mut this.write_buf[payload_start..],
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    this.write_buf.clear();
+                    this.write_pos = 0;
+                    return Poll::Ready(Err(io::Error::other(e)));
+                }
+            };
+            this.write_buf.extend_from_slice(&tag);
+            if is_max {
+                this.aead = AeadState::new(
+                    &this.write_buf[record_start..],
+                    &this.united_key,
+                    this.use_aes,
+                );
+            }
         }
 
         if let Some(ref mut out_xor) = this.out_xor {
             if let Err(e) = out_xor.transform_out(&mut this.write_buf) {
+                this.write_buf.clear();
+                this.write_pos = 0;
                 return Poll::Ready(Err(io::Error::other(e)));
             }
         }
@@ -1281,7 +1340,102 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         this.write_pos = 0;
         // Opportunistically push bytes out immediately; if pending, poll_flush/next poll_write will finish.
         let _ = this.poll_drain_write(cx)?;
-        Poll::Ready(Ok(chunk_len))
+        Poll::Ready(Ok(total))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let total_avail = bufs
+            .iter()
+            .map(|b| b.len())
+            .fold(0usize, usize::saturating_add);
+        if total_avail == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        ready!(self.poll_drain_write(cx))?;
+
+        let total = total_avail.min(MAX_WRITE_BATCH_PLAIN);
+        let num_records = total.div_ceil(MAX_RECORD_PLAIN);
+        let this = self.get_mut();
+        this.write_buf.clear();
+        let pre_len = this.pre_write.as_ref().map_or(0, Vec::len);
+        this.write_buf
+            .reserve(pre_len + total + num_records * (5 + 16));
+        if let Some(pre) = this.pre_write.take() {
+            this.write_buf.extend_from_slice(&pre);
+        }
+
+        let mut remaining = total;
+        let mut slice_idx = 0usize;
+        let mut slice_off = 0usize;
+
+        while remaining > 0 {
+            let chunk_len = remaining.min(MAX_RECORD_PLAIN);
+            let header = encode_header(chunk_len + 16);
+            let is_max = this.aead.nonce == MAX_NONCE;
+            let record_start = this.write_buf.len();
+            this.write_buf.extend_from_slice(&header);
+            let payload_start = this.write_buf.len();
+
+            let mut need = chunk_len;
+            while need > 0 {
+                let slice = &bufs[slice_idx][slice_off..];
+                if slice.is_empty() {
+                    slice_idx += 1;
+                    slice_off = 0;
+                    continue;
+                }
+                let take = need.min(slice.len());
+                this.write_buf.extend_from_slice(&slice[..take]);
+                slice_off += take;
+                if slice_off == bufs[slice_idx].len() {
+                    slice_idx += 1;
+                    slice_off = 0;
+                }
+                need -= take;
+            }
+
+            let tag = match this.aead.seal_in_place_separate_tag(
+                None,
+                &header,
+                &mut this.write_buf[payload_start..],
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    this.write_buf.clear();
+                    this.write_pos = 0;
+                    return Poll::Ready(Err(io::Error::other(e)));
+                }
+            };
+            this.write_buf.extend_from_slice(&tag);
+            if is_max {
+                this.aead = AeadState::new(
+                    &this.write_buf[record_start..],
+                    &this.united_key,
+                    this.use_aes,
+                );
+            }
+            remaining -= chunk_len;
+        }
+
+        if let Some(ref mut out_xor) = this.out_xor {
+            if let Err(e) = out_xor.transform_out(&mut this.write_buf) {
+                this.write_buf.clear();
+                this.write_pos = 0;
+                return Poll::Ready(Err(io::Error::other(e)));
+            }
+        }
+
+        this.write_pos = 0;
+        let _ = this.poll_drain_write(cx)?;
+        Poll::Ready(Ok(total))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1296,23 +1450,40 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
 }
 
 impl<S: AsyncRead + Unpin> EncryptedStream<S> {
-    fn poll_read_exact_buf(
+    /// Ensures `self.read_buf[self.read_raw_start..]` holds at least `need` unread bytes.
+    /// Must only be called when no leftover decrypted plaintext remains in `self.read_buf`.
+    fn poll_fill_raw(
         &mut self,
         cx: &mut Context<'_>,
-        target_len: usize,
+        need: usize,
         allow_clean_eof: bool,
     ) -> Poll<io::Result<bool>> {
-        if self.read_buf.len() != target_len {
-            self.read_buf.resize(target_len, 0);
-            self.read_filled = 0;
+        debug_assert_eq!(self.read_plain_start, self.read_plain_end);
+        let min_cap = READ_AHEAD_CAP.max(need);
+        if self.read_buf.capacity() < min_cap {
+            self.read_buf.reserve_exact(min_cap - self.read_buf.len());
         }
-        while self.read_filled < target_len {
-            let before = self.read_filled;
-            let mut rb = ReadBuf::new(&mut self.read_buf[before..target_len]);
+
+        while self.read_buf.len() - self.read_raw_start < need {
+            let unread = self.read_buf.len() - self.read_raw_start;
+            if unread == 0 {
+                self.read_buf.clear();
+                self.read_raw_start = 0;
+            } else if self.read_buf.capacity() - self.read_raw_start < need
+                || (self.read_buf.capacity() - self.read_buf.len() < 16 * 1024
+                    && self.read_raw_start >= 16 * 1024)
+            {
+                self.read_buf.copy_within(self.read_raw_start.., 0);
+                self.read_buf.truncate(unread);
+                self.read_raw_start = 0;
+            }
+
+            let spare = self.read_buf.spare_capacity_mut();
+            let mut rb = ReadBuf::uninit(spare);
             ready!(Pin::new(&mut self.inner).poll_read(cx, &mut rb))?;
             let n = rb.filled().len();
             if n == 0 {
-                if allow_clean_eof && before == 0 {
+                if allow_clean_eof && self.read_raw_start == self.read_buf.len() {
                     return Poll::Ready(Ok(false));
                 }
                 return Poll::Ready(Err(io::Error::new(
@@ -1320,12 +1491,12 @@ impl<S: AsyncRead + Unpin> EncryptedStream<S> {
                     "unexpected EOF in VLESS encrypted stream",
                 )));
             }
-            if let Some(ref mut in_xor) = self.in_xor {
-                in_xor
-                    .transform_in(&mut self.read_buf[before..before + n])
-                    .map_err(io::Error::other)?;
+            let new_len = self.read_buf.len() + n;
+            // SAFETY: `ReadBuf::uninit(spare)` guarantees that `rb.filled().len() == n`
+            // contiguous bytes starting at `spare.as_mut_ptr()` were initialized by `poll_read`.
+            unsafe {
+                self.read_buf.set_len(new_len);
             }
-            self.read_filled += n;
         }
         Poll::Ready(Ok(true))
     }
@@ -1333,131 +1504,270 @@ impl<S: AsyncRead + Unpin> EncryptedStream<S> {
 
 impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         dst: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        loop {
-            if self.read_plain_pos < self.read_plain.len() {
-                let avail = &self.read_plain[self.read_plain_pos..];
-                let n = avail.len().min(dst.remaining());
-                dst.put_slice(&avail[..n]);
-                self.read_plain_pos += n;
-                if self.read_plain_pos == self.read_plain.len() {
-                    self.read_plain.clear();
-                    self.read_plain_pos = 0;
+
+        let this = self.get_mut();
+        let mut wrote_any = false;
+
+        if this.read_plain_start < this.read_plain_end {
+            let avail = &this.read_buf[this.read_plain_start..this.read_plain_end];
+            let n = avail.len().min(dst.remaining());
+            dst.put_slice(&avail[..n]);
+            this.read_plain_start += n;
+            wrote_any = n > 0;
+            if this.read_plain_start == this.read_plain_end {
+                this.read_plain_start = 0;
+                this.read_plain_end = 0;
+                if this.read_raw_start == this.read_buf.len() {
+                    this.read_buf.clear();
+                    this.read_raw_start = 0;
                 }
+            }
+            if dst.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
+        }
 
-            match self.read_stage {
+        loop {
+            if this.pending_read_err.is_some() {
+                if wrote_any {
+                    return Poll::Ready(Ok(()));
+                }
+                return Poll::Ready(Err(this.pending_read_err.take().unwrap()));
+            }
+
+            match this.read_stage {
                 ReadStage::WaitServerRandom => {
-                    let ok = ready!(self.poll_read_exact_buf(cx, 16, false))?;
-                    if !ok {
-                        return Poll::Ready(Ok(()));
+                    if this.read_buf.len() - this.read_raw_start < 16 {
+                        if wrote_any {
+                            return Poll::Ready(Ok(()));
+                        }
+                        let ok = ready!(this.poll_fill_raw(cx, 16, false))?;
+                        if !ok {
+                            return Poll::Ready(Ok(()));
+                        }
                     }
-                    let server_random = self.read_buf.clone();
-                    self.read_buf.clear();
-                    self.read_filled = 0;
-                    self.peer_aead = Some(AeadState::new(
+                    let mut server_random = [0u8; 16];
+                    server_random.copy_from_slice(
+                        &this.read_buf[this.read_raw_start..this.read_raw_start + 16],
+                    );
+                    this.read_raw_start += 16;
+                    if this.read_raw_start == this.read_buf.len() {
+                        this.read_buf.clear();
+                        this.read_raw_start = 0;
+                    }
+                    this.peer_aead = Some(AeadState::new(
                         &server_random,
-                        &self.united_key,
-                        self.use_aes,
+                        &this.united_key,
+                        this.use_aes,
                     ));
-                    if self.xor_mode == 2 {
-                        let ctr = AesCtr::new(&self.united_key, &server_random)
-                            .map_err(io::Error::other)?;
-                        self.in_xor = Some(XorHalf::new(ctr, 0));
+                    if this.xor_mode == 2 {
+                        let ctr = match AesCtr::new(&this.united_key, &server_random) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let err = io::Error::other(e);
+                                if wrote_any {
+                                    this.pending_read_err = Some(err);
+                                    return Poll::Ready(Ok(()));
+                                }
+                                return Poll::Ready(Err(err));
+                            }
+                        };
+                        this.in_xor = Some(XorHalf::new(ctr, 0));
                     }
-                    self.read_stage = if self.peer_padding_len > 0 {
+                    this.read_stage = if this.peer_padding_len > 0 {
                         ReadStage::WaitPeerPadding
                     } else {
                         ReadStage::WaitHeader
                     };
                 }
                 ReadStage::WaitPeerPadding => {
-                    let pad_len = self.peer_padding_len;
-                    let ok = ready!(self.poll_read_exact_buf(cx, pad_len, false))?;
-                    if !ok {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let mut pad = std::mem::take(&mut self.read_buf);
-                    self.read_filled = 0;
-                    self.peer_aead
-                        .as_mut()
-                        .unwrap()
-                        .open_in_place(None, &[], &mut pad)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    self.peer_padding_len = 0;
-                    self.read_stage = ReadStage::WaitHeader;
-                }
-                ReadStage::WaitHeader => {
-                    let ok = ready!(self.poll_read_exact_buf(cx, 5, true))?;
-                    if !ok {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let header = [
-                        self.read_buf[0],
-                        self.read_buf[1],
-                        self.read_buf[2],
-                        self.read_buf[3],
-                        self.read_buf[4],
-                    ];
-                    self.read_buf.clear();
-                    self.read_filled = 0;
-                    let body_len = match decode_header(&header) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            if let Some(client) = self.client_0rtt.take() {
-                                let mut st = client.state.write().unwrap();
-                                if self.united_key.starts_with(&st.pfs_key) {
-                                    st.expire = None;
-                                }
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "new handshake needed",
-                                )));
-                            }
-                            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+                    let pad_len = this.peer_padding_len;
+                    if this.read_buf.len() - this.read_raw_start < pad_len {
+                        if wrote_any {
+                            return Poll::Ready(Ok(()));
                         }
-                    };
-                    self.client_0rtt = None;
-                    self.read_stage = ReadStage::WaitBody { header, body_len };
-                }
-                ReadStage::WaitBody { header, body_len } => {
-                    let ok = ready!(self.poll_read_exact_buf(cx, body_len, false))?;
-                    if !ok {
-                        return Poll::Ready(Ok(()));
+                        let ok = ready!(this.poll_fill_raw(cx, pad_len, false))?;
+                        if !ok {
+                            return Poll::Ready(Ok(()));
+                        }
                     }
-                    let mut body = std::mem::take(&mut self.read_buf);
-                    self.read_filled = 0;
-                    let is_max = self.peer_aead.as_ref().unwrap().nonce == MAX_NONCE;
-                    let new_aead = if is_max {
-                        let mut ctx = Vec::with_capacity(5 + body.len());
-                        ctx.extend_from_slice(&header);
-                        ctx.extend_from_slice(&body);
-                        Some(AeadState::new(&ctx, &self.united_key, self.use_aes))
-                    } else {
-                        None
-                    };
-                    let open_res = self
+                    let start = this.read_raw_start;
+                    let end = start + pad_len;
+                    if let Some(ref mut in_xor) = this.in_xor {
+                        if let Err(e) = in_xor.transform_in(&mut this.read_buf[start..end]) {
+                            this.read_raw_start = end;
+                            this.peer_padding_len = 0;
+                            this.read_stage = ReadStage::WaitHeader;
+                            let err = io::Error::other(e);
+                            if wrote_any {
+                                this.pending_read_err = Some(err);
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                    let open_res = this
                         .peer_aead
                         .as_mut()
                         .unwrap()
-                        .open_in_place(None, &header, &mut body)
+                        .open_in_place(None, &[], &mut this.read_buf[start..end])
+                        .map(|_| ());
+                    this.read_raw_start = end;
+                    if this.read_raw_start == this.read_buf.len() {
+                        this.read_buf.clear();
+                        this.read_raw_start = 0;
+                    }
+                    this.peer_padding_len = 0;
+                    this.read_stage = ReadStage::WaitHeader;
+                    if let Err(e) = open_res {
+                        let err = io::Error::new(io::ErrorKind::InvalidData, e);
+                        if wrote_any {
+                            this.pending_read_err = Some(err);
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(err));
+                    }
+                }
+                ReadStage::WaitHeader => {
+                    if this.read_buf.len() - this.read_raw_start < 5 {
+                        if wrote_any {
+                            return Poll::Ready(Ok(()));
+                        }
+                        let ok = ready!(this.poll_fill_raw(cx, 5, true))?;
+                        if !ok {
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                    let start = this.read_raw_start;
+                    let end = start + 5;
+                    if let Some(ref mut in_xor) = this.in_xor {
+                        if let Err(e) = in_xor.transform_in(&mut this.read_buf[start..end]) {
+                            this.read_raw_start = end;
+                            let err = io::Error::other(e);
+                            if wrote_any {
+                                this.pending_read_err = Some(err);
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                    let header = [
+                        this.read_buf[start],
+                        this.read_buf[start + 1],
+                        this.read_buf[start + 2],
+                        this.read_buf[start + 3],
+                        this.read_buf[start + 4],
+                    ];
+                    this.read_raw_start = end;
+                    if this.read_raw_start == this.read_buf.len() {
+                        this.read_buf.clear();
+                        this.read_raw_start = 0;
+                    }
+                    let body_len = match decode_header(&header) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let err = if let Some(client) = this.client_0rtt.take() {
+                                let mut st = client.state.write().unwrap();
+                                if this.united_key.starts_with(&st.pfs_key) {
+                                    st.expire = None;
+                                }
+                                io::Error::new(io::ErrorKind::InvalidData, "new handshake needed")
+                            } else {
+                                io::Error::new(io::ErrorKind::InvalidData, e)
+                            };
+                            if wrote_any {
+                                this.pending_read_err = Some(err);
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(err));
+                        }
+                    };
+                    this.client_0rtt = None;
+                    this.read_stage = ReadStage::WaitBody { header, body_len };
+                }
+                ReadStage::WaitBody { header, body_len } => {
+                    if this.read_buf.len() - this.read_raw_start < body_len {
+                        if wrote_any {
+                            return Poll::Ready(Ok(()));
+                        }
+                        let ok = ready!(this.poll_fill_raw(cx, body_len, false))?;
+                        if !ok {
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                    let start = this.read_raw_start;
+                    let end = start + body_len;
+                    if let Some(ref mut in_xor) = this.in_xor {
+                        if let Err(e) = in_xor.transform_in(&mut this.read_buf[start..end]) {
+                            this.read_raw_start = end;
+                            this.read_stage = ReadStage::WaitHeader;
+                            let err = io::Error::other(e);
+                            if wrote_any {
+                                this.pending_read_err = Some(err);
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                    let is_max = this.peer_aead.as_ref().unwrap().nonce == MAX_NONCE;
+                    let new_aead = if is_max {
+                        let mut ctx = Vec::with_capacity(5 + body_len);
+                        ctx.extend_from_slice(&header);
+                        ctx.extend_from_slice(&this.read_buf[start..end]);
+                        Some(AeadState::new(&ctx, &this.united_key, this.use_aes))
+                    } else {
+                        None
+                    };
+                    let open_res = this
+                        .peer_aead
+                        .as_mut()
+                        .unwrap()
+                        .open_in_place(None, &header, &mut this.read_buf[start..end])
                         .map(|p| p.len());
                     if let Some(next) = new_aead {
-                        self.peer_aead = Some(next);
+                        this.peer_aead = Some(next);
                     }
-                    let plain_len =
-                        open_res.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    body.truncate(plain_len);
-                    self.read_plain = body;
-                    self.read_plain_pos = 0;
-                    self.read_stage = ReadStage::WaitHeader;
+                    this.read_raw_start = end;
+                    this.read_stage = ReadStage::WaitHeader;
+                    let plain_len = match open_res {
+                        Ok(l) => l,
+                        Err(e) => {
+                            if this.read_raw_start == this.read_buf.len() {
+                                this.read_buf.clear();
+                                this.read_raw_start = 0;
+                            }
+                            let err = io::Error::new(io::ErrorKind::InvalidData, e);
+                            if wrote_any {
+                                this.pending_read_err = Some(err);
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(err));
+                        }
+                    };
+                    let n = plain_len.min(dst.remaining());
+                    dst.put_slice(&this.read_buf[start..start + n]);
+                    if n > 0 {
+                        wrote_any = true;
+                    }
+                    if n < plain_len {
+                        this.read_plain_start = start + n;
+                        this.read_plain_end = start + plain_len;
+                        return Poll::Ready(Ok(()));
+                    }
+                    if this.read_raw_start == this.read_buf.len() {
+                        this.read_buf.clear();
+                        this.read_raw_start = 0;
+                    }
+                    if dst.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
                 }
             }
         }
@@ -1478,11 +1788,16 @@ mod tests {
                 );
             }
         }
-        // Arbitrary non-UTF-8 binary context must not panic and must be deterministic.
+        // Arbitrary non-UTF-8 binary context must not panic, must be deterministic,
+        // and must match xcommon::blake3_ctx::derive_key bit-for-bit.
         let bin_ctx = [0xffu8, 0xfe, 0x00, 0x80, 0xc3, 0x28, 0xaa, 0xbb];
         let a = blake3_derive_key_raw(&bin_ctx, b"key-material");
         let b = blake3_derive_key_raw(&bin_ctx, b"key-material");
         assert_eq!(a, b);
+        assert_eq!(
+            a,
+            xcommon::blake3_ctx::derive_key(&bin_ctx, b"key-material")
+        );
     }
 
     #[test]
@@ -1587,6 +1902,7 @@ mod tests {
             pfs_key: vec![0u8; 64],
             expire: TicketExpiry::from_clocks(now, now_wall, Duration::from_secs(600)),
             seen_nfs_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+            seen_nfs_keys_len: AtomicUsize::new(0),
         };
         for i in 0..MAX_SEEN_NFS_KEYS_PER_SESSION {
             let mut key = [0u8; 32];
@@ -1622,5 +1938,119 @@ mod tests {
         assert!(!exp.is_valid(mono, wall + Duration::from_secs(120)));
         // Wall clock unchanged (e.g., NTP step back), monotonic clock advanced past TTL.
         assert!(!exp.is_valid(mono + Duration::from_secs(60), wall));
+    }
+
+    #[test]
+    fn aes_ctr_chunked_matches_streaming_and_small_fast_path() {
+        let key = b"test-aes-ctr-key";
+        let iv = [0x33u8; 16];
+        let mut full = vec![0u8; 2500];
+        for (i, b) in full.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        let mut split = full.clone();
+
+        let mut ctr1 = AesCtr::new(key, &iv).unwrap();
+        ctr1.xor_in_place(&mut full).unwrap();
+
+        let mut ctr2 = AesCtr::new(key, &iv).unwrap();
+        let mut off = 0usize;
+        for step in [5usize, 13, 32, 33, 500, 1024, 1025] {
+            let end = (off + step).min(split.len());
+            ctr2.xor_in_place(&mut split[off..end]).unwrap();
+            off = end;
+            if off == split.len() {
+                break;
+            }
+        }
+        if off < split.len() {
+            ctr2.xor_in_place(&mut split[off..]).unwrap();
+        }
+        assert_eq!(full, split);
+    }
+
+    #[tokio::test]
+    async fn vless_encryption_batched_vectored_and_short_reads() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        for mode in ["native", "random"] {
+            let dec_str = format!(
+                "mlkem768x25519plus.{mode}.600s.100-35-50.{}",
+                x25519.private_key
+            );
+            let enc_str = format!(
+                "mlkem768x25519plus.{mode}.0rtt.100-35-50.{}",
+                x25519.public_key
+            );
+            let server = ServerInstance::parse(&dec_str).unwrap().unwrap();
+            let client = ClientInstance::parse(&enc_str).unwrap().unwrap();
+
+            for _round in 0..2 {
+                let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+                let srv = server.clone();
+                let cli = client.clone();
+
+                let large: Vec<u8> = (0..150_000usize).map(|i| (i * 17 + 3) as u8).collect();
+                let expected_c2s = large.clone();
+                let s2c_buf = large[..25000].to_vec();
+                let expected_s2c = s2c_buf.clone();
+
+                let client_task = async move {
+                    let mut c_stream = cli.handshake(c_io).await.unwrap();
+                    c_stream.write_all(&large).await.unwrap();
+                    c_stream.flush().await.unwrap();
+
+                    // Read reply with mixed short and large buffers to exercise plain_start..plain_end.
+                    let mut got = Vec::with_capacity(expected_s2c.len());
+                    let mut tiny = [0u8; 7];
+                    while got.len() < 70 {
+                        let n = c_stream.read(&mut tiny).await.unwrap();
+                        assert!(n > 0);
+                        got.extend_from_slice(&tiny[..n]);
+                    }
+                    let mut rest = vec![0u8; expected_s2c.len() - got.len()];
+                    c_stream.read_exact(&mut rest).await.unwrap();
+                    got.extend_from_slice(&rest);
+                    assert_eq!(got, expected_s2c);
+                };
+
+                let server_task = async move {
+                    let mut s_stream = srv.handshake(s_io).await.unwrap();
+                    let mut got = vec![0u8; expected_c2s.len()];
+                    s_stream.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, expected_c2s);
+
+                    // Write reply via write_vectored crossing record boundaries.
+                    let mut parts: Vec<&[u8]> = vec![
+                        b"",
+                        &s2c_buf[..5000],
+                        b"",
+                        &s2c_buf[5000..15000],
+                        &s2c_buf[15000..25000],
+                    ];
+                    let mut written = 0usize;
+                    while written < s2c_buf.len() {
+                        let io_slices: Vec<io::IoSlice<'_>> =
+                            parts.iter().map(|s| io::IoSlice::new(s)).collect();
+                        let n = s_stream.write_vectored(&io_slices).await.unwrap();
+                        assert!(n > 0);
+                        written += n;
+                        let mut skip = n;
+                        let mut next: Vec<&[u8]> = Vec::new();
+                        for s in parts {
+                            if skip >= s.len() {
+                                skip -= s.len();
+                            } else {
+                                next.push(&s[skip..]);
+                                skip = 0;
+                            }
+                        }
+                        parts = next;
+                    }
+                    s_stream.flush().await.unwrap();
+                };
+
+                tokio::join!(client_task, server_task);
+            }
+        }
     }
 }
