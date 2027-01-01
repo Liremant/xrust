@@ -39,6 +39,7 @@ mod hints_e2e_tests;
 mod httpupgrade;
 mod hysteria;
 mod hysteria_out;
+pub mod i18n;
 mod inbound_pipeline;
 pub mod io_uring_copy;
 mod log;
@@ -354,10 +355,30 @@ enum CliAction {
     },
 }
 
+fn strip_lang_flag(args: impl IntoIterator<Item = String>) -> Result<(Option<i18n::Language>, Vec<String>)> {
+    let mut lang: Option<i18n::Language> = None;
+    let mut rest = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if matches!(arg.as_str(), "--lang" | "-lang") {
+            let value = iter.next().context("missing value for --lang")?;
+            lang = Some(i18n::Language::parse(&value)?);
+        } else if let Some(value) = arg
+            .strip_prefix("--lang=")
+            .or_else(|| arg.strip_prefix("-lang="))
+        {
+            lang = Some(i18n::Language::parse(value)?);
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((lang, rest))
+}
+
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     let mut args = args.into_iter().peekable();
     let Some(first) = args.peek() else {
-        bail!("supply a config file");
+        bail!("{}", i18n::t(i18n::Msg::SupplyConfigFile));
     };
     let checking = first == "check";
     let (mut strict, mut json) = (false, false);
@@ -492,7 +513,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
             paths.push(arg);
         }
     }
-    ensure!(!paths.is_empty(), "supply a config file");
+    ensure!(!paths.is_empty(), "{}", i18n::t(i18n::Msg::SupplyConfigFile));
     if strict || json {
         ensure!(
             strict && !dump && watch_secs.is_none(),
@@ -509,7 +530,12 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
 }
 
 pub async fn run_cli() -> Result<()> {
-    let action = parse_cli(std::env::args().skip(1))?;
+    i18n::init_from_env();
+    let (cli_lang, raw_args) = strip_lang_flag(std::env::args().skip(1))?;
+    if let Some(lang) = cli_lang {
+        i18n::set_cli_language(lang);
+    }
+    let action = parse_cli(raw_args)?;
     // Every mode that prints and exits may be piped into a reader that closes
     // early (`| head -n 1`). Restore SIGPIPE there, as Xray does, instead of
     // panicking from `println!`. The daemon keeps Rust's ignored disposition so
@@ -533,7 +559,7 @@ pub async fn run_cli() -> Result<()> {
         }
         CliAction::Version => {
             println!("{}", version::banner());
-            println!("A native Rust implementation of Xray-core.");
+            println!("{}", i18n::t(i18n::Msg::VersionTagline));
             return Ok(());
         }
         CliAction::Help(topic) => {
@@ -565,7 +591,7 @@ pub async fn run_cli() -> Result<()> {
     let (mut config, initial_prints) =
         config::load_many_with(&paths, reload::udp_fingerprints).await?;
     if test_only {
-        println!("{}: Configuration OK", version::short());
+        println!("{}", i18n::config_ok(&version::short()));
         return Ok(());
     }
     log::started();

@@ -116,7 +116,7 @@ pub(crate) fn warn_unknown_fields(value: Option<&serde_json::Value>, known: &[&s
     for name in object.keys().filter(|name| !known.contains(&name.as_str())) {
         crate::log::warn(
             "infra/conf",
-            &format!("{what}: ignoring unknown field {name:?}"),
+            &crate::i18n::ignoring_unknown_field(what, name),
         );
     }
 }
@@ -611,6 +611,7 @@ fn no_outbounds() -> serde_json::Value {
 pub(crate) mod strict;
 
 const PROFILE_FIELDS: &[&str] = &[
+    "language",
     "version",
     "log",
     "api",
@@ -635,6 +636,8 @@ const PROFILE_FIELDS: &[&str] = &[
 
 #[derive(Deserialize)]
 struct Profile {
+    #[serde(default)]
+    language: Option<crate::i18n::Language>,
     #[serde(default)]
     version: Option<VersionConfig>,
     #[serde(default)]
@@ -2911,9 +2914,19 @@ pub(crate) fn parse_reload_parts_allowing(
     strip_nulls(&mut value);
     reject_env(&value)?;
     refuse_retired(&value)?;
+    if let Some(lang) = value
+        .get("language")
+        .and_then(|v| v.as_str())
+        .and_then(|s| crate::i18n::Language::parse(s).ok())
+    {
+        crate::i18n::set_config_language(lang);
+    }
     warn_unknown_fields(Some(&value), PROFILE_FIELDS, "profile");
     warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value).context("decode Xray profile")?;
+    if let Some(lang) = profile.language {
+        crate::i18n::set_config_language(lang);
+    }
     if let Some(version) = &profile.version {
         version.check(env!("CARGO_PKG_VERSION"))?;
     }
@@ -3385,9 +3398,19 @@ fn register_vless_reverse(
 
 async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let companion_path = std::env::var_os("XRUST_ROUTE_CORE").map(PathBuf::from);
+    if let Some(lang) = value
+        .get("language")
+        .and_then(|v| v.as_str())
+        .and_then(|s| crate::i18n::Language::parse(s).ok())
+    {
+        crate::i18n::set_config_language(lang);
+    }
     warn_unknown_fields(Some(&value), PROFILE_FIELDS, "profile");
     warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value.clone()).context("decode Xray profile")?;
+    if let Some(lang) = profile.language {
+        crate::i18n::set_config_language(lang);
+    }
     if let Some(version) = &profile.version {
         version.check(env!("CARGO_PKG_VERSION"))?;
     }
