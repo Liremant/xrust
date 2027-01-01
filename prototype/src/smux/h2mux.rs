@@ -18,8 +18,14 @@ pub(crate) const DEFAULT_MAX_READ_FRAME_SIZE: u32 = 1 << 20;
 pub(crate) const MIN_MAX_READ_FRAME_SIZE: u32 = 16_384;
 pub(crate) const MAX_MAX_READ_FRAME_SIZE: u32 = 16_777_215;
 const MAX_CONCURRENT_STREAMS: u32 = 250;
+const H2_CLIENT_INITIAL_WINDOW: u32 = 4 << 20;
+// Keep server initial stream window below 512 KiB so slow/stalled readers
+// still exert flow-control backpressure while 4x above RFC 7540's 64 KiB default.
+const H2_SERVER_INITIAL_WINDOW: u32 = 256 * 1024;
+const H2_CONNECTION_WINDOW: u32 = 16 << 20;
+const H2_CLIENT_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
-struct ActiveGuard(Arc<AtomicUsize>);
+pub(super) struct ActiveGuard(Arc<AtomicUsize>);
 
 impl ActiveGuard {
     fn new(counter: Arc<AtomicUsize>) -> Self {
@@ -40,21 +46,28 @@ enum RecvState {
     Done,
 }
 
-struct H2Stream {
+pub(super) struct H2ReadHalf {
     recv: RecvState,
     buf: Bytes,
-    send: h2::SendStream<Bytes>,
-    write_closed: bool,
     status_pending: bool,
-    _active: Option<ActiveGuard>,
+    _active: Option<Arc<ActiveGuard>>,
 }
 
-impl H2Stream {
-    fn poll_read_inner(
+pub(super) struct H2WriteHalf {
+    send: h2::SendStream<Bytes>,
+    write_closed: bool,
+    _active: Option<Arc<ActiveGuard>>,
+}
+
+impl AsyncRead for H2ReadHalf {
+    fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         dst: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if dst.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if !self.buf.is_empty() {
             let n = self.buf.len().min(dst.remaining());
             dst.put_slice(&self.buf[..n]);
@@ -124,8 +137,10 @@ impl H2Stream {
             }
         }
     }
+}
 
-    fn poll_write_inner(
+impl AsyncWrite for H2WriteHalf {
+    fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
@@ -157,7 +172,11 @@ impl H2Stream {
         }
     }
 
-    fn poll_shutdown_inner(mut self: Pin<&mut Self>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.write_closed {
             self.write_closed = true;
             self.send.send_data(Bytes::new(), true).map_err(h2_err)?;
@@ -166,18 +185,38 @@ impl H2Stream {
     }
 }
 
+struct H2Stream {
+    read: H2ReadHalf,
+    write: H2WriteHalf,
+}
+
+impl H2Stream {
+    fn into_split(self) -> (H2ReadHalf, H2WriteHalf) {
+        (self.read, self.write)
+    }
+}
+
 pub(super) struct H2ServerStream(H2Stream);
 
 impl H2ServerStream {
     fn new(recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
         Self(H2Stream {
-            recv: RecvState::Ready(recv),
-            buf: Bytes::new(),
-            send,
-            write_closed: false,
-            status_pending: false,
-            _active: None,
+            read: H2ReadHalf {
+                recv: RecvState::Ready(recv),
+                buf: Bytes::new(),
+                status_pending: false,
+                _active: None,
+            },
+            write: H2WriteHalf {
+                send,
+                write_closed: false,
+                _active: None,
+            },
         })
+    }
+
+    pub(super) fn into_split(self) -> (H2ReadHalf, H2WriteHalf) {
+        self.0.into_split()
     }
 }
 
@@ -187,7 +226,7 @@ impl AsyncRead for H2ServerStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read_inner(cx, buf)
+        Pin::new(&mut self.0.read).poll_read(cx, buf)
     }
 }
 
@@ -197,15 +236,15 @@ impl AsyncWrite for H2ServerStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_inner(cx, buf)
+        Pin::new(&mut self.0.write).poll_write(cx, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0.write).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown_inner()
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0.write).poll_shutdown(cx)
     }
 }
 
@@ -215,17 +254,28 @@ impl H2ClientStream {
     fn new(
         response: h2::client::ResponseFuture,
         send: h2::SendStream<Bytes>,
-        active: Arc<AtomicUsize>,
+        active: ActiveGuard,
         status_pending: bool,
     ) -> Self {
+        let active = Arc::new(active);
         Self(H2Stream {
-            recv: RecvState::Pending(response),
-            buf: Bytes::new(),
-            send,
-            write_closed: false,
-            status_pending,
-            _active: Some(ActiveGuard::new(active)),
+            read: H2ReadHalf {
+                recv: RecvState::Pending(response),
+                buf: Bytes::new(),
+                status_pending,
+                _active: Some(Arc::clone(&active)),
+            },
+            write: H2WriteHalf {
+                send,
+                write_closed: false,
+                _active: Some(active),
+            },
         })
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn into_split(self) -> (H2ReadHalf, H2WriteHalf) {
+        self.0.into_split()
     }
 }
 
@@ -235,7 +285,7 @@ impl AsyncRead for H2ClientStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read_inner(cx, buf)
+        Pin::new(&mut self.0.read).poll_read(cx, buf)
     }
 }
 
@@ -245,15 +295,15 @@ impl AsyncWrite for H2ClientStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_inner(cx, buf)
+        Pin::new(&mut self.0.write).poll_write(cx, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0.write).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown_inner()
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0.write).poll_shutdown(cx)
     }
 }
 
@@ -271,6 +321,8 @@ where
 
     let mut builder = h2::server::Builder::new();
     builder
+        .initial_window_size(H2_SERVER_INITIAL_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .max_frame_size(frame_size)
         .max_concurrent_streams(MAX_CONCURRENT_STREAMS);
 
@@ -321,6 +373,9 @@ impl H2Carrier {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (send_request, mut conn) = h2::client::Builder::new()
+            .initial_window_size(H2_CLIENT_INITIAL_WINDOW)
+            .initial_connection_window_size(H2_CONNECTION_WINDOW)
+            .max_frame_size(H2_CLIENT_MAX_FRAME_SIZE)
             .handshake::<_, Bytes>(io)
             .await
             .context("h2mux client handshake")?;
@@ -368,18 +423,33 @@ impl H2Carrier {
         self.closed.is_cancelled()
     }
 
+    pub(super) fn acquire_slot(&self) -> ActiveGuard {
+        ActiveGuard::new(Arc::clone(&self.active))
+    }
+
     pub(super) async fn open(&self, request_bytes: &[u8]) -> Result<H2ClientStream> {
-        self.open_inner(request_bytes, true).await
+        self.open_inner(request_bytes, true, self.acquire_slot())
+            .await
+    }
+
+    pub(super) async fn open_with_slot(
+        &self,
+        request_bytes: &[u8],
+        active: ActiveGuard,
+    ) -> Result<H2ClientStream> {
+        self.open_inner(request_bytes, true, active).await
     }
 
     pub(super) async fn open_raw(&self, request_bytes: &[u8]) -> Result<H2ClientStream> {
-        self.open_inner(request_bytes, false).await
+        self.open_inner(request_bytes, false, self.acquire_slot())
+            .await
     }
 
     async fn open_inner(
         &self,
         request_bytes: &[u8],
         status_pending: bool,
+        active: ActiveGuard,
     ) -> Result<H2ClientStream> {
         let mut send_req = self
             .send_request
@@ -400,7 +470,7 @@ impl H2Carrier {
         Ok(H2ClientStream::new(
             response_fut,
             send_stream,
-            Arc::clone(&self.active),
+            active,
             status_pending,
         ))
     }

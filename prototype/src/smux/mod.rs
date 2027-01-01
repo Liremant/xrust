@@ -183,6 +183,31 @@ pub(crate) async fn relay_with_config(
     }
 }
 
+pub(super) trait SplittableStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    type ReadHalf: AsyncRead + Unpin + Send + 'static;
+    type WriteHalf: AsyncWrite + Unpin + Send + 'static;
+
+    fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf);
+}
+
+impl SplittableStream for Stream {
+    type ReadHalf = engine::StreamReadHalf;
+    type WriteHalf = engine::StreamWriteHalf;
+
+    fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        Stream::into_split(self)
+    }
+}
+
+impl SplittableStream for h2mux::H2ServerStream {
+    type ReadHalf = h2mux::H2ReadHalf;
+    type WriteHalf = h2mux::H2WriteHalf;
+
+    fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        h2mux::H2ServerStream::into_split(self)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_stream_io<S>(
     mut stream: S,
@@ -195,7 +220,7 @@ async fn serve_stream_io<S>(
     carrier_close: &CancellationToken,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableStream,
 {
     let (flags, target) = match timeout(HANDSHAKE, wire::request(&mut stream)).await? {
         Ok(req) => req,
@@ -253,7 +278,7 @@ async fn tcp<S>(
     target: &Target,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableStream,
 {
     let sniff = &ctx.inbound.sniffing;
     let origin = if matches!(ctx.backend.as_ref(), Backend::Native(_)) && sniff.enabled {
@@ -281,7 +306,7 @@ where
     };
     let idle = origin.meter().policy().conn_idle_timeout();
     let progress = half_close::Progress::default();
-    let (read, mut write) = tokio::io::split(stream);
+    let (read, mut write) = stream.into_split();
     let (source, mut dest) = origin.into_split();
     let relay = async {
         let mut read = progress.reader(read);
@@ -328,7 +353,7 @@ async fn packets<S>(
     fixed: Option<Target>,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableStream,
 {
     let info = udp::ContextInfo {
         backend: &ctx.backend,
@@ -336,7 +361,7 @@ where
         flow: ctx.flow(),
         sniffing: &ctx.inbound.sniffing,
     };
-    let (mut read, mut write) = tokio::io::split(stream);
+    let (mut read, mut write) = stream.into_split();
     let (tx, rx) = mpsc::channel(16);
     let (replies, mut down) = mpsc::channel::<udp::Packet>(16);
     let activity = udp::Activity::new();
