@@ -4511,6 +4511,7 @@ fn assemble(
         configured_inbounds: std::sync::RwLock::new(HashMap::new()),
         dynamic_inbounds: std::sync::RwLock::new(HashMap::new()),
         removed_inbounds: std::sync::RwLock::new(std::collections::HashSet::new()),
+        removed_users: std::sync::RwLock::new(std::collections::HashMap::new()),
         mutations: tokio::sync::Mutex::new(()),
         stats: Arc::new(Traffic::default()),
         started: Instant::now(),

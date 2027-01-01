@@ -462,6 +462,9 @@ pub struct State {
     pub configured_inbounds: RwLock<HashMap<String, InboundView>>,
     pub dynamic_inbounds: RwLock<HashMap<String, DynamicInbound>>,
     pub removed_inbounds: RwLock<HashSet<String>>,
+    /// Users removed via gRPC `RemoveUser` per inbound tag, so a subsequent
+    /// config reload does not resurrect them unless re-added via `AddUser`.
+    pub removed_users: RwLock<HashMap<String, HashSet<uuid::Uuid>>>,
     pub mutations: tokio::sync::Mutex<()>,
     pub stats: Arc<Traffic>,
     pub started: Instant,

@@ -2745,6 +2745,15 @@ impl HandlerService for Api {
                     })?;
                 }
                 users.write().unwrap().insert(key, client);
+                if let Some(removed) = self
+                    .state
+                    .removed_users
+                    .write()
+                    .unwrap()
+                    .get_mut(&request.tag)
+                {
+                    removed.remove(&key);
+                }
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&op.value)?.email;
@@ -2767,6 +2776,13 @@ impl HandlerService for Api {
                             router.prune_vless_portals(&self.state);
                         }
                     }
+                    self.state
+                        .removed_users
+                        .write()
+                        .unwrap()
+                        .entry(request.tag.clone())
+                        .or_default()
+                        .insert(id);
                     self.state.stats.remove_user(&email);
                 }
             }
@@ -3591,6 +3607,7 @@ mod tests {
             configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
+            removed_users: RwLock::new(HashMap::new()),
             mutations: tokio::sync::Mutex::new(()),
             stats: Arc::new(Traffic::default()),
             started: Instant::now(),
@@ -3616,6 +3633,7 @@ mod tests {
             configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
+            removed_users: RwLock::new(HashMap::new()),
             mutations: tokio::sync::Mutex::new(()),
             stats: Arc::new(Traffic::default()),
             started: Instant::now(),
@@ -5576,6 +5594,7 @@ mod tests {
             configured_inbounds: RwLock::new(HashMap::new()),
             dynamic_inbounds: RwLock::new(HashMap::new()),
             removed_inbounds: RwLock::new(HashSet::new()),
+            removed_users: RwLock::new(HashMap::new()),
             mutations: tokio::sync::Mutex::new(()),
             stats: Arc::new(Traffic::default()),
             started: Instant::now(),
