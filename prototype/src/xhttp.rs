@@ -49,24 +49,47 @@ const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_WINDOW: u32 = bdp::H2_BASE_WINDOW;
 
-pub struct Settings {
-    config: Config,
-    /// Shared by every connection: packet uploads may arrive on any of them.
+struct SessionStore {
+    /// Shared by every connection (and by split upload/download settings):
+    /// packet uploads and downloads may arrive on different connections or listeners.
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
     buffered_bytes: Arc<AtomicUsize>,
 }
 
-impl Settings {
-    fn new(config: Config) -> Self {
+impl SessionStore {
+    fn new() -> Self {
         Self {
-            config,
             sessions: Mutex::default(),
             reaper_running: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(4096)),
             buffered_bytes: Arc::new(AtomicUsize::new(0)),
         }
+    }
+}
+
+pub struct Settings {
+    config: Config,
+    store: Arc<SessionStore>,
+}
+
+impl Settings {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            store: Arc::new(SessionStore::new()),
+        }
+    }
+
+    /// Build a companion `Settings` for the server-side `downloadSettings` endpoint,
+    /// sharing the same `SessionStore` so split upload/download sessions correlate by ID.
+    pub fn download_settings(&self) -> Option<Arc<Self>> {
+        let dl = self.config.download_server.as_ref()?;
+        Some(Arc::new(Self {
+            config: (*dl.xhttp).clone(),
+            store: self.store.clone(),
+        }))
     }
 }
 
@@ -201,7 +224,7 @@ struct Session {
 
 impl Settings {
     fn session(self: &Arc<Self>, id: &str) -> Option<Arc<Session>> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.store.sessions.lock().unwrap();
         if let Some(session) = sessions.get(id) {
             return Some(session.clone());
         }
@@ -215,7 +238,7 @@ impl Settings {
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(AtomicUsize::new(0)),
-            global_buffered_bytes: self.buffered_bytes.clone(),
+            global_buffered_bytes: self.store.buffered_bytes.clone(),
         });
         sessions.insert(id.to_owned(), session.clone());
         drop(sessions);
@@ -225,30 +248,31 @@ impl Settings {
 
     fn ensure_reaper(self: &Arc<Self>) {
         if self
+            .store
             .reaper_running
             .compare_exchange(false, true, Acquire, Relaxed)
             .is_err()
         {
             return;
         }
-        let weak = Arc::downgrade(self);
+        let weak = Arc::downgrade(&self.store);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let Some(settings) = weak.upgrade() else {
+                let Some(store) = weak.upgrade() else {
                     break;
                 };
                 let now = tokio::time::Instant::now();
-                let mut sessions = settings.sessions.lock().unwrap();
+                let mut sessions = store.sessions.lock().unwrap();
                 sessions.retain(|_, session| {
                     !(now.duration_since(session.created_at) >= SESSION_TTL
                         && session.queue.lock().unwrap().take().is_some())
                 });
                 if sessions.is_empty() {
-                    settings.reaper_running.store(false, Release);
+                    store.reaper_running.store(false, Release);
                     break;
                 }
             }
@@ -256,7 +280,7 @@ impl Settings {
     }
 
     fn forget(&self, id: &str, session: &Arc<Session>) {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.store.sessions.lock().unwrap();
         if sessions
             .get(id)
             .is_some_and(|old| Arc::ptr_eq(old, session))
@@ -292,7 +316,24 @@ enum Action {
 fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
     use Action::*;
     let config = &settings.config;
-    if !config.host.is_empty() {
+    // Check if this is a GET download request targeting server-side `downloadSettings`
+    // (different host or path on the same listener).
+    let active_config = if request.method == Method::GET {
+        if let Some(dl) = &config.download_server {
+            let primary_path_ok = request.uri.path().starts_with(&config.path);
+            let dl_path_ok = request.uri.path().starts_with(&dl.xhttp.path);
+            if dl_path_ok && !primary_path_ok {
+                &*dl.xhttp
+            } else {
+                config
+            }
+        } else {
+            config
+        }
+    } else {
+        config
+    };
+    if !active_config.host.is_empty() {
         let host = request.uri.authority().cloned().or_else(|| {
             request
                 .headers
@@ -302,11 +343,11 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
                 .parse::<Authority>()
                 .ok()
         });
-        if !host.is_some_and(|host| host.host().eq_ignore_ascii_case(&config.host)) {
+        if !host.is_some_and(|host| host.host().eq_ignore_ascii_case(&active_config.host)) {
             return Refuse(StatusCode::NOT_FOUND);
         }
     }
-    if !request.uri.path().starts_with(&config.path) {
+    if !request.uri.path().starts_with(&active_config.path) {
         return Refuse(StatusCode::NOT_FOUND);
     }
     if request.method == Method::OPTIONS
@@ -316,10 +357,10 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
     {
         return Preflight;
     }
-    if !config.padding_valid(&request.uri, &request.headers) {
+    if !active_config.padding_valid(&request.uri, &request.headers) {
         return Refuse(StatusCode::BAD_REQUEST);
     }
-    let (id, seq) = config.metadata(&request.uri, &request.headers);
+    let (id, seq) = active_config.metadata(&request.uri, &request.headers);
     if id.is_empty() {
         if !config.stream_one {
             return Refuse(StatusCode::BAD_REQUEST);
@@ -1118,7 +1159,7 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             Ok(())
         }
         Action::Download(session) => {
-            let Ok(_slot) = settings.slots.clone().try_acquire_owned() else {
+            let Ok(_slot) = settings.store.slots.clone().try_acquire_owned() else {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE);
             };
             let Some((source, _forget)) = download_source(&settings, body, session) else {
@@ -1297,7 +1338,7 @@ where
             Ok(response.body(reply)?)
         }
         Action::Download(session) => {
-            let Ok(slot) = settings.slots.clone().try_acquire_owned() else {
+            let Ok(slot) = settings.store.slots.clone().try_acquire_owned() else {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE);
             };
             let Some((source, forget)) = download_source(&settings, body, session) else {
@@ -1760,5 +1801,73 @@ mod window_tests {
             .unwrap();
         let n = stream.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"world");
+    }
+
+    #[tokio::test]
+    async fn server_side_download_settings_split_session() {
+        let cfg = Config::parse(serde_json::json!({
+            "path": "/upload",
+            "mode": "packet-up",
+            "downloadSettings": {
+                "address": "127.0.0.1",
+                "port": 8444,
+                "xhttpSettings": {
+                    "path": "/download",
+                    "host": "dl.example.com"
+                }
+            }
+        }))
+        .unwrap();
+        assert!(cfg.download_server.is_some());
+        let dl_cfg = cfg.download_server.as_ref().unwrap();
+        assert_eq!(dl_cfg.address.as_deref(), Some("127.0.0.1"));
+        assert_eq!(dl_cfg.port, Some(8444));
+        assert_eq!(dl_cfg.xhttp.path, "/download/");
+        assert_eq!(dl_cfg.xhttp.host, "dl.example.com");
+
+        let upload_settings = Arc::new(Settings::new(cfg));
+        let download_settings = upload_settings.download_settings().unwrap();
+
+        let pad = "X".repeat(120);
+        // 1. Upload POST packet-up on upload_settings creates session "sess-42".
+        let up_req = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/upload/sess-42/0?x_padding={pad}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let up_session = match action(&upload_settings, &up_req) {
+            Action::Packet(sess, 0) => sess,
+            _ => panic!("expected Action::Packet for upload"),
+        };
+
+        // 2. Download GET on companion download_settings correlates to the exact same Session.
+        let dl_req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/download/sess-42?x_padding={pad}"))
+            .header(HOST, "dl.example.com")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let dl_session = match action(&download_settings, &dl_req) {
+            Action::Download(Some((id, sess))) => {
+                assert_eq!(id, "sess-42");
+                sess
+            }
+            _ => panic!("expected Action::Download on companion download_settings"),
+        };
+        assert!(Arc::ptr_eq(&up_session, &dl_session));
+
+        // 3. Same-listener GET matching downloadSettings path also correlates to the same Session.
+        let same_listener_dl = match action(&upload_settings, &dl_req) {
+            Action::Download(Some((id, sess))) => {
+                assert_eq!(id, "sess-42");
+                sess
+            }
+            _ => panic!("expected Action::Download on same listener via downloadSettings path"),
+        };
+        assert!(Arc::ptr_eq(&up_session, &same_listener_dl));
     }
 }

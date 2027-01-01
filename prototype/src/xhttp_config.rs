@@ -220,6 +220,39 @@ fn or(value: String, default: &str) -> String {
     }
 }
 
+/// Server-side configuration extracted from XHTTP `downloadSettings` for split
+/// upload/download sessions.
+#[derive(Clone, Debug)]
+pub struct DownloadServerConfig {
+    pub address: Option<String>,
+    pub port: Option<u16>,
+    pub xhttp: Box<Config>,
+}
+
+fn parse_download_server_config(value: &serde_json::Value) -> Result<DownloadServerConfig> {
+    let address = value
+        .get("address")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let port = value
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0);
+    let xhttp_val = value
+        .get("xhttpSettings")
+        .or_else(|| value.get("splithttpSettings"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let xhttp = Config::parse(xhttp_val)?;
+    Ok(DownloadServerConfig {
+        address,
+        port,
+        xhttp: Box::new(xhttp),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub host: String,
@@ -256,8 +289,11 @@ pub struct Config {
     pub max_buffered: usize,
     pub stream_up_secs: Range,
     pub max_header: usize,
-    /// Where a client fetches the download from; a server has no use for it.
+    /// Where a client fetches the download from; also parsed into `download_server`
+    /// for server-side split upload/download session handling.
     pub download: Option<serde_json::Value>,
+    /// Parsed server-side `downloadSettings` (when configured on an XHTTP inbound).
+    pub download_server: Option<DownloadServerConfig>,
 }
 
 impl Config {
@@ -441,6 +477,10 @@ impl Config {
             data_place,
             data_key,
             no_sse_header: raw.no_sse_header,
+            download_server: raw
+                .download_settings
+                .as_ref()
+                .and_then(|v| parse_download_server_config(v).ok()),
             download: raw.download_settings,
             max_post: (raw.sc_max_each_post_bytes.or(1_000_000, 1_000_000).to as usize)
                 .min(4 * 1024 * 1024),
