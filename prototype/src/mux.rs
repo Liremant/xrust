@@ -976,17 +976,25 @@ impl MuxWorker {
         self.active.store(0, Ordering::Relaxed);
     }
 
-    fn allocate_session(&self, session: ClientSession) -> Option<u16> {
+    fn has_session(&self, id: u16) -> bool {
+        let map = self.sessions.lock().unwrap();
+        map.contains_key(&id)
+    }
+
+    fn allocate_session(&self, session: ClientSession) -> std::result::Result<u16, OpenError> {
         if self.is_closed() {
-            return None;
+            return Err(OpenError::Closed(anyhow::anyhow!("mux worker closed")));
         }
         let mut map = self.sessions.lock().unwrap();
-        if self.is_closed() || map.len() >= self.max_concurrency {
-            return None;
+        if self.is_closed() {
+            return Err(OpenError::Closed(anyhow::anyhow!("mux worker closed")));
+        }
+        if map.len() >= self.max_concurrency {
+            return Err(OpenError::Full);
         }
         let total = self.total.load(Ordering::Relaxed);
         if total >= self.max_connections {
-            return None;
+            return Err(OpenError::Full);
         }
         for _ in 0..=u16::MAX {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -996,9 +1004,9 @@ impl MuxWorker {
             map.insert(id, session);
             self.active.store(map.len(), Ordering::Relaxed);
             self.total.fetch_add(1, Ordering::Relaxed);
-            return Some(id);
+            return Ok(id);
         }
-        None
+        Err(OpenError::Full)
     }
 
     fn remove_session(&self, id: u16) {
@@ -1008,16 +1016,19 @@ impl MuxWorker {
         }
     }
 
-    async fn open_tcp(self: &Arc<Self>, target: &Target) -> Result<Box<dyn Tunnel>> {
+    async fn open_tcp(
+        self: &Arc<Self>,
+        target: &Target,
+    ) -> std::result::Result<Box<dyn Tunnel>, OpenError> {
         let (rx_tx, mut rx_rx) = mpsc::channel::<Vec<u8>>(32);
-        let id = self
-            .allocate_session(ClientSession::Tcp(rx_tx))
-            .context("mux worker full or closed")?;
+        let id = self.allocate_session(ClientSession::Tcp(rx_tx))?;
 
         let new_frame = encode_new_tcp(id, target, None);
         if self.tx.send(new_frame).await.is_err() {
             self.remove_session(id);
-            bail!("mux worker closed while sending NEW");
+            return Err(OpenError::Closed(anyhow::anyhow!(
+                "mux worker closed while sending NEW"
+            )));
         }
 
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
@@ -1067,56 +1078,82 @@ impl MuxWorker {
         self: &Arc<Self>,
         target: &Target,
         global_id: [u8; 8],
-    ) -> Result<(MuxUdpSender, MuxUdpReceiver)> {
+    ) -> std::result::Result<(MuxUdpSender, MuxUdpReceiver), OpenError> {
         let (rx_tx, rx_rx) = mpsc::channel::<Packet>(32);
-        let id = self
-            .allocate_session(ClientSession::Udp {
-                tx: rx_tx,
-                default_target: target.clone(),
-            })
-            .context("mux worker full or closed")?;
+        let id = self.allocate_session(ClientSession::Udp {
+            tx: rx_tx,
+            default_target: target.clone(),
+        })?;
 
         let sender = MuxUdpSender {
-            worker: self.clone(),
-            id,
-            global_id,
-            first: true,
+            inner: Arc::new(MuxUdpInner {
+                worker: self.clone(),
+                id,
+                global_id,
+                first: AtomicBool::new(true),
+            }),
         };
         let receiver = MuxUdpReceiver { rx: rx_rx };
         Ok((sender, receiver))
     }
 }
 
-pub struct MuxUdpSender {
+enum OpenError {
+    Full,
+    Closed(anyhow::Error),
+}
+
+impl From<OpenError> for anyhow::Error {
+    fn from(err: OpenError) -> Self {
+        match err {
+            OpenError::Full => anyhow::anyhow!("mux worker full"),
+            OpenError::Closed(e) => e,
+        }
+    }
+}
+
+struct MuxUdpInner {
     worker: Arc<MuxWorker>,
     id: u16,
     global_id: [u8; 8],
-    first: bool,
+    first: AtomicBool,
+}
+
+impl Drop for MuxUdpInner {
+    fn drop(&mut self) {
+        self.worker.remove_session(self.id);
+        if !self.first.load(Ordering::Acquire) {
+            let _ = self.worker.tx.try_send(encode_end(self.id, false));
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MuxUdpSender {
+    inner: Arc<MuxUdpInner>,
 }
 
 impl MuxUdpSender {
-    pub async fn send(&mut self, target: &Target, payload: &[u8]) -> Result<()> {
+    pub fn is_closed(&self) -> bool {
+        self.inner.worker.is_closed() || !self.inner.worker.has_session(self.inner.id)
+    }
+
+    pub async fn send(&self, target: &Target, payload: &[u8]) -> Result<()> {
         ensure!(payload.len() <= 65_507, "oversized UDP packet");
-        let frame = if self.first {
-            self.first = false;
-            encode_new_udp(self.id, target, &self.global_id, Some(payload))
+        if self.is_closed() {
+            bail!("mux worker closed");
+        }
+        let frame = if self.inner.first.swap(false, Ordering::AcqRel) {
+            encode_new_udp(self.inner.id, target, &self.inner.global_id, Some(payload))
         } else {
-            encode_keep_udp(self.id, target, payload)
+            encode_keep_udp(self.inner.id, target, payload)
         };
-        self.worker
+        self.inner
+            .worker
             .tx
             .send(frame)
             .await
             .map_err(|_| anyhow::anyhow!("mux worker closed"))
-    }
-}
-
-impl Drop for MuxUdpSender {
-    fn drop(&mut self) {
-        self.worker.remove_session(self.id);
-        if !self.first {
-            let _ = self.worker.tx.try_send(encode_end(self.id, false));
-        }
     }
 }
 
@@ -1197,15 +1234,20 @@ impl MuxPool {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Box<dyn Tunnel>>>,
     {
-        for attempt in 0..2 {
+        for attempt in 0..4 {
             let worker = self.pick_or_dial(&dial).await?;
             match worker.open_tcp(target).await {
                 Ok(stream) => return Ok(stream),
-                Err(_) if attempt == 0 => {
+                Err(OpenError::Full) if attempt < 3 => {
+                    // Another concurrent caller took the last slot on this healthy
+                    // worker; never close it (that would kill live sessions).
+                    continue;
+                }
+                Err(OpenError::Closed(_)) if attempt < 3 => {
                     worker.close();
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         bail!("failed to open mux TCP session")
@@ -1221,15 +1263,20 @@ impl MuxPool {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<Box<dyn Tunnel>>>,
     {
-        for attempt in 0..2 {
+        for attempt in 0..4 {
             let worker = self.pick_or_dial(&dial).await?;
             match worker.open_udp(target, global_id).await {
                 Ok(pair) => return Ok(pair),
-                Err(_) if attempt == 0 => {
+                Err(OpenError::Full) if attempt < 3 => {
+                    // Another concurrent caller took the last slot on this healthy
+                    // worker; never close it (that would kill live sessions).
+                    continue;
+                }
+                Err(OpenError::Closed(_)) if attempt < 3 => {
                     worker.close();
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         bail!("failed to open mux UDP session")
@@ -1867,5 +1914,172 @@ pub(crate) mod tests {
             next = n + 1;
         }
         assert_eq!(next, sent, "the last datagram arrives");
+    }
+
+    /// Issue #2: Multiple UDP destinations multiplexed over a single XUDP
+    /// subsession preserve their respective source addresses on replies.
+    #[tokio::test]
+    async fn mux_udp_multiple_destinations_share_single_subsession_and_preserve_source() {
+        let udp_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = udp_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_a.recv_from(&mut buf).await {
+                let _ = udp_a.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let udp_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = udp_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_b.recv_from(&mut buf).await {
+                let _ = udp_b.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let client = MuxClient::new(MuxConfig::compile(true, -1, 4, "allow").unwrap().unwrap());
+        let dial = move || async move {
+            let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+            let (sr, sw) = tokio::io::split(server_end);
+            let ctx = test_mux_context_addrs(vec![addr_a, addr_b]);
+            tokio::spawn(async move {
+                let _ = relay(sr, sw, ctx, None).await;
+            });
+            Ok(Box::new(client_end) as Box<dyn Tunnel>)
+        };
+
+        let target_a = Target::socket(addr_a);
+        let target_b = Target::socket(addr_b);
+        let gid = xudp_global_id("udp:127.0.0.1:50002");
+        let (tx_a, mut rx) = client.open_udp(&target_a, gid, &dial).await.unwrap();
+        let tx_b = tx_a.clone();
+
+        tx_a.send(&target_a, b"hello-a").await.unwrap();
+        tx_b.send(&target_b, b"hello-b").await.unwrap();
+
+        let mut got = HashMap::new();
+        for _ in 0..2 {
+            let pkt = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            got.insert(pkt.target, pkt.data);
+        }
+        assert_eq!(
+            got.get(&target_a).map(Vec::as_slice),
+            Some(b"hello-a".as_slice())
+        );
+        assert_eq!(
+            got.get(&target_b).map(Vec::as_slice),
+            Some(b"hello-b".as_slice())
+        );
+    }
+
+    /// Issue #3: MuxUdpSender::send must return an error after the underlying
+    /// worker/session is closed (e.g. via reset_connections) so UDP flows recover.
+    #[tokio::test]
+    async fn mux_udp_sender_returns_error_after_reset_connections() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+                let _ = udp.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let client = MuxClient::new(MuxConfig::compile(true, -1, 4, "allow").unwrap().unwrap());
+        let dial = move || async move {
+            let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+            let (sr, sw) = tokio::io::split(server_end);
+            let ctx = test_mux_context(udp_addr);
+            tokio::spawn(async move {
+                let _ = relay(sr, sw, ctx, None).await;
+            });
+            Ok(Box::new(client_end) as Box<dyn Tunnel>)
+        };
+
+        let target = Target::socket(udp_addr);
+        let gid = xudp_global_id("udp:127.0.0.1:50003");
+        let (tx, mut rx) = client.open_udp(&target, gid, &dial).await.unwrap();
+        tx.send(&target, b"before-reset").await.unwrap();
+        let pkt = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt.data, b"before-reset");
+
+        client.reset_connections();
+        assert!(tx.is_closed(), "sender must observe worker close");
+        assert!(
+            tx.send(&target, b"after-reset").await.is_err(),
+            "send must fail after reset_connections so UDP flow can reopen"
+        );
+    }
+
+    /// Issue #18: Racing on a full healthy worker must not close it or kill
+    /// existing live sessions on that worker.
+    #[tokio::test]
+    async fn mux_pool_full_worker_race_does_not_close_live_sessions() {
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool = MuxPool::new(1);
+        let dial = move || async move {
+            let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+            let (sr, sw) = tokio::io::split(server_end);
+            let ctx = test_mux_context(echo_addr);
+            tokio::spawn(async move {
+                let _ = relay(sr, sw, ctx, None).await;
+            });
+            Ok(Box::new(client_end) as Box<dyn Tunnel>)
+        };
+
+        let target = Target::socket(echo_addr);
+        // Open session 1 on worker 1 (fills max_concurrency = 1).
+        let mut s1 = pool.open_tcp(&target, &dial).await.unwrap();
+        // Directly simulate the race where a second caller hits the full worker 1.
+        let worker1 = {
+            let workers = pool.workers.lock().await;
+            workers[0].clone()
+        };
+        assert!(matches!(
+            worker1.open_tcp(&target).await,
+            Err(OpenError::Full)
+        ));
+        assert!(!worker1.is_closed(), "full worker must NOT be closed");
+
+        // Opening session 2 through the pool dials worker 2 without harming s1.
+        let mut s2 = pool.open_tcp(&target, &dial).await.unwrap();
+
+        // Both s1 (on worker 1) and s2 (on worker 2) remain alive and functional.
+        s1.write_all(b"alive-1").await.unwrap();
+        let mut buf1 = [0u8; 7];
+        timeout(Duration::from_secs(2), s1.read_exact(&mut buf1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf1, b"alive-1");
+
+        s2.write_all(b"alive-2").await.unwrap();
+        let mut buf2 = [0u8; 7];
+        timeout(Duration::from_secs(2), s2.read_exact(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf2, b"alive-2");
     }
 }

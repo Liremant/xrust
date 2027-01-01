@@ -161,6 +161,11 @@ mod platform {
     const RTM_NEWROUTE: u16 = 24;
     const RTM_DELROUTE: u16 = 25;
 
+    // Netlink route/addr constants for ignoring host-local / loopback noise.
+    const RT_SCOPE_HOST: u8 = 254;
+    const RT_TABLE_LOCAL: u8 = 255;
+    const RTN_LOCAL: u8 = 2;
+
     /// Parses one or more netlink messages from `buf` and returns the most
     /// specific network-change kind found, or `None` if no relevant RTM_*
     /// message is present.
@@ -178,15 +183,46 @@ mod platform {
             if msg_len < hdr_len || offset.saturating_add(msg_len) > buf.len() {
                 break;
             }
+            let payload = &buf[offset + hdr_len..offset + msg_len];
             match hdr.nlmsg_type {
-                RTM_NEWADDR | RTM_DELADDR => found = Some(ChangeKind::Address),
+                RTM_NEWADDR | RTM_DELADDR => {
+                    let is_host_local = if payload.len() >= std::mem::size_of::<libc::ifaddrmsg>() {
+                        let ifa = unsafe {
+                            std::ptr::read_unaligned(payload.as_ptr() as *const libc::ifaddrmsg)
+                        };
+                        ifa.ifa_scope == RT_SCOPE_HOST
+                    } else {
+                        false
+                    };
+                    if !is_host_local {
+                        found = Some(ChangeKind::Address);
+                    }
+                }
                 RTM_NEWROUTE | RTM_DELROUTE => {
-                    if found != Some(ChangeKind::Address) {
+                    let is_local_route = if payload.len() >= std::mem::size_of::<libc::rtmsg>() {
+                        let rtm = unsafe {
+                            std::ptr::read_unaligned(payload.as_ptr() as *const libc::rtmsg)
+                        };
+                        rtm.rtm_table == RT_TABLE_LOCAL
+                            || rtm.rtm_scope == RT_SCOPE_HOST
+                            || rtm.rtm_type == RTN_LOCAL
+                    } else {
+                        false
+                    };
+                    if !is_local_route && found != Some(ChangeKind::Address) {
                         found = Some(ChangeKind::Route);
                     }
                 }
                 RTM_NEWLINK | RTM_DELLINK => {
-                    if found.is_none() {
+                    let is_loopback = if payload.len() >= std::mem::size_of::<libc::ifinfomsg>() {
+                        let ifi = unsafe {
+                            std::ptr::read_unaligned(payload.as_ptr() as *const libc::ifinfomsg)
+                        };
+                        (ifi.ifi_flags & libc::IFF_LOOPBACK as u32) != 0
+                    } else {
+                        false
+                    };
+                    if !is_loopback && found.is_none() {
                         found = Some(ChangeKind::Link);
                     }
                 }

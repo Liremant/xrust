@@ -533,15 +533,23 @@ pub async fn run_cli() -> Result<()> {
     config.state.stats.start_housekeeping();
     tblocker::registry().attach_state(&config.state);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let net_backend = config.backend.clone();
-    let _net_monitor = net_monitor::spawn_default(
-        shutdown_rx.clone(),
-        Arc::new(move |_kind| {
-            if let Backend::Native(router) = net_backend.as_ref() {
-                router.on_network_changed();
-            }
-        }),
-    );
+    let net_monitor_enabled = std::env::var("XRUST_NET_MONITOR")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let _net_monitor = if net_monitor_enabled {
+        let net_backend = config.backend.clone();
+        Some(net_monitor::spawn_default(
+            shutdown_rx.clone(),
+            Arc::new(move |_kind| {
+                if let Backend::Native(router) = net_backend.as_ref() {
+                    router.on_network_changed();
+                }
+            }),
+        ))
+    } else {
+        None
+    };
     let config_watch_interval = watch_secs
         .or_else(|| {
             std::env::var("XRUST_CONFIG_WATCH_SECS")

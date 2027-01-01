@@ -20,7 +20,25 @@ thread_local! {
     static UDP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-type RouteEntry = (Sender, Meter, Arc<AtomicBool>, tokio::task::AbortHandle);
+type RouteEntry = (
+    Sender,
+    Meter,
+    Arc<AtomicBool>,
+    Option<tokio::task::AbortHandle>,
+);
+
+/// Policy-based rejection (e.g. `xudpProxyUDP443: "reject"`) that must not be
+/// counted as an outbound dial/transport failure by the balancer.
+#[derive(Debug)]
+struct PolicyRejected(&'static str);
+
+impl std::fmt::Display for PolicyRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PolicyRejected {}
 
 use crate::backend::{Backend, Flow, Tunnel, vision_cascade};
 use crate::egress::{Egress, VlessStream, put_socks_target, read_socks_target};
@@ -497,6 +515,8 @@ async fn relay_packets_inner(
 ) -> Result<()> {
     let mut sockets = HashMap::<Target, RouteEntry>::new();
     let mut torrent_sockets = HashMap::<Target, RouteEntry>::new();
+    let mut mux_sessions =
+        HashMap::<String, (crate::mux::MuxUdpSender, tokio::task::AbortHandle)>::new();
     let mut pending = HashMap::<Target, PendingQuic>::new();
     let mut receivers = JoinSet::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(60));
@@ -527,7 +547,9 @@ async fn relay_packets_inner(
                         if active.swap(false, Relaxed) {
                             true
                         } else {
-                            abort.abort();
+                            if let Some(abort) = abort {
+                                abort.abort();
+                            }
                             if let Some(direct) = direct {
                                 direct.forget(Some(target));
                             }
@@ -609,7 +631,14 @@ async fn relay_packets_inner(
             }
             let route = match timeout(
                 Duration::from_secs(5),
-                open(ctx, &target, &detected, &mut receivers, sender.clone()),
+                open(
+                    ctx,
+                    &target,
+                    &detected,
+                    &mut receivers,
+                    &mut mux_sessions,
+                    sender.clone(),
+                ),
             )
             .await
             {
@@ -634,7 +663,7 @@ async fn relay_packets_inner(
             }
         }
         if failed {
-            if let Some((_, _, _, abort)) = routes.remove(&target) {
+            if let Some((_, _, _, Some(abort))) = routes.remove(&target) {
                 abort.abort();
             }
             if let Some(direct) = direct {
@@ -665,7 +694,9 @@ fn withdraw_route(
     let mut removed = false;
     for routes in [sockets, torrent_sockets] {
         if let Some((_, _, _, abort)) = routes.remove(target) {
-            abort.abort();
+            if let Some(abort) = abort {
+                abort.abort();
+            }
             removed = true;
         }
     }
@@ -784,7 +815,7 @@ async fn classify(
                     meter.shape(sent, true).await;
                 }
                 Err(_) => {
-                    if let Some((_, _, _, abort)) = routes.remove(&target) {
+                    if let Some((_, _, _, Some(abort))) = routes.remove(&target) {
                         abort.abort();
                     }
                 }
@@ -834,6 +865,7 @@ async fn open(
     target: &Target,
     detected: &Detected,
     tasks: &mut JoinSet<()>,
+    mux_sessions: &mut HashMap<String, (crate::mux::MuxUdpSender, tokio::task::AbortHandle)>,
     replies: Replies,
 ) -> Result<RouteEntry> {
     let flow = ctx.flow;
@@ -854,7 +886,7 @@ async fn open(
                 user_level(),
             );
             let dial_started = tokio::time::Instant::now();
-            let opened: Result<(Sender, tokio::task::AbortHandle)> = async {
+            let opened: Result<(Sender, Option<tokio::task::AbortHandle>)> = async {
                 Ok(match route.egress.as_ref() {
                     Egress::Direct(direct) => {
                         let addr = *route.addresses.first().context("no UDP destination")?;
@@ -867,7 +899,7 @@ async fn open(
                             active.clone(),
                             replies,
                         ));
-                        (Sender::Datagram(socket), abort)
+                        (Sender::Datagram(socket), Some(abort))
                     }
                     Egress::Socks(proxy) => {
                         let (control, bound) = proxy.socks_udp_associate().await?;
@@ -885,7 +917,7 @@ async fn open(
                             active.clone(),
                             replies,
                         ));
-                        (Sender::Socks(socket, route.target), abort)
+                        (Sender::Socks(socket, route.target), Some(abort))
                     }
                     Egress::Vless(proxy) => {
                         let mut use_xudp_mux = false;
@@ -893,7 +925,9 @@ async fn open(
                             if route.target.port == 443 {
                                 match mux.udp443() {
                                     crate::mux::Udp443Policy::Reject => {
-                                        bail!("XUDP rejected UDP/443 traffic");
+                                        return Err(anyhow::Error::new(PolicyRejected(
+                                            "XUDP rejected UDP/443 traffic",
+                                        )));
                                     }
                                     crate::mux::Udp443Policy::Skip => {}
                                     crate::mux::Udp443Policy::Allow => {
@@ -925,29 +959,47 @@ async fn open(
                                     }
                                 }
                             });
-                            (Sender::Smux(writer, route.target), abort)
+                            (Sender::Smux(writer, route.target), Some(abort))
                         } else if use_xudp_mux {
-                            let mux = proxy.mux().unwrap();
-                            let global_id =
-                                crate::mux::xudp_global_id(&format!("udp:{}", flow.peer));
-                            let (mux_sender, mut mux_receiver) = mux
-                                .open_udp(&route.target, global_id, || {
-                                    proxy.open_mux_transport_with_source(router, Some(flow.peer))
-                                })
-                                .await?;
-                            let meter = meter.clone();
-                            let active = active.clone();
-                            let abort = tasks.spawn(async move {
-                                while let Some(mut packet) = mux_receiver.recv().await {
-                                    meter.add(packet.data.len(), false);
-                                    active.store(true, Relaxed);
-                                    packet.target = target.clone();
-                                    if replies.send(packet).await.is_err() {
-                                        break;
+                            // Multiplex all destinations of this UDP session over a single
+                            // XUDP mux subsession per outbound tag (matching Xray), so
+                            // multiple destinations share one GlobalID without detaching
+                            // each other and replies keep their true source address from
+                            // the received mux frame.
+                            let mux_sender = if let Some((existing, _)) =
+                                mux_sessions.get(&route.tag)
+                                && !existing.is_closed()
+                            {
+                                existing.clone()
+                            } else {
+                                let mux = proxy.mux().unwrap();
+                                let global_id =
+                                    crate::mux::xudp_global_id(&format!("udp:{}", flow.peer));
+                                let (mux_sender, mut mux_receiver) = mux
+                                    .open_udp(&route.target, global_id, || {
+                                        proxy
+                                            .open_mux_transport_with_source(router, Some(flow.peer))
+                                    })
+                                    .await?;
+                                let meter = meter.clone();
+                                let active = active.clone();
+                                let abort = tasks.spawn(async move {
+                                    while let Some(packet) = mux_receiver.recv().await {
+                                        meter.add(packet.data.len(), false);
+                                        active.store(true, Relaxed);
+                                        if replies.send(packet).await.is_err() {
+                                            break;
+                                        }
                                     }
+                                });
+                                if let Some((_, old_abort)) = mux_sessions
+                                    .insert(route.tag.clone(), (mux_sender.clone(), abort))
+                                {
+                                    old_abort.abort();
                                 }
-                            });
-                            (Sender::Mux(mux_sender, route.target), abort)
+                                mux_sender
+                            };
+                            (Sender::Mux(mux_sender, route.target), None)
                         } else {
                             let hint_sink = router.hint_sink(&proxy.tag);
                             let (stream, header) = proxy
@@ -986,7 +1038,7 @@ async fn open(
                                     Box::new(writer),
                                     proxy.vision.then_some((route.target, true)),
                                 ),
-                                abort,
+                                Some(abort),
                             )
                         }
                     }
@@ -1001,7 +1053,10 @@ async fn open(
                             active.clone(),
                             replies,
                         ));
-                        (Sender::Shadowsocks(socket, remote, route.target), abort)
+                        (
+                            Sender::Shadowsocks(socket, remote, route.target),
+                            Some(abort),
+                        )
                     }
                     Egress::Dns(dns_out) => {
                         let dns_out = dns_out.clone();
@@ -1030,7 +1085,7 @@ async fn open(
                                 }
                             }
                         });
-                        (Sender::Dns(tx), abort)
+                        (Sender::Dns(tx), Some(abort))
                     }
                     Egress::Hysteria(server) => {
                         let (session, packets) = server.udp(router).await?;
@@ -1041,7 +1096,7 @@ async fn open(
                             active.clone(),
                             replies,
                         ));
-                        (Sender::Hysteria(session, route.target), abort)
+                        (Sender::Hysteria(session, route.target), Some(abort))
                     }
                     Egress::WireGuard(wg) => {
                         let (sender, mut packets) = wg.open_udp(router, &route.target).await?;
@@ -1063,7 +1118,7 @@ async fn open(
                                 }
                             }
                         });
-                        (Sender::WireGuard(sender), abort)
+                        (Sender::WireGuard(sender), Some(abort))
                     }
                     Egress::ReversePortal(portal) => {
                         let (mux_sender, mut mux_receiver) = portal.open_udp(&route.target).await?;
@@ -1079,7 +1134,7 @@ async fn open(
                                 }
                             }
                         });
-                        (Sender::ReverseMux(mux_sender, route.target), abort)
+                        (Sender::ReverseMux(mux_sender, route.target), Some(abort))
                     }
                     _ => bail!("outbound does not support UDP"),
                 })
@@ -1091,7 +1146,9 @@ async fn open(
                     ok
                 }
                 Err(err) => {
-                    router.report_dial_failure(&route.tag, &route.egress);
+                    if err.downcast_ref::<PolicyRejected>().is_none() {
+                        router.report_dial_failure(&route.tag, &route.egress);
+                    }
                     return Err(err);
                 }
             };
@@ -1121,7 +1178,12 @@ async fn open(
                 replies,
                 None,
             ));
-            Ok((Sender::Stream(Box::new(writer), None), meter, active, abort))
+            Ok((
+                Sender::Stream(Box::new(writer), None),
+                meter,
+                active,
+                Some(abort),
+            ))
         }
     }
 }
@@ -1465,7 +1527,7 @@ mod sender_tests {
             Sender::Datagram(socket),
             meter,
             Arc::new(AtomicBool::new(false)),
-            pending_task.abort_handle(),
+            Some(pending_task.abort_handle()),
         );
         let mut sockets = HashMap::new();
         let mut torrent_sockets = HashMap::new();
@@ -1656,7 +1718,7 @@ mod sender_tests {
             Sender::Datagram(Arc::new(socket)),
             meter,
             Arc::new(AtomicBool::new(false)),
-            abort,
+            Some(abort),
         );
         let direct = Direct::default();
         // Nothing published yet.
@@ -1694,5 +1756,15 @@ mod sender_tests {
         let mut sender = Sender::Stream(Box::new(Writes(writes.clone())), None);
         assert_eq!(sender.send(b"abc").await.unwrap(), 3);
         assert_eq!(*writes.lock().unwrap(), vec![b"\x00\x03abc".to_vec()]);
+    }
+
+    // Issue #4: PolicyRejected errors must be distinguishable from dial/transport
+    // failures so xudpProxyUDP443="reject" does not poison healthy outbounds.
+    #[test]
+    fn policy_rejected_error_is_distinct_from_transport_failure() {
+        let rejected = anyhow::Error::new(PolicyRejected("XUDP rejected UDP/443 traffic"));
+        assert!(rejected.downcast_ref::<PolicyRejected>().is_some());
+        let transport_err = anyhow::anyhow!("connection refused");
+        assert!(transport_err.downcast_ref::<PolicyRejected>().is_none());
     }
 }
