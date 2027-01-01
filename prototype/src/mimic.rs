@@ -5,7 +5,7 @@
 //! ClientHello, then replies with the target's ServerHello and record sizes.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::server::RealityRecordShape;
@@ -79,7 +79,6 @@ fn parse_flight(raw: &[u8]) -> Parsed {
     let Some(server_hello) = usable_server_hello(&raw[offset + 5..offset + length]) else {
         return Parsed::Unusable;
     };
-    let server_hello = server_hello.to_vec();
     offset += length;
 
     // Optional middlebox-compatibility ChangeCipherSpec (type 20, length 6).
@@ -124,7 +123,7 @@ fn parse_flight(raw: &[u8]) -> Parsed {
         _ => 0,
     };
     Parsed::Flight(Flight {
-        server_hello,
+        server_hello: server_hello.to_vec(),
         shape: RealityRecordShape { encrypted, ticket },
     })
 }
@@ -180,12 +179,54 @@ pub fn alpn_class(first_alpn: Option<&[u8]>) -> u8 {
 /// instead of being cached permanently.
 #[derive(Default)]
 pub struct PostHandshake {
-    cells: std::sync::Mutex<HashMap<(String, u8), Arc<PostHandshakeSlot>>>,
+    cells: std::sync::RwLock<PostHandshakeCells>,
+}
+
+#[derive(Default)]
+struct PostHandshakeCells {
+    map: HashMap<String, ClassSlots>,
+    count: usize,
+}
+
+#[derive(Default)]
+struct ClassSlots {
+    /// Inline buckets for the three ALPN classes returned by [`alpn_class`] (`0`, `1`, `2`).
+    inline: [Option<Arc<PostHandshakeSlot>>; 3],
+    /// Fallback for any caller-supplied `class >= 3`.
+    extra: Vec<(u8, Arc<PostHandshakeSlot>)>,
+}
+
+impl ClassSlots {
+    fn get(&self, class: u8) -> Option<&Arc<PostHandshakeSlot>> {
+        if let Some(slot) = self.inline.get(usize::from(class)) {
+            slot.as_ref()
+        } else {
+            self.extra.iter().find(|(c, _)| *c == class).map(|(_, s)| s)
+        }
+    }
+
+    fn get_or_insert_default(&mut self, class: u8) -> (Arc<PostHandshakeSlot>, bool) {
+        if let Some(entry) = self.inline.get_mut(usize::from(class)) {
+            if let Some(slot) = entry {
+                (Arc::clone(slot), false)
+            } else {
+                let slot = Arc::new(PostHandshakeSlot::default());
+                *entry = Some(Arc::clone(&slot));
+                (slot, true)
+            }
+        } else if let Some((_, slot)) = self.extra.iter().find(|(c, _)| *c == class) {
+            (Arc::clone(slot), false)
+        } else {
+            let slot = Arc::new(PostHandshakeSlot::default());
+            self.extra.push((class, Arc::clone(&slot)));
+            (slot, true)
+        }
+    }
 }
 
 #[derive(Default)]
 struct PostHandshakeSlot {
-    ready: std::sync::RwLock<Option<Vec<usize>>>,
+    ready: OnceLock<Arc<[usize]>>,
     state: tokio::sync::Mutex<ProbeState>,
 }
 
@@ -193,7 +234,7 @@ struct PostHandshakeSlot {
 enum ProbeState {
     #[default]
     Unprobed,
-    Ready(Vec<usize>),
+    Ready(Arc<[usize]>),
     Failed {
         retry_at: Instant,
     },
@@ -202,12 +243,37 @@ enum ProbeState {
 const MAX_POST_HANDSHAKE_ENTRIES: usize = 1024;
 const PROBE_FAILURE_RETRY: Duration = Duration::from_secs(60);
 
+fn empty_lengths() -> Arc<[usize]> {
+    static EMPTY: OnceLock<Arc<[usize]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::<[usize]>::from(&[][..])))
+}
+
+/// Runs `f` with an ASCII-lowercased view of `name`, using a 256-byte stack
+/// buffer (zero heap allocation) for all standard DNS names.
+fn with_ascii_lowercase<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(name);
+    }
+    if name.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &b) in buf[..name.len()].iter_mut().zip(name.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let lower =
+            std::str::from_utf8(&buf[..name.len()]).expect("ASCII lowercasing preserves UTF-8");
+        f(lower)
+    } else {
+        let owned = name.to_ascii_lowercase();
+        f(&owned)
+    }
+}
+
 impl PostHandshake {
     /// Waits for the probe of this key, starting it if nobody has yet.
     ///
     /// `probe` returns `Some(lengths)` on a completed probe (cached permanently)
     /// or `None` on a transient error/timeout (retried after `PROBE_FAILURE_RETRY`).
-    pub async fn lengths<F>(&self, name: &str, class: u8, probe: impl FnOnce() -> F) -> Vec<usize>
+    pub async fn lengths<F>(&self, name: &str, class: u8, probe: impl FnOnce() -> F) -> Arc<[usize]>
     where
         F: Future<Output = Option<Vec<usize>>>,
     {
@@ -215,47 +281,70 @@ impl PostHandshake {
             return cached;
         }
         let slot = self.slot(name, class);
+        if let Some(ready) = slot.ready.get() {
+            return Arc::clone(ready);
+        }
         let mut guard = slot.state.lock().await;
         match &*guard {
-            ProbeState::Ready(lengths) => return lengths.clone(),
+            ProbeState::Ready(lengths) => return Arc::clone(lengths),
             ProbeState::Failed { retry_at } if Instant::now() < *retry_at => {
-                return Vec::new();
+                return empty_lengths();
             }
             ProbeState::Unprobed | ProbeState::Failed { .. } => {}
         }
         match Box::pin(probe()).await {
             Some(lengths) => {
-                *slot.ready.write().unwrap_or_else(|e| e.into_inner()) = Some(lengths.clone());
-                *guard = ProbeState::Ready(lengths.clone());
-                lengths
+                let shared: Arc<[usize]> = Arc::from(lengths);
+                let _ = slot.ready.set(Arc::clone(&shared));
+                *guard = ProbeState::Ready(Arc::clone(&shared));
+                shared
             }
             None => {
                 *guard = ProbeState::Failed {
                     retry_at: Instant::now() + PROBE_FAILURE_RETRY,
                 };
-                Vec::new()
+                empty_lengths()
             }
         }
     }
 
-    fn cached(&self, name: &str, class: u8) -> Option<Vec<usize>> {
-        let cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (name.to_ascii_lowercase(), class);
-        let slot = cells.get(&key)?;
-        slot.ready.read().unwrap_or_else(|e| e.into_inner()).clone()
+    fn cached(&self, name: &str, class: u8) -> Option<Arc<[usize]>> {
+        with_ascii_lowercase(name, |lower| {
+            let cells = self.cells.read().unwrap_or_else(|e| e.into_inner());
+            let slot = cells.map.get(lower)?.get(class)?;
+            slot.ready.get().map(Arc::clone)
+        })
     }
 
     fn slot(&self, name: &str, class: u8) -> Arc<PostHandshakeSlot> {
-        let key = (name.to_ascii_lowercase(), class);
-        let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = cells.get(&key) {
-            slot.clone()
-        } else {
-            if cells.len() >= MAX_POST_HANDSHAKE_ENTRIES {
-                cells.clear();
+        with_ascii_lowercase(name, |lower| {
+            {
+                let cells = self.cells.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = cells.map.get(lower).and_then(|b| b.get(class)) {
+                    return Arc::clone(slot);
+                }
             }
-            cells.entry(key).or_default().clone()
-        }
+            let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = cells.map.get(lower).and_then(|b| b.get(class)) {
+                return Arc::clone(slot);
+            }
+            if cells.count >= MAX_POST_HANDSHAKE_ENTRIES {
+                cells.map.clear();
+                cells.count = 0;
+            }
+            let (slot, inserted) = if let Some(buckets) = cells.map.get_mut(lower) {
+                buckets.get_or_insert_default(class)
+            } else {
+                let mut buckets = ClassSlots::default();
+                let res = buckets.get_or_insert_default(class);
+                cells.map.insert(lower.to_owned(), buckets);
+                res
+            };
+            if inserted {
+                cells.count += 1;
+            }
+            slot
+        })
     }
 }
 
@@ -265,12 +354,15 @@ pub const PROBE_QUIET: Duration = Duration::from_secs(5);
 
 /// Collects application-data record lengths until the target goes quiet.
 pub async fn read_record_lengths(target: &mut (impl AsyncRead + Unpin + ?Sized)) -> Vec<usize> {
+    const MAX_POST_DATA: usize = 4 * MAX_FLIGHT;
     let mut data = Vec::new();
-    let mut buffer = [0; 4096];
     let deadline = tokio::time::Instant::now() + PROBE_QUIET;
-    while data.len() < 4 * MAX_FLIGHT {
-        match tokio::time::timeout_at(deadline, target.read(&mut buffer)).await {
-            Ok(Ok(size)) if size != 0 => data.extend_from_slice(&buffer[..size]),
+    // Read straight into `data` so the future does not hold a 4 KiB stack
+    // buffer across `.await`.
+    while data.len() < MAX_POST_DATA {
+        data.reserve((MAX_POST_DATA - data.len()).min(4096));
+        match tokio::time::timeout_at(deadline, target.read_buf(&mut data)).await {
+            Ok(Ok(size)) if size != 0 => {}
             _ => break,
         }
     }
@@ -379,16 +471,16 @@ mod tests {
     async fn a_probe_runs_once_per_key() {
         let cache = PostHandshake::default();
         assert_eq!(
-            cache.lengths("a.test", 2, || async { Some(vec![1]) }).await,
-            [1]
+            &*cache.lengths("a.test", 2, || async { Some(vec![1]) }).await,
+            &[1][..]
         );
         assert_eq!(
-            cache.lengths("A.test", 2, || async { Some(vec![2]) }).await,
-            [1]
+            &*cache.lengths("A.test", 2, || async { Some(vec![2]) }).await,
+            &[1][..]
         );
         assert_eq!(
-            cache.lengths("a.test", 0, || async { Some(vec![3]) }).await,
-            [3]
+            &*cache.lengths("a.test", 0, || async { Some(vec![3]) }).await,
+            &[3][..]
         );
         // A cached key does not even build its probe.
         let built = std::cell::Cell::new(false);
@@ -396,7 +488,7 @@ mod tests {
             built.set(true);
             async { Some(vec![4]) }
         };
-        assert_eq!(cache.lengths("a.test", 2, probe).await, [1]);
+        assert_eq!(&*cache.lengths("a.test", 2, probe).await, &[1][..]);
         assert!(!built.get());
         assert_eq!(alpn_class(Some(b"h2")), 2);
         assert_eq!(alpn_class(Some(b"http/1.1")), 1);

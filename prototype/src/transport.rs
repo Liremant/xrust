@@ -2,13 +2,17 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU64, AtomicUsize,
+    Ordering::{Relaxed, Release},
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use h2::client::SendRequest;
-use http::Request;
+use http::header::{CONTENT_TYPE, HeaderValue, TE, USER_AGENT as HTTP_USER_AGENT};
+use http::{Method, Request, Uri};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, OnceCell, watch};
@@ -176,6 +180,9 @@ impl Drop for Lease {
 }
 
 fn pick(count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
     let top = u32::try_from(count - 1).unwrap_or(u32::MAX);
     xhttp_config::Range { from: 0, to: top }.random()
 }
@@ -518,8 +525,8 @@ where
         request.headers_mut().insert(header_name, header_val);
     }
     let config = WebSocketConfig::default()
-        .read_buffer_size(8 * 1024)
-        .write_buffer_size(0)
+        .read_buffer_size(64 * 1024)
+        .write_buffer_size(16 * 1024)
         .max_write_buffer_size(256 * 1024)
         .max_message_size(Some(2 * 1024 * 1024))
         .max_frame_size(Some(2 * 1024 * 1024));
@@ -540,7 +547,7 @@ pub(crate) async fn connect_h2_with_budget<S>(
     io: S,
     keep_alive: Option<Duration>,
     budget: Arc<bdp::WindowBudget>,
-) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>, Arc<AtomicBool>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -588,9 +595,10 @@ where
     builder
         .initial_window_size(base)
         .initial_connection_window_size(H2_CONNECTION_WINDOW.max(base))
+        .max_frame_size(64 * 1024)
         .max_send_buffer_size(grpc::SEND_BUFFER)
         .enable_push(false);
-    connect_adaptive(
+    let (sender, received, _) = connect_adaptive(
         io,
         builder,
         base,
@@ -599,7 +607,8 @@ where
         adaptive,
         budget,
     )
-    .await
+    .await?;
+    Ok((sender, received))
 }
 
 /// A client connection whose per-stream receive window starts at `base` and
@@ -612,18 +621,27 @@ async fn connect_adaptive<S>(
     keepalive: Option<bdp::Keepalive>,
     adaptive: bool,
     budget: Arc<bdp::WindowBudget>,
-) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>, Arc<AtomicBool>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
     let received = Arc::new(bdp::Received::with_budget(budget));
+    let alive = Arc::new(AtomicBool::new(true));
     // Streams take up a new window as they read (`bdp::StreamWindow`); the receiver
     // only keeps the estimator running.
     let (grown, window) = watch::channel(base);
     let ping_pong = connection.ping_pong();
     let measured = received.clone();
+    let alive_driver = alive.clone();
     tokio::spawn(async move {
+        struct AliveGuard(Arc<AtomicBool>);
+        impl Drop for AliveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Release);
+            }
+        }
+        let _alive_guard = AliveGuard(alive_driver);
         let _window = window;
         let estimate = async {
             match ping_pong {
@@ -654,7 +672,58 @@ where
             }
         }
     });
-    Ok((sender, received))
+    Ok((sender, received, alive))
+}
+
+fn cached_grpc_uri(scheme: &str, authority: &str, path: &str) -> Result<Uri> {
+    use std::cell::RefCell;
+    thread_local! {
+        static URI_CACHE: RefCell<Option<(String, String, String, Uri)>> = const { RefCell::new(None) };
+    }
+    if let Some(uri) = URI_CACHE.with(|cache| {
+        let guard = cache.borrow();
+        guard
+            .as_ref()
+            .filter(|(s, a, p, _)| s == scheme && a == authority && p == path)
+            .map(|(_, _, _, uri)| uri.clone())
+    }) {
+        return Ok(uri);
+    }
+    let formatted = grpc::format_authority(authority);
+    let uri: Uri = format!("{scheme}://{formatted}{path}").parse()?;
+    URI_CACHE.with(|cache| {
+        *cache.borrow_mut() = Some((
+            scheme.to_owned(),
+            authority.to_owned(),
+            path.to_owned(),
+            uri.clone(),
+        ));
+    });
+    Ok(uri)
+}
+
+fn cached_grpc_user_agent(user_agent: &str) -> Result<HeaderValue> {
+    if user_agent == "grpc-go/1.76.0" {
+        return Ok(HeaderValue::from_static("grpc-go/1.76.0"));
+    }
+    use std::cell::RefCell;
+    thread_local! {
+        static UA_CACHE: RefCell<Option<(String, HeaderValue)>> = const { RefCell::new(None) };
+    }
+    if let Some(val) = UA_CACHE.with(|cache| {
+        let guard = cache.borrow();
+        guard
+            .as_ref()
+            .filter(|(s, _)| s == user_agent)
+            .map(|(_, v)| v.clone())
+    }) {
+        return Ok(val);
+    }
+    let val = HeaderValue::from_str(user_agent)?;
+    UA_CACHE.with(|cache| {
+        *cache.borrow_mut() = Some((user_agent.to_owned(), val.clone()));
+    });
+    Ok(val)
 }
 
 /// Opens a gRPC `Tun` or `TunMulti` call directly over the HTTP/2 stream.
@@ -667,12 +736,13 @@ pub async fn grpc_tunnel(
     user_agent: &str,
     multi: bool,
 ) -> Result<grpc::Stream> {
-    let authority = grpc::format_authority(authority);
-    let request = Request::post(format!("{scheme}://{authority}{path}"))
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .header("user-agent", user_agent)
-        .body(())?;
+    let uri = cached_grpc_uri(scheme, authority, path)?;
+    let ua = cached_grpc_user_agent(user_agent)?;
+    let mut request = Request::builder().method(Method::POST).uri(uri).body(())?;
+    let headers = request.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+    headers.insert(TE, HeaderValue::from_static("trailers"));
+    headers.insert(HTTP_USER_AGENT, ua);
     let mut sender = sender.ready().await?;
     let (response, send) = sender.send_request(request, false)?;
     Ok(grpc::Stream::client(response, send, arrived, multi))
@@ -684,6 +754,7 @@ pub fn xhttp_builder() -> h2::client::Builder {
         .initial_window_size(XHTTP_WINDOW)
         .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .initial_max_send_streams(xhttp_link::H2_INITIAL_STREAMS)
+        .max_frame_size(64 * 1024)
         .enable_push(false);
     builder
 }
