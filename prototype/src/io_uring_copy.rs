@@ -557,6 +557,11 @@ mod imp {
 
     /// Minimal, zero-dependency Linux `io_uring` instance with optional fixed
     /// buffer registration.
+    ///
+    /// **Drop order invariant**: `Drop::drop` runs `IORING_UNREGISTER_BUFFERS`
+    /// while `fd` and `buffers` are still alive, then fields drop in
+    /// declaration order (`fd` closed -> mmap regions unmapped -> `buffers`
+    /// freed), ensuring the kernel never accesses freed user memory.
     struct Ring {
         fd: OwnedFd,
         sq_ring: MmapRegion,
@@ -564,9 +569,11 @@ mod imp {
         sqes: MmapRegion,
         sq_off: IoSqringOffsets,
         cq_off: IoCqringOffsets,
+        sq_entries: u32,
         sqpoll: bool,
-        buffers: Vec<Vec<u8>>,
+        buffers: Vec<Box<[u8]>>,
         registered: bool,
+        tainted: bool,
         next_user_data: u64,
     }
 
@@ -615,8 +622,9 @@ mod imp {
             let sqes = MmapRegion::map(fd.as_raw_fd(), sqes_len, IORING_OFF_SQES)?;
 
             let buf_count = cfg.registered_buffers.max(1);
-            let mut buffers: Vec<Vec<u8>> =
-                (0..buf_count).map(|_| vec![0u8; cfg.buf_size]).collect();
+            let mut buffers: Vec<Box<[u8]>> = (0..buf_count)
+                .map(|_| vec![0u8; cfg.buf_size].into_boxed_slice())
+                .collect();
             let mut registered = false;
             if cfg.registered_buffers > 0 {
                 let iovecs: Vec<libc::iovec> = buffers
@@ -645,9 +653,11 @@ mod imp {
                 sqes,
                 sq_off: params.sq_off,
                 cq_off: params.cq_off,
+                sq_entries: params.sq_entries,
                 sqpoll,
                 buffers,
                 registered,
+                tainted: false,
                 next_user_data: 1,
             })
         }
@@ -663,13 +673,23 @@ mod imp {
         }
 
         fn submit_and_wait(&mut self, sqe: IoUringSqe) -> io::Result<i32> {
+            if self.tainted {
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
             unsafe {
+                let sq_head =
+                    &*(self.sq_ring.ptr.add(self.sq_off.head as usize) as *const AtomicU32);
                 let sq_tail =
                     &*(self.sq_ring.ptr.add(self.sq_off.tail as usize) as *const AtomicU32);
                 let sq_mask = *(self.sq_ring.ptr.add(self.sq_off.ring_mask as usize) as *const u32);
                 let sq_array = self.sq_ring.ptr.add(self.sq_off.array as usize) as *mut u32;
 
+                let head = sq_head.load(Ordering::Acquire);
                 let tail = sq_tail.load(Ordering::Relaxed);
+                if tail.wrapping_sub(head) >= self.sq_entries {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+
                 let index = tail & sq_mask;
                 let sqe_slot = (self.sqes.ptr as *mut IoUringSqe).add(index as usize);
                 ptr::write(sqe_slot, sqe);
@@ -687,7 +707,11 @@ mod imp {
                         to_submit = 0;
                     }
                 }
-                sys_io_uring_enter(self.fd.as_raw_fd(), to_submit, 1, enter_flags)?;
+                if let Err(err) = sys_io_uring_enter(self.fd.as_raw_fd(), to_submit, 1, enter_flags)
+                {
+                    self.tainted = true;
+                    return Err(err);
+                }
 
                 let cq_base = self.cq_base();
                 let cq_head = &*(cq_base.add(self.cq_off.head as usize) as *const AtomicU32);
@@ -695,40 +719,54 @@ mod imp {
                 let cq_mask = *(cq_base.add(self.cq_off.ring_mask as usize) as *const u32);
                 let cqes = cq_base.add(self.cq_off.cqes as usize) as *const IoUringCqe;
 
-                let head = cq_head.load(Ordering::Relaxed);
-                if head == cq_tail.load(Ordering::Acquire) {
-                    return Err(ErrorKind::WouldBlock.into());
+                let c_head = cq_head.load(Ordering::Relaxed);
+                if c_head == cq_tail.load(Ordering::Acquire) {
+                    self.tainted = true;
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
                 }
-                let cqe = ptr::read(cqes.add((head & cq_mask) as usize));
-                cq_head.store(head.wrapping_add(1), Ordering::Release);
+                let cqe = ptr::read(cqes.add((c_head & cq_mask) as usize));
+                cq_head.store(c_head.wrapping_add(1), Ordering::Release);
+                if cqe.user_data != sqe.user_data {
+                    self.tainted = true;
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
                 Ok(cqe.res)
             }
         }
 
         fn read_once(&mut self, fd: RawFd, buf_idx: usize, max_len: usize) -> io::Result<usize> {
             let buf = &mut self.buffers[buf_idx];
-            let len = max_len.min(buf.len()) as u32;
-            let user_data = self.next_user_data;
-            self.next_user_data = self.next_user_data.wrapping_add(1);
-            let sqe = IoUringSqe {
-                opcode: if self.registered {
-                    IORING_OP_READ_FIXED
-                } else {
-                    IORING_OP_READ
-                },
-                fd,
-                off: u64::MAX, // current stream offset (-1)
-                addr: buf.as_mut_ptr() as u64,
-                len,
-                user_data,
-                buf_index: if self.registered { buf_idx as u16 } else { 0 },
-                ..Default::default()
-            };
-            let res = self.submit_and_wait(sqe)?;
-            if res < 0 {
-                return Err(io::Error::from_raw_os_error(-res));
+            let len = max_len.min(buf.len());
+            if len == 0 {
+                return Ok(0);
             }
-            Ok(res as usize)
+            loop {
+                let user_data = self.next_user_data;
+                self.next_user_data = self.next_user_data.wrapping_add(1);
+                let sqe = IoUringSqe {
+                    opcode: if self.registered {
+                        IORING_OP_READ_FIXED
+                    } else {
+                        IORING_OP_READ
+                    },
+                    fd,
+                    off: u64::MAX, // current stream offset (-1)
+                    addr: buf.as_mut_ptr() as u64,
+                    len: len as u32,
+                    user_data,
+                    buf_index: if self.registered { buf_idx as u16 } else { 0 },
+                    ..Default::default()
+                };
+                let res = self.submit_and_wait(sqe)?;
+                if res < 0 {
+                    let err = io::Error::from_raw_os_error(-res);
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(res as usize);
+            }
         }
 
         fn write_once(
@@ -739,27 +777,37 @@ mod imp {
             len: usize,
         ) -> io::Result<usize> {
             let buf = &self.buffers[buf_idx];
-            let user_data = self.next_user_data;
-            self.next_user_data = self.next_user_data.wrapping_add(1);
-            let sqe = IoUringSqe {
-                opcode: if self.registered {
-                    IORING_OP_WRITE_FIXED
-                } else {
-                    IORING_OP_WRITE
-                },
-                fd,
-                off: u64::MAX,
-                addr: unsafe { buf.as_ptr().add(offset) } as u64,
-                len: len as u32,
-                user_data,
-                buf_index: if self.registered { buf_idx as u16 } else { 0 },
-                ..Default::default()
-            };
-            let res = self.submit_and_wait(sqe)?;
-            if res < 0 {
-                return Err(io::Error::from_raw_os_error(-res));
+            let clamped = len.min(buf.len().saturating_sub(offset));
+            if clamped == 0 {
+                return Ok(0);
             }
-            Ok(res as usize)
+            loop {
+                let user_data = self.next_user_data;
+                self.next_user_data = self.next_user_data.wrapping_add(1);
+                let sqe = IoUringSqe {
+                    opcode: if self.registered {
+                        IORING_OP_WRITE_FIXED
+                    } else {
+                        IORING_OP_WRITE
+                    },
+                    fd,
+                    off: u64::MAX,
+                    addr: unsafe { buf.as_ptr().add(offset) } as u64,
+                    len: clamped as u32,
+                    user_data,
+                    buf_index: if self.registered { buf_idx as u16 } else { 0 },
+                    ..Default::default()
+                };
+                let res = self.submit_and_wait(sqe)?;
+                if res < 0 {
+                    let err = io::Error::from_raw_os_error(-res);
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(res as usize);
+            }
         }
     }
 
@@ -1167,6 +1215,30 @@ mod tests {
         c_task.await.unwrap()?;
         o_task.await.unwrap()?;
         assert_ne!(backend, Backend::IoUring);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_is_cancellation_safe_when_dropped_mid_flight() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let (_client, (mut relay_a, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+        let (mut relay_b, (_origin, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+
+        let cfg = IoUringConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let handle = tokio::spawn(async move {
+            copy_tcp_with_config(&mut relay_a, &mut relay_b, Duration::from_secs(30), &cfg).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle.abort();
+        let res = handle.await;
+        assert!(res.is_err() && res.unwrap_err().is_cancelled());
         Ok(())
     }
 }

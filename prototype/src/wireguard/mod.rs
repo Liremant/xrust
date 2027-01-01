@@ -1366,6 +1366,11 @@ fn bind_inbound_udp(
         sock.set_only_v6(!ipv4_wildcard && options.v6only)?;
     }
     crate::address::apply_udp_socket_options(&sock, options)?;
+    // Enable Linux UDP GSO when supported (keep GRO off for plain recv_from).
+    let _ = crate::udp_offload::configure_udp_socket(
+        &sock,
+        &crate::udp_offload::UdpOffloadConfig::gso_only(),
+    );
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     Ok(UdpSocket::from_std(sock.into())?)

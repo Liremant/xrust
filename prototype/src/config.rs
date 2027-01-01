@@ -972,6 +972,9 @@ pub(crate) struct InboundTlsSettings {
     pub(crate) reject_unknown_sni: bool,
     #[serde(default)]
     pub(crate) enable_session_resumption: bool,
+    /// Opt-in Linux Kernel TLS (kTLS) offload (safe default: `false`).
+    #[serde(default)]
+    pub(crate) ktls: bool,
     #[serde(default, rename = "useSystemCA")]
     pub(crate) _use_system_ca: bool,
     #[serde(default)]
@@ -1618,6 +1621,9 @@ pub struct SocketOptions {
     pub interface: String,
     #[serde(default)]
     pub tcp_mptcp: bool,
+    /// Opt-in Linux Kernel TLS (kTLS) offload (safe default: `false`).
+    #[serde(default)]
+    pub ktls: bool,
     #[serde(default)]
     pub custom_sockopt: Vec<CustomSockoptConfig>,
     #[serde(default, deserialize_with = "de_address_port_strategy")]
