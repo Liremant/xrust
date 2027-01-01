@@ -2168,7 +2168,13 @@ mod tests {
             let resolver = resolver.clone();
             async move {
                 resolver
-                    .lookup_with(name, true, true, |_, _| true, |_, _| true)
+                    .lookup_with(
+                        name,
+                        true,
+                        true,
+                        |_, _| Some(Default::default()),
+                        |_, _| Some(Default::default()),
+                    )
                     .await
                     .unwrap()
             }

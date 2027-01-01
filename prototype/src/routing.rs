@@ -1539,18 +1539,26 @@ impl Router {
         if !strategy.resolves() || !matches!(target.host, Host::Name(_)) {
             return self.resolve(target, false, false).await;
         }
+        let has_dns = self.policy.read().unwrap().dns.is_some();
         match self
             .resolve(target, true, strategy.ipv4_only())
             .await
             .and_then(|addresses| strategy.select(addresses))
         {
-            // "UseIP..." falls back to the plain lookup; "ForceIP..." fails.
-            Err(_) if !strategy.forces() => self.resolve(target, false, false).await,
+            // "UseIP..." falls back to the plain lookup only when no built-in DNS
+            // resolver is configured; otherwise falling back to `getaddrinfo` leaks
+            // queries outside the configured DNS servers.
+            Err(_) if !strategy.forces() && !has_dns => self.resolve(target, false, false).await,
             selected => selected,
         }
     }
 
-    fn direct_dns(&self, inbound: &str, address: SocketAddr, network: &str) -> bool {
+    fn direct_dns(
+        &self,
+        inbound: &str,
+        address: SocketAddr,
+        network: &str,
+    ) -> Option<crate::address::Options> {
         let policy = self.policy.read().unwrap();
         let query = Query {
             domain_lower: None,
@@ -1571,10 +1579,10 @@ impl Router {
             .match_direct(&query, Some(address.ip()))
             .and_then(|idx| policy.rules.get(idx));
         let tag = self.destination(&policy, rule);
-        matches!(
-            policy.outbounds.get(tag.as_ref()).map(Arc::as_ref),
-            Some(Egress::Direct(_))
-        )
+        match policy.outbounds.get(tag.as_ref()).map(Arc::as_ref) {
+            Some(Egress::Direct(direct)) => Some(direct.dial_options()),
+            _ => None,
+        }
     }
 
     /// The outbound a matched rule names; the default one without a rule, or
@@ -2457,7 +2465,7 @@ mod tests {
         let router = test_router(json!({}));
         router.apply_reload(prepare_fakedns(&router, Some(1)));
         let old = router.dns_resolver().unwrap();
-        let lookup = |name| old.lookup_with(name, true, true, |_, _| false, |_, _| false);
+        let lookup = |name| old.lookup_with(name, true, true, |_, _| None, |_, _| None);
         let first = lookup("first.example").await.unwrap()[0];
         let prepared = prepare_fakedns(&router, Some(2));
         let late = lookup("late.example").await.unwrap()[0];
@@ -3955,5 +3963,93 @@ mod tests {
         assert_eq!(policy.match_direct(&q_dom, None), Some(3));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn direct_dns_propagates_freedom_sockopt_and_send_through() {
+        let router = Router::new(
+            serde_json::from_value(serde_json::json!({
+                "rules": [
+                    {
+                        "type": "field",
+                        "inboundTag": ["dns-in"],
+                        "outboundTag": "dns-direct"
+                    }
+                ]
+            }))
+            .unwrap(),
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "tag": "default-direct",
+                    "protocol": "freedom"
+                }))
+                .unwrap(),
+                serde_json::from_value(serde_json::json!({
+                    "tag": "dns-direct",
+                    "protocol": "freedom",
+                    "sendThrough": "127.0.0.1",
+                    "streamSettings": {
+                        "sockopt": {
+                            "mark": 255
+                        }
+                    }
+                }))
+                .unwrap(),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+
+        let opts = router
+            .direct_dns("dns-in", SocketAddr::from(([1, 1, 1, 1], 443)), "tcp")
+            .expect("dns-in should route to freedom outbound");
+        assert_eq!(opts.mark, 255);
+        assert_eq!(opts.bind, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+
+    #[tokio::test]
+    async fn resolve_as_does_not_leak_to_system_dns_when_configured_dns_fails() {
+        // Bind a UDP socket and immediately drop it so queries to this port fail/timeout.
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = sock.local_addr().unwrap().port();
+        drop(sock);
+
+        let dns_cfg: crate::dns::Config = serde_json::from_value(serde_json::json!({
+            "servers": [
+                {
+                    "address": "127.0.0.1",
+                    "port": dead_port,
+                    "timeoutMs": 100
+                }
+            ]
+        }))
+        .unwrap();
+
+        let router = Router::new(
+            serde_json::from_value(serde_json::json!({})).unwrap(),
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "tag": "direct",
+                    "protocol": "freedom"
+                }))
+                .unwrap(),
+            ],
+            None,
+            Some(dns_cfg),
+        )
+        .unwrap();
+
+        let target = Target {
+            host: Host::Name("localhost".to_owned()),
+            port: 443,
+        };
+        let result = router
+            .resolve_as(&target, Strategy::parse("UseIP").unwrap())
+            .await;
+        assert!(
+            result.is_err(),
+            "UseIP must not fall back to system resolver when built-in DNS is configured"
+        );
     }
 }

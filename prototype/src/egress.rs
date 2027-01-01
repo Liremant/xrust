@@ -1252,9 +1252,14 @@ impl Direct {
         Ok(addresses)
     }
 
-    pub async fn connect(&self, addresses: &[SocketAddr]) -> Result<TcpStream> {
+    pub fn dial_options(&self) -> address::Options {
         let mut options = self.sockopt.connect_options();
         options.bind = self.send_through;
+        options
+    }
+
+    pub async fn connect(&self, addresses: &[SocketAddr]) -> Result<TcpStream> {
+        let options = self.dial_options();
         let filtered;
         let targets = if let Some(source) = self.send_through {
             filtered = addresses
