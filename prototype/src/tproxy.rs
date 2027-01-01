@@ -852,7 +852,7 @@ pub async fn recv_from_with_orig_dst(
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-            msg.msg_controllen = cmsg_buf.len();
+            msg.msg_controllen = cmsg_buf.len() as _;
 
             let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
             if n < 0 {
@@ -871,7 +871,7 @@ pub async fn recv_from_with_orig_dst(
                     let ty = (*cmsg).cmsg_type;
                     let data_ptr = libc::CMSG_DATA(cmsg);
                     let hdr_len = libc::CMSG_LEN(0) as usize;
-                    let total_len = (*cmsg).cmsg_len;
+                    let total_len = (*cmsg).cmsg_len as usize;
                     if total_len >= hdr_len {
                         let data_len = total_len - hdr_len;
                         let data = std::slice::from_raw_parts(data_ptr, data_len);

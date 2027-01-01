@@ -886,7 +886,7 @@ mod imp {
         crate::half_close::until_idle(
             async move {
                 tokio::try_join!(up, down)?;
-                Ok(())
+                Ok::<(), io::Error>(())
             },
             progress,
             idle,
