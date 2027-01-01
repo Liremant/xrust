@@ -43,6 +43,8 @@ pub fn print_help_for(topic: Option<&str>) {
                  {}\n\
                  \txrust [--lang <en|ru>] [run] [-c config.json ...] [-confdir dir] [-format json] [-test] [-dump]\n\
                  \txrust check [--strict [--json]] [-c config.json ...] [-confdir dir]\n\
+                 \txrust doctor [--config PATH] [--json] [--lang en|ru]\n\
+                 \txrust probe <host:port> [--sni NAME] [--timeout SEC] [--json] [--lang en|ru]\n\
                  \txrust version\n\
                  \txrust api <command> [arguments]\n\
                  \txrust tls <command> [arguments]\n\
@@ -73,6 +75,8 @@ pub fn print_help_for(topic: Option<&str>) {
         ),
         Some("base64") => println!("{}", base64_help()),
         Some("convert") => println!("{}", convert_help()),
+        Some("doctor") => println!("{}", crate::doctor::doctor_help()),
+        Some("probe") => println!("{}", crate::doctor::probe_help()),
         Some(other) => {
             println!("{}", crate::i18n::unknown_help_topic(other));
         }

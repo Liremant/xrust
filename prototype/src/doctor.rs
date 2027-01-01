@@ -1,0 +1,2365 @@
+//! CLI diagnostics (`xrust doctor`) and target prober (`xrust probe`).
+//!
+//! Output strictly follows Xray-core log severity style (`[Info]`, `[Warning]`,
+//! `[Error]`) in English by default (`--lang en`), with optional terse technical
+//! Russian (`--lang ru`) and machine-readable JSON (`--json`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+use crate::cli::strip_jsonc;
+use crate::cli_tls::{PingOutcome, load_cert_ders, run_single_ping};
+
+const CERT_EXPIRY_WARN_SECS: i64 = 14 * 24 * 3600;
+const REALITY_LATENCY_WARN_MS: u128 = 150;
+const DNS_LATENCY_WARN_MS: u128 = 500;
+const MIN_RMEM_WMEM_BYTES: u64 = 4 * 1024 * 1024;
+const MIN_SOMAXCONN: u64 = 1024;
+const FD_ERROR_THRESHOLD: u64 = 4096;
+const FD_WARN_THRESHOLD: u64 = 65536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Ru,
+}
+
+impl Lang {
+    fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "en" => Ok(Self::En),
+            "ru" => Ok(Self::Ru),
+            other => bail!("unsupported language '{other}' (expected 'en' or 'ru')"),
+        }
+    }
+
+    fn pick<'a>(self, en: &'a str, ru: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::Ru => ru,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl Severity {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Info => "[Info]",
+            Self::Warning => "[Warning]",
+            Self::Error => "[Error]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub severity: Severity,
+    pub category: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub errors: usize,
+    pub warnings: usize,
+    pub infos: usize,
+    pub findings: Vec<Finding>,
+}
+
+impl DoctorReport {
+    pub fn new() -> Self {
+        Self {
+            errors: 0,
+            warnings: 0,
+            infos: 0,
+            findings: Vec::new(),
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        severity: Severity,
+        category: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        match severity {
+            Severity::Error => self.errors += 1,
+            Severity::Warning => self.warnings += 1,
+            Severity::Info => self.infos += 1,
+        }
+        self.findings.push(Finding {
+            severity,
+            category: category.into(),
+            code: code.into(),
+            message: message.into(),
+        });
+    }
+
+    pub fn format_text(&self, lang: Lang) -> String {
+        let mut out = String::new();
+        for f in &self.findings {
+            let _ = writeln!(
+                &mut out,
+                "{} [doctor/{}] {}: {}",
+                f.severity.tag(),
+                f.category,
+                f.code,
+                f.message
+            );
+        }
+        let summary_label = lang.pick("summary", "итог");
+        let _ = writeln!(
+            &mut out,
+            "[Info] [doctor] {summary_label}: errors={} warnings={} info={}",
+            self.errors, self.warnings, self.infos
+        );
+        out
+    }
+
+    pub fn format_json(&self) -> Result<String> {
+        serde_json::to_string_pretty(self).context("failed to serialize doctor report")
+    }
+}
+
+impl Default for DoctorReport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorOptions {
+    pub config_path: Option<String>,
+    pub json: bool,
+    pub lang: Lang,
+    pub offline: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for DoctorOptions {
+    fn default() -> Self {
+        Self {
+            config_path: None,
+            json: false,
+            lang: Lang::En,
+            offline: false,
+            timeout_secs: 5,
+        }
+    }
+}
+
+pub fn doctor_help() -> &'static str {
+    "usage: xrust doctor [--config PATH] [--json] [--lang en|ru] [--offline] [--timeout SEC]\n\n\
+     Run configuration, system/OS, firewall, and web-server/fallback diagnostics."
+}
+
+pub fn probe_help() -> &'static str {
+    "usage: xrust probe <host[:port]> [--sni NAME] [--alpn h2,http/1.1] [--timeout SEC] [--json] [--lang en|ru]\n\n\
+     Probe a target host:port for DNS, TCP RTT, TLS 1.3, HTTP/2 ALPN, X25519MLKEM768, and REALITY suitability."
+}
+
+pub fn parse_doctor_args(args: &[String]) -> Result<DoctorOptions> {
+    let mut opts = DoctorOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" | "help" => {
+                println!("{}", doctor_help());
+                std::process::exit(0);
+            }
+            "-c" | "-config" | "--config" => {
+                i += 1;
+                let val = args.get(i).context("missing value for --config")?;
+                opts.config_path = Some(val.clone());
+            }
+            "--json" | "-json" => opts.json = true,
+            "--offline" | "--no-net" => opts.offline = true,
+            "--lang" | "-lang" => {
+                i += 1;
+                let val = args.get(i).context("missing value for --lang")?;
+                opts.lang = Lang::parse(val)?;
+            }
+            "--timeout" | "-timeout" => {
+                i += 1;
+                let val = args.get(i).context("missing value for --timeout")?;
+                opts.timeout_secs = val.parse().context("invalid --timeout value")?;
+            }
+            _ => {
+                if let Some(val) = arg
+                    .strip_prefix("--config=")
+                    .or_else(|| arg.strip_prefix("-config="))
+                    .or_else(|| arg.strip_prefix("-c="))
+                {
+                    opts.config_path = Some(val.to_owned());
+                } else if let Some(val) = arg
+                    .strip_prefix("--lang=")
+                    .or_else(|| arg.strip_prefix("-lang="))
+                {
+                    opts.lang = Lang::parse(val)?;
+                } else if let Some(val) = arg
+                    .strip_prefix("--timeout=")
+                    .or_else(|| arg.strip_prefix("-timeout="))
+                {
+                    opts.timeout_secs = val.parse().context("invalid --timeout value")?;
+                } else if arg.starts_with('-') {
+                    bail!("unsupported doctor argument: {arg}");
+                } else if opts.config_path.is_none() {
+                    opts.config_path = Some(arg.to_owned());
+                } else {
+                    bail!("unexpected doctor argument: {arg}");
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+pub async fn run_doctor(args: &[String]) -> Result<()> {
+    let opts = parse_doctor_args(args)?;
+    let report = execute_doctor(&opts).await;
+    if opts.json {
+        println!("{}", report.format_json()?);
+    } else {
+        print!("{}", report.format_text(opts.lang));
+    }
+    Ok(())
+}
+
+pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
+    let mut report = DoctorReport::new();
+    let io_timeout = Duration::from_secs(opts.timeout_secs.max(1));
+
+    let mut config_meta = ConfigMeta::default();
+
+    // 1. Config diagnostics
+    if let Some(path) = &opts.config_path {
+        check_config_file(path, opts, io_timeout, &mut config_meta, &mut report).await;
+    } else {
+        report.push(
+            Severity::Info,
+            "config",
+            "config.skipped",
+            opts.lang.pick(
+                "no --config path supplied; skipping config checks",
+                "путь --config не указан; проверки конфигурации пропущены",
+            ),
+        );
+    }
+
+    // 2. System / OS diagnostics
+    check_sysctl(config_meta.uses_tun_or_tproxy, opts.lang, &mut report);
+    check_fd_limits(opts.lang, &mut report);
+    check_ntp_sync(opts.lang, &mut report);
+    if !opts.offline {
+        check_dns_resolution(io_timeout, opts.lang, &mut report).await;
+    }
+
+    // 3. Firewall diagnostics
+    let fw_active = check_firewall(opts.lang, &mut report);
+    check_listening_exposure(&config_meta, fw_active, opts.lang, &mut report);
+
+    // 4. Web-server / reverse proxy diagnostics
+    check_web_servers(&config_meta, opts.lang, &mut report);
+
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Config diagnostics
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct ConfigMeta {
+    uses_tun_or_tproxy: bool,
+    inbound_ports: Vec<(String, u16, String)>, // (listen, port, protocol)
+    exposed_unauth_ports: Vec<(String, u16, String)>,
+    reality_targets: Vec<(String, String)>, // (tag, dest)
+    fallback_targets: Vec<(String, String)>, // (tag, dest)
+}
+
+async fn check_config_file(
+    path: &str,
+    opts: &DoctorOptions,
+    io_timeout: Duration,
+    meta: &mut ConfigMeta,
+    report: &mut DoctorReport,
+) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.read_failed",
+                format!(
+                    "{}: {path} ({e})",
+                    opts.lang.pick("failed to read config", "ошибка чтения конфигурации")
+                ),
+            );
+            return;
+        }
+    };
+    let stripped = strip_jsonc(&raw);
+    let root: Value = match serde_json::from_str(&stripped) {
+        Ok(v) => v,
+        Err(e) => {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.parse_failed",
+                format!(
+                    "{}: {path} ({e})",
+                    opts.lang.pick("invalid JSON syntax", "ошибка синтаксиса JSON")
+                ),
+            );
+            return;
+        }
+    };
+
+    report.push(
+        Severity::Info,
+        "config",
+        "config.loaded",
+        format!(
+            "{}: {path}",
+            opts.lang.pick("loaded config", "конфигурация загружена")
+        ),
+    );
+
+    analyze_config_value(&root, opts.lang, meta, report);
+
+    if !opts.offline {
+        for (tag, dest) in &meta.reality_targets {
+            probe_reality_target(tag, dest, io_timeout, opts.lang, report).await;
+        }
+        for (tag, dest) in &meta.fallback_targets {
+            check_fallback_target(tag, dest, io_timeout, opts.lang, report).await;
+        }
+    }
+}
+
+fn analyze_config_value(
+    root: &Value,
+    lang: Lang,
+    meta: &mut ConfigMeta,
+    report: &mut DoctorReport,
+) {
+    let mut bound_ports: BTreeMap<(String, u16, String), String> = BTreeMap::new();
+
+    if let Some(inbounds) = root.get("inbounds").and_then(Value::as_array) {
+        for (idx, inbound) in inbounds.iter().enumerate() {
+            let tag = inbound
+                .get("tag")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("inbound[{idx}]"));
+            let protocol = inbound
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let listen = inbound
+                .get("listen")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0.0")
+                .to_owned();
+
+            if protocol == "tun" {
+                meta.uses_tun_or_tproxy = true;
+            }
+            if let Some(tproxy) = inbound
+                .pointer("/streamSettings/sockopt/tproxy")
+                .and_then(Value::as_str)
+            {
+                if matches!(tproxy, "tproxy" | "redirect") {
+                    meta.uses_tun_or_tproxy = true;
+                }
+            }
+
+            // Port conflicts
+            if let Some(port_val) = inbound.get("port") {
+                for port in extract_ports(port_val) {
+                    meta.inbound_ports
+                        .push((listen.clone(), port, protocol.clone()));
+                    let proto_family = if matches!(
+                        protocol.as_str(),
+                        "hysteria" | "hysteria2" | "tuic" | "wireguard"
+                    ) {
+                        "udp"
+                    } else {
+                        "tcp"
+                    };
+                    let norm_listen = normalize_listen(&listen);
+                    let key = (norm_listen.clone(), port, proto_family.to_owned());
+                    if let Some(prev_tag) = bound_ports.insert(key, tag.clone()) {
+                        report.push(
+                            Severity::Error,
+                            "config",
+                            "config.port_conflict",
+                            format!(
+                                "{}: {norm_listen}:{port}/{proto_family} ({prev_tag}, {tag})",
+                                lang.pick("port conflict", "конфликт порта")
+                            ),
+                        );
+                    } else if norm_listen != "0.0.0.0" {
+                        let wild_key = ("0.0.0.0".to_owned(), port, proto_family.to_owned());
+                        if let Some(prev_tag) = bound_ports.get(&wild_key) {
+                            report.push(
+                                Severity::Error,
+                                "config",
+                                "config.port_conflict",
+                                format!(
+                                    "{}: {norm_listen}:{port}/{proto_family} overlaps wildcard ({prev_tag}, {tag})",
+                                    lang.pick("port conflict", "конфликт порта")
+                                ),
+                            );
+                        }
+                    }
+
+                    // Track exposed unauthenticated proxy/API ports
+                    if !is_loopback_addr(&listen)
+                        && matches!(protocol.as_str(), "socks" | "http" | "dokodemo-door")
+                    {
+                        let has_auth = inbound
+                            .pointer("/settings/accounts")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty())
+                            || inbound
+                                .pointer("/settings/auth")
+                                .and_then(Value::as_str)
+                                .is_some_and(|a| a == "password");
+                        if !has_auth && protocol != "dokodemo-door" {
+                            meta.exposed_unauth_ports
+                                .push((listen.clone(), port, protocol.clone()));
+                        }
+                    }
+                }
+            }
+
+            // Stream settings: TLS, REALITY, network
+            let stream = inbound.get("streamSettings");
+            let security = stream
+                .and_then(|s| s.get("security"))
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_ascii_lowercase();
+            let network = stream
+                .and_then(|s| s.get("network"))
+                .and_then(Value::as_str)
+                .unwrap_or("tcp")
+                .to_ascii_lowercase();
+
+            if security == "tls" {
+                if let Some(tls) = stream.and_then(|s| s.get("tlsSettings")) {
+                    check_tls_settings(&tag, tls, lang, report);
+                }
+            } else if security == "reality" {
+                if let Some(reality) = stream.and_then(|s| s.get("realitySettings")) {
+                    check_reality_settings(&tag, reality, lang, meta, report);
+                } else {
+                    report.push(
+                        Severity::Error,
+                        "config",
+                        "config.reality_missing_settings",
+                        format!(
+                            "{tag}: {}",
+                            lang.pick(
+                                "security=reality without realitySettings",
+                                "security=reality без секции realitySettings"
+                            )
+                        ),
+                    );
+                }
+            }
+
+            // VLESS Vision & sniffing checks
+            if protocol == "vless" {
+                let is_tcp_or_raw = matches!(network.as_str(), "tcp" | "raw");
+                if is_tcp_or_raw && matches!(security.as_str(), "reality" | "tls") {
+                    if let Some(clients) = inbound
+                        .pointer("/settings/clients")
+                        .and_then(Value::as_array)
+                    {
+                        let missing_vision = clients.iter().any(|c| {
+                            let flow = c.get("flow").and_then(Value::as_str).unwrap_or("");
+                            !flow.starts_with("xtls-rprx-vision")
+                        });
+                        if missing_vision {
+                            report.push(
+                                Severity::Warning,
+                                "config",
+                                "config.vless_missing_vision",
+                                format!(
+                                    "{tag}: {}",
+                                    lang.pick(
+                                        "VLESS over TCP/TLS/REALITY without xtls-rprx-vision flow",
+                                        "VLESS поверх TCP/TLS/REALITY без flow xtls-rprx-vision"
+                                    )
+                                ),
+                            );
+                        }
+                    }
+                }
+                let sniffing_enabled = inbound
+                    .pointer("/sniffing/enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !sniffing_enabled {
+                    report.push(
+                        Severity::Warning,
+                        "config",
+                        "config.vless_missing_sniffing",
+                        format!(
+                            "{tag}: {}",
+                            lang.pick(
+                                "sniffing disabled on VLESS inbound",
+                                "sniffing отключён на VLESS inbound"
+                            )
+                        ),
+                    );
+                }
+            }
+
+            // Shadowsocks weak cipher check
+            if protocol == "shadowsocks" {
+                if let Some(method) = inbound
+                    .pointer("/settings/method")
+                    .and_then(Value::as_str)
+                {
+                    check_ss_cipher(&tag, method, lang, report);
+                }
+                if let Some(clients) = inbound
+                    .pointer("/settings/clients")
+                    .and_then(Value::as_array)
+                {
+                    for c in clients {
+                        if let Some(method) = c.get("method").and_then(Value::as_str) {
+                            check_ss_cipher(&tag, method, lang, report);
+                        }
+                    }
+                }
+            }
+
+            // Fallbacks
+            if let Some(fallbacks) = inbound
+                .pointer("/settings/fallbacks")
+                .and_then(Value::as_array)
+            {
+                for fb in fallbacks {
+                    if let Some(dest) = fb.get("dest") {
+                        let dest_str = match dest {
+                            Value::String(s) => s.clone(),
+                            Value::Number(n) => format!("127.0.0.1:{n}"),
+                            _ => continue,
+                        };
+                        if !dest_str.is_empty() {
+                            meta.fallback_targets.push((tag.clone(), dest_str));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Outbounds weak cipher check
+    if let Some(outbounds) = root.get("outbounds").and_then(Value::as_array) {
+        for (idx, outbound) in outbounds.iter().enumerate() {
+            let tag = outbound
+                .get("tag")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("outbound[{idx}]"));
+            let protocol = outbound
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if protocol == "shadowsocks" {
+                if let Some(servers) = outbound
+                    .pointer("/settings/servers")
+                    .and_then(Value::as_array)
+                {
+                    for s in servers {
+                        if let Some(method) = s.get("method").and_then(Value::as_str) {
+                            check_ss_cipher(&tag, method, lang, report);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Clash API exposure check
+    check_clash_api(root, &bound_ports, lang, report);
+
+    // Policy timeouts check
+    check_policy_timeouts(root, lang, report);
+}
+
+fn extract_ports(v: &Value) -> Vec<u16> {
+    match v {
+        Value::Number(n) => n.as_u64().and_then(|p| u16::try_from(p).ok()).into_iter().collect(),
+        Value::String(s) => {
+            let mut ports = Vec::new();
+            for part in s.split(',') {
+                let part = part.trim();
+                if let Some((a, b)) = part.split_once('-') {
+                    if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                        for p in start..=end.min(start.saturating_add(64)) {
+                            ports.push(p);
+                        }
+                    }
+                } else if let Ok(p) = part.parse::<u16>() {
+                    ports.push(p);
+                }
+            }
+            ports
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn normalize_listen(listen: &str) -> String {
+    match listen.trim() {
+        "" | "0.0.0.0" | "::" | "[::]" => "0.0.0.0".to_owned(),
+        other => other.trim_matches(['[', ']']).to_owned(),
+    }
+}
+
+pub(crate) fn is_loopback_addr(addr: &str) -> bool {
+    let host = addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(addr)
+        .trim()
+        .trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn check_tls_settings(tag: &str, tls: &Value, lang: Lang, report: &mut DoctorReport) {
+    if let Some(min_ver) = tls.get("minVersion").and_then(Value::as_str) {
+        if matches!(min_ver, "1.0" | "1.1" | "TLS1.0" | "TLS1.1") {
+            report.push(
+                Severity::Warning,
+                "config",
+                "config.tls_weak_min_version",
+                format!(
+                    "{tag}: {} ({min_ver})",
+                    lang.pick("weak TLS minVersion", "слабая минимальная версия TLS")
+                ),
+            );
+        }
+    }
+    if let Some(ciphers) = tls.get("cipherSuites").and_then(Value::as_str) {
+        let upper = ciphers.to_ascii_uppercase();
+        for weak in ["RC4", "3DES", "DES", "NULL", "EXPORT", "MD5", "SHA1", "_CBC_"] {
+            if upper.contains(weak) {
+                report.push(
+                    Severity::Warning,
+                    "config",
+                    "config.tls_weak_cipher",
+                    format!(
+                        "{tag}: {} ({weak})",
+                        lang.pick("weak TLS cipher suite", "слабый шифр TLS")
+                    ),
+                );
+                break;
+            }
+        }
+    }
+    if let Some(certs) = tls.get("certificates").and_then(Value::as_array) {
+        for cert in certs {
+            if let Some(key_file) = cert.get("keyFile").and_then(Value::as_str) {
+                if !key_file.is_empty() && !Path::new(key_file).exists() {
+                    report.push(
+                        Severity::Error,
+                        "config",
+                        "config.tls_key_missing",
+                        format!(
+                            "{tag}: {} ({key_file})",
+                            lang.pick("TLS keyFile not found", "файл ключа TLS не найден")
+                        ),
+                    );
+                }
+            }
+            if let Some(cert_file) = cert.get("certificateFile").and_then(Value::as_str) {
+                if !cert_file.is_empty() {
+                    check_cert_file(tag, cert_file, lang, report);
+                }
+            }
+        }
+    }
+}
+
+fn check_cert_file(tag: &str, cert_file: &str, lang: Lang, report: &mut DoctorReport) {
+    let raw = match std::fs::read(cert_file) {
+        Ok(b) => b,
+        Err(e) => {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.tls_cert_missing",
+                format!(
+                    "{tag}: {} ({cert_file}: {e})",
+                    lang.pick("TLS certificateFile unreadable", "не удалось прочитать сертификат TLS")
+                ),
+            );
+            return;
+        }
+    };
+    let ders = match load_cert_ders(&raw) {
+        Ok(d) => d,
+        Err(e) => {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.tls_cert_invalid",
+                format!(
+                    "{tag}: {} ({cert_file}: {e})",
+                    lang.pick("invalid TLS certificate", "некорректный сертификат TLS")
+                ),
+            );
+            return;
+        }
+    };
+    if let Some(leaf_der) = ders.first() {
+        check_cert_der_validity(tag, cert_file, leaf_der, lang, report);
+    }
+}
+
+fn check_cert_der_validity(
+    tag: &str,
+    label: &str,
+    der: &[u8],
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    let Ok((_, cert)) = X509Certificate::from_der(der) else {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.tls_cert_invalid",
+            format!(
+                "{tag}: {} ({label})",
+                lang.pick("failed to parse X.509 certificate", "ошибка разбора сертификата X.509")
+            ),
+        );
+        return;
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let not_after = cert.validity().not_after.timestamp();
+    let not_before = cert.validity().not_before.timestamp();
+    if now > not_after {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.tls_cert_expired",
+            format!(
+                "{tag}: {} ({label}, notAfter={})",
+                lang.pick("TLS certificate expired", "срок действия сертификата TLS истёк"),
+                cert.validity().not_after
+            ),
+        );
+    } else if now < not_before {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.tls_cert_not_yet_valid",
+            format!(
+                "{tag}: {} ({label}, notBefore={})",
+                lang.pick(
+                    "TLS certificate not yet valid",
+                    "сертификат TLS ещё не вступил в силу"
+                ),
+                cert.validity().not_before
+            ),
+        );
+    } else if not_after - now < CERT_EXPIRY_WARN_SECS {
+        let days = (not_after - now) / 86400;
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.tls_cert_expiring",
+            format!(
+                "{tag}: {} ({label}, remaining={}d)",
+                lang.pick(
+                    "TLS certificate expiring soon",
+                    "срок действия сертификата TLS скоро истекает"
+                ),
+                days
+            ),
+        );
+    }
+}
+
+fn check_reality_settings(
+    tag: &str,
+    reality: &Value,
+    lang: Lang,
+    meta: &mut ConfigMeta,
+    report: &mut DoctorReport,
+) {
+    let priv_key = reality
+        .get("privateKey")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if priv_key.is_empty() {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.reality_missing_private_key",
+            format!(
+                "{tag}: {}",
+                lang.pick("REALITY privateKey is empty", "REALITY privateKey не задан")
+            ),
+        );
+    }
+    let short_ids = reality.get("shortIds").and_then(Value::as_array);
+    if short_ids.is_none_or(|a| a.is_empty()) {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.reality_empty_short_ids",
+            format!(
+                "{tag}: {}",
+                lang.pick("REALITY shortIds is empty", "REALITY shortIds пуст")
+            ),
+        );
+    }
+    if let Some(max_diff) = reality.get("maxTimeDiff").and_then(Value::as_u64) {
+        if max_diff > 120_000 {
+            report.push(
+                Severity::Warning,
+                "config",
+                "config.reality_max_time_diff",
+                format!(
+                    "{tag}: {} ({max_diff}ms > 120000ms)",
+                    lang.pick(
+                        "REALITY maxTimeDiff is unusually large",
+                        "REALITY maxTimeDiff превышает рекомендуемое значение"
+                    )
+                ),
+            );
+        }
+    }
+    let dest = reality
+        .get("dest")
+        .or_else(|| reality.get("target"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if dest.is_empty() {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.reality_missing_dest",
+            format!(
+                "{tag}: {}",
+                lang.pick("REALITY dest/target is empty", "REALITY dest/target не задан")
+            ),
+        );
+    } else {
+        meta.reality_targets.push((tag.to_owned(), dest.to_owned()));
+    }
+}
+
+fn check_ss_cipher(tag: &str, method: &str, lang: Lang, report: &mut DoctorReport) {
+    let m = method.to_ascii_lowercase();
+    if m == "none" || m == "plain" {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.ss_cipher_none",
+            format!(
+                "{tag}: {} ({method})",
+                lang.pick("unencrypted Shadowsocks cipher", "нешифрованный метод Shadowsocks")
+            ),
+        );
+    } else if matches!(
+        m.as_str(),
+        "rc4-md5"
+            | "aes-128-cfb"
+            | "aes-192-cfb"
+            | "aes-256-cfb"
+            | "aes-128-ctr"
+            | "aes-192-ctr"
+            | "aes-256-ctr"
+            | "chacha20"
+            | "chacha20-ietf"
+            | "bf-cfb"
+            | "des-cfb"
+            | "camellia-128-cfb"
+            | "camellia-256-cfb"
+    ) {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.ss_weak_cipher",
+            format!(
+                "{tag}: {} ({method})",
+                lang.pick(
+                    "legacy/non-AEAD Shadowsocks cipher",
+                    "устаревший не-AEAD шифр Shadowsocks"
+                )
+            ),
+        );
+    }
+}
+
+fn check_clash_api(
+    root: &Value,
+    bound_ports: &BTreeMap<(String, u16, String), String>,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    let clash = root
+        .pointer("/experimental/clash_api")
+        .or_else(|| root.pointer("/experimental/clashApi"))
+        .or_else(|| root.get("clashApi"))
+        .or_else(|| root.get("clash_api"));
+    let Some(clash) = clash else {
+        return;
+    };
+    let controller = clash
+        .get("external_controller")
+        .or_else(|| clash.get("externalController"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if controller.is_empty() {
+        return;
+    }
+    let secret = clash.get("secret").and_then(Value::as_str).unwrap_or("");
+    if !is_loopback_addr(controller) {
+        if secret.is_empty() {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.clash_api_unauthenticated",
+                format!(
+                    "{}: {controller}",
+                    lang.pick(
+                        "Clash API bound to non-loopback without secret",
+                        "Clash API привязан к внешнему адресу без secret"
+                    )
+                ),
+            );
+        } else if secret.len() < 16 {
+            report.push(
+                Severity::Warning,
+                "config",
+                "config.clash_api_weak_secret",
+                format!(
+                    "{}: {controller} (len={})",
+                    lang.pick(
+                        "Clash API secret shorter than 16 chars on non-loopback",
+                        "длина secret Clash API меньше 16 символов на внешнем адресе"
+                    ),
+                    secret.len()
+                ),
+            );
+        }
+    }
+    if let Some((_, port_str)) = controller.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            let norm = normalize_listen(controller.rsplit_once(':').map(|(h, _)| h).unwrap_or(""));
+            if let Some(prev) = bound_ports
+                .get(&(norm, port, "tcp".to_owned()))
+                .or_else(|| bound_ports.get(&("0.0.0.0".to_owned(), port, "tcp".to_owned())))
+            {
+                report.push(
+                    Severity::Error,
+                    "config",
+                    "config.port_conflict",
+                    format!(
+                        "{}: clash_api {controller} conflicts with {prev}",
+                        lang.pick("port conflict", "конфликт порта")
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn check_policy_timeouts(root: &Value, lang: Lang, report: &mut DoctorReport) {
+    let Some(levels) = root.pointer("/policy/levels").and_then(Value::as_object) else {
+        return;
+    };
+    for (level, cfg) in levels {
+        if let Some(hs) = cfg.get("handshake").and_then(Value::as_u64) {
+            if hs == 0 || hs > 30 {
+                report.push(
+                    Severity::Warning,
+                    "config",
+                    "config.timeout_handshake",
+                    format!(
+                        "policy.levels.{level}.handshake={hs}s: {}",
+                        lang.pick(
+                            "outside recommended range (1..30s)",
+                            "вне рекомендуемого диапазона (1..30s)"
+                        )
+                    ),
+                );
+            }
+        }
+        if let Some(idle) = cfg.get("connIdle").and_then(Value::as_u64) {
+            if idle < 30 || idle > 3600 {
+                report.push(
+                    Severity::Warning,
+                    "config",
+                    "config.timeout_conn_idle",
+                    format!(
+                        "policy.levels.{level}.connIdle={idle}s: {}",
+                        lang.pick(
+                            "outside recommended range (30..3600s)",
+                            "вне рекомендуемого диапазона (30..3600s)"
+                        )
+                    ),
+                );
+            }
+        }
+        for field in ["uplinkOnly", "downlinkOnly"] {
+            if let Some(val) = cfg.get(field).and_then(Value::as_u64) {
+                if val > 60 {
+                    report.push(
+                        Severity::Warning,
+                        "config",
+                        "config.timeout_half_close",
+                        format!(
+                            "policy.levels.{level}.{field}={val}s: {}",
+                            lang.pick(
+                                "exceeds recommended maximum (60s)",
+                                "превышает рекомендуемый максимум (60s)"
+                            )
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn probe_reality_target(
+    tag: &str,
+    dest: &str,
+    io_timeout: Duration,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    let (host, port) = split_host_port(dest, 443);
+    let addr_str = format!("{host}:{port}");
+    let t0 = Instant::now();
+    let resolved = match timeout(io_timeout, tokio::net::lookup_host(&addr_str)).await {
+        Ok(Ok(mut addrs)) => match addrs.next() {
+            Some(a) => a,
+            None => {
+                report.push(
+                    Severity::Error,
+                    "config",
+                    "config.reality_dest_dns",
+                    format!(
+                        "{tag}: {} ({dest})",
+                        lang.pick(
+                            "REALITY target DNS returned no addresses",
+                            "DNS для REALITY target не вернул адресов"
+                        )
+                    ),
+                );
+                return;
+            }
+        },
+        Ok(Err(e)) => {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.reality_dest_dns",
+                format!(
+                    "{tag}: {} ({dest}: {e})",
+                    lang.pick(
+                        "REALITY target DNS resolution failed",
+                        "ошибка DNS-разрешения REALITY target"
+                    )
+                ),
+            );
+            return;
+        }
+        Err(_) => {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.reality_dest_timeout",
+                format!(
+                    "{tag}: {} ({dest})",
+                    lang.pick("REALITY target DNS timed out", "таймаут DNS для REALITY target")
+                ),
+            );
+            return;
+        }
+    };
+
+    let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let sni = if host.parse::<IpAddr>().is_ok() {
+        None
+    } else {
+        Some(host.as_str())
+    };
+    let res = run_single_ping(resolved, sni, &alpn, None, io_timeout).await;
+    let rtt_ms = t0.elapsed().as_millis();
+
+    match res {
+        Ok(outcome) => {
+            evaluate_reality_ping(tag, dest, &outcome, rtt_ms, lang, report);
+        }
+        Err(e) => {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.reality_dest_unreachable",
+                format!(
+                    "{tag}: {} ({dest}: {e})",
+                    lang.pick(
+                        "REALITY target TLS handshake failed",
+                        "ошибка TLS-рукопожатия с REALITY target"
+                    )
+                ),
+            );
+        }
+    }
+}
+
+fn evaluate_reality_ping(
+    tag: &str,
+    dest: &str,
+    outcome: &PingOutcome,
+    rtt_ms: u128,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    if !outcome.is_tls13 {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.reality_no_tls13",
+            format!(
+                "{tag}: {dest} {} ({})",
+                lang.pick("does not negotiate TLS 1.3", "не поддерживает TLS 1.3"),
+                outcome.tls_version
+            ),
+        );
+    }
+    if outcome.alpn != "h2" {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.reality_no_h2",
+            format!(
+                "{tag}: {dest} {} (alpn={})",
+                lang.pick("does not negotiate HTTP/2 (h2)", "не поддерживает HTTP/2 (h2)"),
+                outcome.alpn
+            ),
+        );
+    }
+    if !outcome.is_pq_kx {
+        report.push(
+            Severity::Info,
+            "config",
+            "config.reality_no_pq_kx",
+            format!(
+                "{tag}: {dest} {} (kx={})",
+                lang.pick(
+                    "no post-quantum key exchange (X25519MLKEM768)",
+                    "нет постквантового обмена ключами (X25519MLKEM768)"
+                ),
+                outcome.kx_group
+            ),
+        );
+    }
+    if rtt_ms > REALITY_LATENCY_WARN_MS {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.reality_high_latency",
+            format!(
+                "{tag}: {dest} {} ({rtt_ms}ms > {REALITY_LATENCY_WARN_MS}ms)",
+                lang.pick("high REALITY target latency", "высокая задержка до REALITY target")
+            ),
+        );
+    }
+    if outcome.is_tls13 {
+        report.push(
+            Severity::Info,
+            "config",
+            "config.reality_dest_ok",
+            format!(
+                "{tag}: {dest} tls={} alpn={} kx={} rtt={}ms",
+                outcome.tls_version, outcome.alpn, outcome.kx_group, rtt_ms
+            ),
+        );
+    }
+}
+
+async fn check_fallback_target(
+    tag: &str,
+    dest: &str,
+    io_timeout: Duration,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    if dest.starts_with('/') || dest.starts_with('@') {
+        if dest.starts_with('/') && !Path::new(dest).exists() {
+            report.push(
+                Severity::Error,
+                "webserver",
+                "fallback.unix_missing",
+                format!(
+                    "{tag}: {} ({dest})",
+                    lang.pick(
+                        "fallback Unix socket not found",
+                        "Unix-сокет fallback не найден"
+                    )
+                ),
+            );
+        } else {
+            report.push(
+                Severity::Info,
+                "webserver",
+                "fallback.unix_ok",
+                format!("{tag}: fallback unix={dest}"),
+            );
+        }
+        return;
+    }
+
+    let (host, port) = split_host_port(dest, 80);
+    let addr = format!("{host}:{port}");
+    match timeout(io_timeout, TcpStream::connect(&addr)).await {
+        Ok(Ok(_)) => {
+            report.push(
+                Severity::Info,
+                "webserver",
+                "fallback.tcp_ok",
+                format!(
+                    "{tag}: {} ({addr})",
+                    lang.pick("fallback target reachable", "цель fallback доступна")
+                ),
+            );
+        }
+        Ok(Err(e)) => {
+            report.push(
+                Severity::Warning,
+                "webserver",
+                "fallback.tcp_unreachable",
+                format!(
+                    "{tag}: {} ({addr}: {e})",
+                    lang.pick("fallback target unreachable", "цель fallback недоступна")
+                ),
+            );
+        }
+        Err(_) => {
+            report.push(
+                Severity::Warning,
+                "webserver",
+                "fallback.tcp_timeout",
+                format!(
+                    "{tag}: {} ({addr})",
+                    lang.pick("fallback target timed out", "таймаут подключения к fallback")
+                ),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// System / OS diagnostics
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct SysctlSnapshot {
+    tcp_congestion_control: Option<String>,
+    default_qdisc: Option<String>,
+    rmem_max: Option<u64>,
+    wmem_max: Option<u64>,
+    tcp_fastopen: Option<u64>,
+    ip_forward: Option<u64>,
+    somaxconn: Option<u64>,
+}
+
+fn read_proc_sys(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+}
+
+fn check_sysctl(uses_tun_or_tproxy: bool, lang: Lang, report: &mut DoctorReport) {
+    if !cfg!(target_os = "linux") {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.sysctl_non_linux",
+            lang.pick(
+                "Linux /proc/sys sysctl checks skipped on non-Linux host",
+                "проверки Linux /proc/sys пропущены на не-Linux системе",
+            ),
+        );
+        return;
+    }
+
+    let snap = SysctlSnapshot {
+        tcp_congestion_control: read_proc_sys("/proc/sys/net/ipv4/tcp_congestion_control"),
+        default_qdisc: read_proc_sys("/proc/sys/net/core/default_qdisc"),
+        rmem_max: read_proc_sys("/proc/sys/net/core/rmem_max").and_then(|s| s.parse().ok()),
+        wmem_max: read_proc_sys("/proc/sys/net/core/wmem_max").and_then(|s| s.parse().ok()),
+        tcp_fastopen: read_proc_sys("/proc/sys/net/ipv4/tcp_fastopen").and_then(|s| s.parse().ok()),
+        ip_forward: read_proc_sys("/proc/sys/net/ipv4/ip_forward").and_then(|s| s.parse().ok()),
+        somaxconn: read_proc_sys("/proc/sys/net/core/somaxconn").and_then(|s| s.parse().ok()),
+    };
+
+    evaluate_sysctl(&snap, uses_tun_or_tproxy, lang, report);
+}
+
+fn evaluate_sysctl(
+    snap: &SysctlSnapshot,
+    uses_tun_or_tproxy: bool,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    if let Some(cc) = &snap.tcp_congestion_control {
+        if cc != "bbr" {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.tcp_congestion_control",
+                format!(
+                    "net.ipv4.tcp_congestion_control={cc} ({})",
+                    lang.pick("recommended: bbr", "рекомендуется: bbr")
+                ),
+            );
+        } else {
+            report.push(
+                Severity::Info,
+                "system",
+                "system.tcp_congestion_control",
+                "net.ipv4.tcp_congestion_control=bbr",
+            );
+            if let Some(qdisc) = &snap.default_qdisc {
+                if qdisc != "fq" {
+                    report.push(
+                        Severity::Warning,
+                        "system",
+                        "system.default_qdisc",
+                        format!(
+                            "net.core.default_qdisc={qdisc} ({})",
+                            lang.pick("recommended with bbr: fq", "рекомендуется с bbr: fq")
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(rmem) = snap.rmem_max {
+        if rmem < MIN_RMEM_WMEM_BYTES {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.rmem_max",
+                format!(
+                    "net.core.rmem_max={rmem} (< {MIN_RMEM_WMEM_BYTES})"
+                ),
+            );
+        }
+    }
+    if let Some(wmem) = snap.wmem_max {
+        if wmem < MIN_RMEM_WMEM_BYTES {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.wmem_max",
+                format!(
+                    "net.core.wmem_max={wmem} (< {MIN_RMEM_WMEM_BYTES})"
+                ),
+            );
+        }
+    }
+    if let Some(tfo) = snap.tcp_fastopen {
+        if tfo == 0 {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.tcp_fastopen",
+                format!(
+                    "net.ipv4.tcp_fastopen=0 ({})",
+                    lang.pick("recommended: 3", "рекомендуется: 3")
+                ),
+            );
+        }
+    }
+    if let Some(fwd) = snap.ip_forward {
+        if uses_tun_or_tproxy && fwd == 0 {
+            report.push(
+                Severity::Error,
+                "system",
+                "system.ip_forward_disabled",
+                format!(
+                    "net.ipv4.ip_forward=0 ({})",
+                    lang.pick(
+                        "required for TUN/TPROXY forwarding",
+                        "требуется для маршрутизации TUN/TPROXY"
+                    )
+                ),
+            );
+        }
+    }
+    if let Some(somax) = snap.somaxconn {
+        if somax < MIN_SOMAXCONN {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.somaxconn",
+                format!("net.core.somaxconn={somax} (< {MIN_SOMAXCONN})"),
+            );
+        }
+    }
+}
+
+fn check_fd_limits(lang: Lang, report: &mut DoctorReport) {
+    #[cfg(unix)]
+    {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) };
+        if rc == 0 {
+            evaluate_fd_limit(rlim.rlim_cur as u64, rlim.rlim_max as u64, lang, report);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (lang, report);
+    }
+}
+
+fn evaluate_fd_limit(soft: u64, hard: u64, lang: Lang, report: &mut DoctorReport) {
+    if soft < FD_ERROR_THRESHOLD {
+        report.push(
+            Severity::Error,
+            "system",
+            "system.fd_limit_critical",
+            format!(
+                "RLIMIT_NOFILE soft={soft} hard={hard} ({})",
+                lang.pick("minimum recommended: 65536", "рекомендуемый минимум: 65536")
+            ),
+        );
+    } else if soft < FD_WARN_THRESHOLD {
+        report.push(
+            Severity::Warning,
+            "system",
+            "system.fd_limit_low",
+            format!(
+                "RLIMIT_NOFILE soft={soft} hard={hard} ({})",
+                lang.pick("recommended: >= 65536", "рекомендуется: >= 65536")
+            ),
+        );
+    } else {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.fd_limit_ok",
+            format!("RLIMIT_NOFILE soft={soft} hard={hard}"),
+        );
+    }
+}
+
+fn check_ntp_sync(lang: Lang, report: &mut DoctorReport) {
+    if let Some(out) = run_cmd_capture("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]) {
+        let val = out.trim();
+        if val == "yes" {
+            report.push(
+                Severity::Info,
+                "system",
+                "system.ntp_synced",
+                lang.pick("NTP clock synchronized", "системные часы синхронизированы по NTP"),
+            );
+        } else if val == "no" {
+            report.push(
+                Severity::Warning,
+                "system",
+                "system.ntp_unsynced",
+                lang.pick(
+                    "NTP clock not synchronized (affects REALITY maxTimeDiff and SS2022)",
+                    "системные часы не синхронизированы по NTP (влияет на REALITY maxTimeDiff и SS2022)",
+                ),
+            );
+        }
+        return;
+    }
+    if let Some(out) = run_cmd_capture("chronyc", &["tracking"]) {
+        if out.contains("Leap status     : Normal") || out.contains("Stratum") {
+            report.push(
+                Severity::Info,
+                "system",
+                "system.ntp_synced",
+                lang.pick(
+                    "NTP clock synchronized (chrony)",
+                    "системные часы синхронизированы (chrony)",
+                ),
+            );
+            return;
+        }
+    }
+    report.push(
+        Severity::Info,
+        "system",
+        "system.ntp_unknown",
+        lang.pick(
+            "NTP synchronization status unavailable",
+            "статус синхронизации NTP недоступен",
+        ),
+    );
+}
+
+async fn check_dns_resolution(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
+    let t0 = Instant::now();
+    match timeout(io_timeout, tokio::net::lookup_host("cloudflare.com:443")).await {
+        Ok(Ok(mut addrs)) => {
+            let count = addrs.by_ref().count();
+            let ms = t0.elapsed().as_millis();
+            if count == 0 {
+                report.push(
+                    Severity::Error,
+                    "system",
+                    "system.dns_empty",
+                    lang.pick(
+                        "system DNS returned no records for cloudflare.com",
+                        "системный DNS не вернул записей для cloudflare.com",
+                    ),
+                );
+            } else if ms > DNS_LATENCY_WARN_MS {
+                report.push(
+                    Severity::Warning,
+                    "system",
+                    "system.dns_slow",
+                    format!(
+                        "{}: cloudflare.com ({ms}ms > {DNS_LATENCY_WARN_MS}ms)",
+                        lang.pick("slow system DNS resolution", "медленное разрешение DNS")
+                    ),
+                );
+            } else {
+                report.push(
+                    Severity::Info,
+                    "system",
+                    "system.dns_ok",
+                    format!("DNS cloudflare.com resolved ({count} addrs, {ms}ms)"),
+                );
+            }
+        }
+        Ok(Err(e)) => {
+            report.push(
+                Severity::Error,
+                "system",
+                "system.dns_failed",
+                format!(
+                    "{}: {e}",
+                    lang.pick("system DNS resolution failed", "ошибка системного DNS")
+                ),
+            );
+        }
+        Err(_) => {
+            report.push(
+                Severity::Error,
+                "system",
+                "system.dns_timeout",
+                lang.pick("system DNS resolution timed out", "таймаут системного DNS"),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Firewall diagnostics
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct FirewallState {
+    ufw_active: bool,
+    firewalld_active: bool,
+    nftables_active: bool,
+    iptables_active: bool,
+}
+
+impl FirewallState {
+    fn any_active(&self) -> bool {
+        self.ufw_active || self.firewalld_active || self.nftables_active || self.iptables_active
+    }
+
+    fn active_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.ufw_active {
+            names.push("ufw");
+        }
+        if self.firewalld_active {
+            names.push("firewalld");
+        }
+        if self.nftables_active {
+            names.push("nftables");
+        }
+        if self.iptables_active {
+            names.push("iptables");
+        }
+        names
+    }
+}
+
+fn detect_firewall() -> FirewallState {
+    let mut st = FirewallState::default();
+
+    if let Some(out) = run_cmd_capture("ufw", &["status"]) {
+        if out.to_ascii_lowercase().contains("status: active") {
+            st.ufw_active = true;
+        }
+    }
+    if let Some(out) = run_cmd_capture("firewall-cmd", &["--state"]) {
+        if out.trim().eq_ignore_ascii_case("running") {
+            st.firewalld_active = true;
+        }
+    }
+    if let Some(out) = run_cmd_capture("nft", &["list", "ruleset"]) {
+        if out.contains("chain ") {
+            st.nftables_active = true;
+        }
+    }
+    if let Some(out) = run_cmd_capture("iptables", &["-S"]) {
+        let non_default = out
+            .lines()
+            .any(|l| l.starts_with("-A ") || (l.starts_with("-P ") && !l.ends_with("ACCEPT")));
+        if non_default {
+            st.iptables_active = true;
+        }
+    }
+
+    st
+}
+
+fn check_firewall(lang: Lang, report: &mut DoctorReport) -> bool {
+    let st = detect_firewall();
+    evaluate_firewall(&st, lang, report);
+    st.any_active()
+}
+
+fn evaluate_firewall(st: &FirewallState, lang: Lang, report: &mut DoctorReport) {
+    if !st.any_active() {
+        report.push(
+            Severity::Warning,
+            "firewall",
+            "firewall.none_active",
+            lang.pick(
+                "no active firewall detected (ufw/nftables/iptables/firewalld)",
+                "активный файрвол не обнаружен (ufw/nftables/iptables/firewalld)",
+            ),
+        );
+    } else {
+        report.push(
+            Severity::Info,
+            "firewall",
+            "firewall.active",
+            format!(
+                "{}: {}",
+                lang.pick("active firewall", "активный файрвол"),
+                st.active_names().join(", ")
+            ),
+        );
+    }
+}
+
+fn check_listening_exposure(
+    meta: &ConfigMeta,
+    fw_active: bool,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    for (listen, port, proto) in &meta.exposed_unauth_ports {
+        let sev = if fw_active {
+            Severity::Warning
+        } else {
+            Severity::Error
+        };
+        report.push(
+            sev,
+            "firewall",
+            "firewall.exposed_unauth_inbound",
+            format!(
+                "{}: {proto} on {listen}:{port}",
+                lang.pick(
+                    "unauthenticated proxy inbound bound to non-loopback",
+                    "прокси inbound без аутентификации привязан к внешнему адресу"
+                )
+            ),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Web-server / reverse proxy diagnostics
+// ---------------------------------------------------------------------------
+
+fn check_web_servers(meta: &ConfigMeta, lang: Lang, report: &mut DoctorReport) {
+    let detected = detect_web_server_processes();
+    if detected.is_empty() {
+        report.push(
+            Severity::Info,
+            "webserver",
+            "webserver.none_detected",
+            lang.pick(
+                "no local web-server process detected (nginx/caddy/apache/haproxy)",
+                "локальные процессы веб-серверов не обнаружены (nginx/caddy/apache/haproxy)",
+            ),
+        );
+    } else {
+        report.push(
+            Severity::Info,
+            "webserver",
+            "webserver.detected",
+            format!(
+                "{}: {}",
+                lang.pick("detected web-server processes", "обнаружены процессы веб-серверов"),
+                detected.join(", ")
+            ),
+        );
+    }
+
+    // Check port 80/443 bindings via ss or lsof
+    let occupied_ports = detect_listening_web_ports();
+    for (listen, port, proto) in &meta.inbound_ports {
+        if (*port == 80 || *port == 443) && occupied_ports.contains(port) {
+            report.push(
+                Severity::Warning,
+                "webserver",
+                "webserver.port_occupied",
+                format!(
+                    "{}: {listen}:{port} ({proto})",
+                    lang.pick(
+                        "port already bound by another process",
+                        "порт уже занят другим процессом"
+                    )
+                ),
+            );
+        }
+    }
+}
+
+fn detect_web_server_processes() -> Vec<String> {
+    let targets = ["nginx", "caddy", "apache2", "httpd", "haproxy"];
+    let mut found = HashSet::new();
+
+    if let Some(out) = run_cmd_capture("ps", &["-eo", "comm="]) {
+        for line in out.lines() {
+            let name = line.trim().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            for &t in &targets {
+                if name == t {
+                    found.insert(t.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut list: Vec<String> = found.into_iter().collect();
+    list.sort();
+    list
+}
+
+fn detect_listening_web_ports() -> HashSet<u16> {
+    let mut ports = HashSet::new();
+    if let Some(out) = run_cmd_capture("ss", &["-tlnH"]) {
+        for line in out.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if let Some(local) = cols.get(3) {
+                if let Some((_, p)) = local.rsplit_once(':') {
+                    if let Ok(port) = p.parse::<u16>() {
+                        if port == 80 || port == 443 {
+                            ports.insert(port);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
+fn run_cmd_capture(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() || !stdout.is_empty() {
+        Some(stdout)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// xrust probe <host:port>
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ProbeOptions {
+    pub target: String,
+    pub sni: Option<String>,
+    pub alpn: Vec<Vec<u8>>,
+    pub timeout_secs: u64,
+    pub json: bool,
+    pub lang: Lang,
+}
+
+pub fn parse_probe_args(args: &[String]) -> Result<ProbeOptions> {
+    let mut target: Option<String> = None;
+    let mut sni: Option<String> = None;
+    let mut alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut timeout_secs = 5u64;
+    let mut json = false;
+    let mut lang = Lang::En;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" | "help" => {
+                println!("{}", probe_help());
+                std::process::exit(0);
+            }
+            "--sni" | "-sni" => {
+                i += 1;
+                sni = Some(args.get(i).context("missing value for --sni")?.clone());
+            }
+            "--alpn" | "-alpn" => {
+                i += 1;
+                let val = args.get(i).context("missing value for --alpn")?;
+                alpn = val
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.as_bytes().to_vec())
+                    .collect();
+            }
+            "--timeout" | "-timeout" => {
+                i += 1;
+                let val = args.get(i).context("missing value for --timeout")?;
+                timeout_secs = val.parse().context("invalid --timeout value")?;
+            }
+            "--json" | "-json" => json = true,
+            "--lang" | "-lang" => {
+                i += 1;
+                let val = args.get(i).context("missing value for --lang")?;
+                lang = Lang::parse(val)?;
+            }
+            _ => {
+                if let Some(val) = arg.strip_prefix("--sni=").or_else(|| arg.strip_prefix("-sni=")) {
+                    sni = Some(val.to_owned());
+                } else if let Some(val) = arg.strip_prefix("--lang=").or_else(|| arg.strip_prefix("-lang=")) {
+                    lang = Lang::parse(val)?;
+                } else if let Some(val) = arg
+                    .strip_prefix("--timeout=")
+                    .or_else(|| arg.strip_prefix("-timeout="))
+                {
+                    timeout_secs = val.parse().context("invalid --timeout value")?;
+                } else if arg.starts_with('-') {
+                    bail!("unsupported probe argument: {arg}");
+                } else if target.is_none() {
+                    target = Some(arg.to_owned());
+                } else {
+                    bail!("unexpected probe argument: {arg}");
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let target = target.context("missing <host:port> argument for probe")?;
+    Ok(ProbeOptions {
+        target,
+        sni,
+        alpn,
+        timeout_secs: timeout_secs.max(1),
+        json,
+        lang,
+    })
+}
+
+pub async fn run_probe(args: &[String]) -> Result<()> {
+    let opts = parse_probe_args(args)?;
+    let report = execute_probe(&opts).await;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", format_probe_text(&report, opts.lang));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeReport {
+    pub target: String,
+    pub resolved_addrs: Vec<String>,
+    pub dns_ms: Option<u128>,
+    pub tcp_ms: Option<u128>,
+    pub tls_ms: Option<u128>,
+    pub tls_version: Option<String>,
+    pub cipher_suite: Option<String>,
+    pub kx_group: Option<String>,
+    pub is_pq_kx: bool,
+    pub alpn: Option<String>,
+    pub reality_suitable: bool,
+    pub findings: Vec<Finding>,
+}
+
+pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
+    let (host, port) = split_host_port(&opts.target, 443);
+    let addr_str = format!("{host}:{port}");
+    let io_timeout = Duration::from_secs(opts.timeout_secs);
+
+    let mut report = ProbeReport {
+        target: addr_str.clone(),
+        resolved_addrs: Vec::new(),
+        dns_ms: None,
+        tcp_ms: None,
+        tls_ms: None,
+        tls_version: None,
+        cipher_suite: None,
+        kx_group: None,
+        is_pq_kx: false,
+        alpn: None,
+        reality_suitable: false,
+        findings: Vec::new(),
+    };
+
+    // 1. DNS
+    let t_dns = Instant::now();
+    let addrs: Vec<SocketAddr> = match timeout(io_timeout, tokio::net::lookup_host(&addr_str)).await {
+        Ok(Ok(iter)) => iter.collect(),
+        Ok(Err(e)) => {
+            report.findings.push(Finding {
+                severity: Severity::Error,
+                category: "probe".to_owned(),
+                code: "probe.dns_failed".to_owned(),
+                message: format!(
+                    "{}: {addr_str} ({e})",
+                    opts.lang.pick("DNS resolution failed", "ошибка DNS-разрешения")
+                ),
+            });
+            return report;
+        }
+        Err(_) => {
+            report.findings.push(Finding {
+                severity: Severity::Error,
+                category: "probe".to_owned(),
+                code: "probe.dns_timeout".to_owned(),
+                message: format!(
+                    "{}: {addr_str}",
+                    opts.lang.pick("DNS resolution timed out", "таймаут DNS-разрешения")
+                ),
+            });
+            return report;
+        }
+    };
+    let dns_ms = t_dns.elapsed().as_millis();
+    report.dns_ms = Some(dns_ms);
+    report.resolved_addrs = addrs.iter().map(ToString::to_string).collect();
+    let Some(&connect_addr) = addrs.first() else {
+        report.findings.push(Finding {
+            severity: Severity::Error,
+            category: "probe".to_owned(),
+            code: "probe.dns_empty".to_owned(),
+            message: format!(
+                "{}: {addr_str}",
+                opts.lang.pick("DNS returned no addresses", "DNS не вернул адресов")
+            ),
+        });
+        return report;
+    };
+    report.findings.push(Finding {
+        severity: Severity::Info,
+        category: "probe".to_owned(),
+        code: "probe.dns_ok".to_owned(),
+        message: format!("dns={connect_addr} count={} rtt={dns_ms}ms", addrs.len()),
+    });
+
+    // 2. TCP connect RTT
+    let t_tcp = Instant::now();
+    match timeout(io_timeout, TcpStream::connect(connect_addr)).await {
+        Ok(Ok(_)) => {
+            let tcp_ms = t_tcp.elapsed().as_millis();
+            report.tcp_ms = Some(tcp_ms);
+            report.findings.push(Finding {
+                severity: Severity::Info,
+                category: "probe".to_owned(),
+                code: "probe.tcp_ok".to_owned(),
+                message: format!("tcp={connect_addr} rtt={tcp_ms}ms"),
+            });
+            if tcp_ms > REALITY_LATENCY_WARN_MS {
+                report.findings.push(Finding {
+                    severity: Severity::Warning,
+                    category: "probe".to_owned(),
+                    code: "probe.tcp_high_latency".to_owned(),
+                    message: format!(
+                        "{}: {tcp_ms}ms > {REALITY_LATENCY_WARN_MS}ms",
+                        opts.lang.pick("high TCP latency", "высокая задержка TCP")
+                    ),
+                });
+            }
+        }
+        Ok(Err(e)) => {
+            report.findings.push(Finding {
+                severity: Severity::Error,
+                category: "probe".to_owned(),
+                code: "probe.tcp_failed".to_owned(),
+                message: format!(
+                    "{}: {connect_addr} ({e})",
+                    opts.lang.pick("TCP connect failed", "ошибка подключения TCP")
+                ),
+            });
+            return report;
+        }
+        Err(_) => {
+            report.findings.push(Finding {
+                severity: Severity::Error,
+                category: "probe".to_owned(),
+                code: "probe.tcp_timeout".to_owned(),
+                message: format!(
+                    "{}: {connect_addr}",
+                    opts.lang.pick("TCP connect timed out", "таймаут подключения TCP")
+                ),
+            });
+            return report;
+        }
+    }
+
+    // 3. TLS handshake
+    let sni_owned = opts
+        .sni
+        .clone()
+        .or_else(|| (host.parse::<IpAddr>().is_err()).then_some(host.clone()));
+    let t_tls = Instant::now();
+    match run_single_ping(
+        connect_addr,
+        sni_owned.as_deref(),
+        &opts.alpn,
+        None,
+        io_timeout,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            let tls_ms = t_tls.elapsed().as_millis();
+            report.tls_ms = Some(tls_ms);
+            report.tls_version = Some(outcome.tls_version.clone());
+            report.cipher_suite = Some(outcome.cipher_suite.clone());
+            report.kx_group = Some(outcome.kx_group.clone());
+            report.is_pq_kx = outcome.is_pq_kx;
+            report.alpn = Some(outcome.alpn.clone());
+            report.reality_suitable = outcome.is_tls13 && outcome.alpn == "h2";
+
+            report.findings.push(Finding {
+                severity: Severity::Info,
+                category: "probe".to_owned(),
+                code: "probe.tls_ok".to_owned(),
+                message: format!(
+                    "tls={} cipher={} kx={} alpn={} rtt={tls_ms}ms",
+                    outcome.tls_version, outcome.cipher_suite, outcome.kx_group, outcome.alpn
+                ),
+            });
+            if !outcome.is_tls13 {
+                report.findings.push(Finding {
+                    severity: Severity::Error,
+                    category: "probe".to_owned(),
+                    code: "probe.no_tls13".to_owned(),
+                    message: opts
+                        .lang
+                        .pick("TLS 1.3 not negotiated", "TLS 1.3 не согласован")
+                        .to_owned(),
+                });
+            }
+            if outcome.alpn != "h2" {
+                report.findings.push(Finding {
+                    severity: Severity::Warning,
+                    category: "probe".to_owned(),
+                    code: "probe.no_h2".to_owned(),
+                    message: format!(
+                        "{} (alpn={})",
+                        opts.lang.pick("HTTP/2 (h2) not negotiated", "HTTP/2 (h2) не согласован"),
+                        outcome.alpn
+                    ),
+                });
+            }
+            if !outcome.is_pq_kx {
+                report.findings.push(Finding {
+                    severity: Severity::Info,
+                    category: "probe".to_owned(),
+                    code: "probe.no_pq_kx".to_owned(),
+                    message: format!(
+                        "{} (kx={})",
+                        opts.lang.pick(
+                            "post-quantum KX (X25519MLKEM768) not negotiated",
+                            "постквантовый KX (X25519MLKEM768) не согласован"
+                        ),
+                        outcome.kx_group
+                    ),
+                });
+            }
+        }
+        Err(e) => {
+            report.findings.push(Finding {
+                severity: Severity::Error,
+                category: "probe".to_owned(),
+                code: "probe.tls_failed".to_owned(),
+                message: format!(
+                    "{}: {e}",
+                    opts.lang.pick("TLS handshake failed", "ошибка TLS-рукопожатия")
+                ),
+            });
+        }
+    }
+
+    report
+}
+
+fn format_probe_text(report: &ProbeReport, lang: Lang) -> String {
+    let mut out = String::new();
+    for f in &report.findings {
+        let _ = writeln!(
+            &mut out,
+            "{} [probe] {}: {}",
+            f.severity.tag(),
+            f.code,
+            f.message
+        );
+    }
+    let verdict = if report.reality_suitable {
+        lang.pick("reality_suitable=true", "reality_suitable=true")
+    } else {
+        lang.pick("reality_suitable=false", "reality_suitable=false")
+    };
+    let _ = writeln!(&mut out, "[Info] [probe] target={} {verdict}", report.target);
+    out
+}
+
+fn split_host_port(input: &str, default_port: u16) -> (String, u16) {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return (host.to_owned(), port);
+        }
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if !host.contains(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                return (host.to_owned(), port);
+            }
+        }
+    }
+    (trimmed.to_owned(), default_port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn has_cyrillic(s: &str) -> bool {
+        s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+    }
+
+    #[test]
+    fn doctor_config_detects_port_conflict_weak_cipher_clash_api_and_vless_warnings() {
+        let cfg = json!({
+            "inbounds": [
+                {
+                    "tag": "vless-in",
+                    "listen": "0.0.0.0",
+                    "port": 443,
+                    "protocol": "vless",
+                    "settings": {
+                        "clients": [{"id": "00000000-0000-0000-0000-000000000001"}]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "dest": "example.com:443",
+                            "privateKey": "",
+                            "shortIds": [],
+                            "maxTimeDiff": 300000
+                        }
+                    }
+                },
+                {
+                    "tag": "ss-in",
+                    "listen": "0.0.0.0",
+                    "port": 443,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "rc4-md5",
+                        "password": "secret"
+                    }
+                }
+            ],
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "0.0.0.0:9090"
+                }
+            },
+            "policy": {
+                "levels": {
+                    "0": {
+                        "handshake": 0,
+                        "connIdle": 10,
+                        "uplinkOnly": 120
+                    }
+                }
+            }
+        });
+
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg, Lang::En, &mut meta, &mut report);
+
+        let codes: HashSet<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains("config.port_conflict"), "{codes:?}");
+        assert!(codes.contains("config.vless_missing_vision"), "{codes:?}");
+        assert!(codes.contains("config.vless_missing_sniffing"), "{codes:?}");
+        assert!(codes.contains("config.reality_missing_private_key"), "{codes:?}");
+        assert!(codes.contains("config.reality_empty_short_ids"), "{codes:?}");
+        assert!(codes.contains("config.reality_max_time_diff"), "{codes:?}");
+        assert!(codes.contains("config.ss_weak_cipher"), "{codes:?}");
+        assert!(codes.contains("config.clash_api_unauthenticated"), "{codes:?}");
+        assert!(codes.contains("config.timeout_handshake"), "{codes:?}");
+        assert!(codes.contains("config.timeout_conn_idle"), "{codes:?}");
+        assert!(codes.contains("config.timeout_half_close"), "{codes:?}");
+
+        let text = report.format_text(Lang::En);
+        assert!(!has_cyrillic(&text), "English output must not contain Cyrillic: {text}");
+        assert!(text.contains("[Error]"));
+        assert!(text.contains("[Warning]"));
+        assert!(text.contains("[Info]"));
+    }
+
+    #[test]
+    fn doctor_firewall_warns_when_none_active() {
+        let mut report = DoctorReport::new();
+        evaluate_firewall(&FirewallState::default(), Lang::En, &mut report);
+        assert_eq!(report.warnings, 1);
+        assert_eq!(report.findings[0].severity, Severity::Warning);
+        assert_eq!(report.findings[0].code, "firewall.none_active");
+
+        let mut active_report = DoctorReport::new();
+        evaluate_firewall(
+            &FirewallState {
+                ufw_active: true,
+                ..Default::default()
+            },
+            Lang::En,
+            &mut active_report,
+        );
+        assert_eq!(active_report.warnings, 0);
+        assert_eq!(active_report.findings[0].severity, Severity::Info);
+    }
+
+    #[test]
+    fn doctor_sysctl_and_fd_limit_evaluation() {
+        let snap = SysctlSnapshot {
+            tcp_congestion_control: Some("cubic".to_owned()),
+            default_qdisc: Some("pfifo_fast".to_owned()),
+            rmem_max: Some(212_992),
+            wmem_max: Some(212_992),
+            tcp_fastopen: Some(0),
+            ip_forward: Some(0),
+            somaxconn: Some(128),
+        };
+        let mut report = DoctorReport::new();
+        evaluate_sysctl(&snap, true, Lang::En, &mut report);
+        let codes: HashSet<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains("system.tcp_congestion_control"));
+        assert!(codes.contains("system.rmem_max"));
+        assert!(codes.contains("system.wmem_max"));
+        assert!(codes.contains("system.tcp_fastopen"));
+        assert!(codes.contains("system.ip_forward_disabled"));
+        assert!(codes.contains("system.somaxconn"));
+        assert_eq!(report.errors, 1);
+
+        let mut fd_err = DoctorReport::new();
+        evaluate_fd_limit(1024, 4096, Lang::En, &mut fd_err);
+        assert_eq!(fd_err.errors, 1);
+
+        let mut fd_warn = DoctorReport::new();
+        evaluate_fd_limit(8192, 65536, Lang::En, &mut fd_warn);
+        assert_eq!(fd_warn.warnings, 1);
+
+        let mut fd_ok = DoctorReport::new();
+        evaluate_fd_limit(65536, 1_048_576, Lang::En, &mut fd_ok);
+        assert_eq!(fd_ok.infos, 1);
+    }
+
+    #[test]
+    fn doctor_ru_lang_and_json_output() {
+        let mut report = DoctorReport::new();
+        evaluate_firewall(&FirewallState::default(), Lang::Ru, &mut report);
+        let ru_text = report.format_text(Lang::Ru);
+        assert!(ru_text.contains("[Warning] [doctor/firewall] firewall.none_active:"));
+        assert!(has_cyrillic(&ru_text));
+
+        let json_str = report.format_json().unwrap();
+        let parsed: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["warnings"], 1);
+        assert_eq!(parsed["findings"][0]["code"], "firewall.none_active");
+    }
+
+    #[test]
+    fn doctor_split_host_port_and_loopback() {
+        assert_eq!(split_host_port("example.com", 443), ("example.com".to_owned(), 443));
+        assert_eq!(split_host_port("example.com:8443", 443), ("example.com".to_owned(), 8443));
+        assert_eq!(split_host_port("[::1]:443", 443), ("::1".to_owned(), 443));
+        assert!(is_loopback_addr("127.0.0.1:9090"));
+        assert!(is_loopback_addr("[::1]:9090"));
+        assert!(is_loopback_addr("localhost:9090"));
+        assert!(!is_loopback_addr("0.0.0.0:9090"));
+    }
+
+    #[tokio::test]
+    async fn doctor_offline_runs_cleanly_without_config() {
+        let opts = DoctorOptions {
+            config_path: None,
+            json: false,
+            lang: Lang::En,
+            offline: true,
+            timeout_secs: 2,
+        };
+        let report = execute_doctor(&opts).await;
+        let text = report.format_text(Lang::En);
+        assert!(!has_cyrillic(&text));
+        assert!(text.contains("[Info] [doctor] summary:"));
+    }
+}
