@@ -2244,6 +2244,36 @@ struct OutboundSockopt {
 
 impl OutboundSockopt {
     fn validate(&self) -> Result<()> {
+        if self._tcp_fast_open {
+            crate::log::warn(
+                "transport/internet/sockopt",
+                "outbound sockopt.tcpFastOpen is not supported and will be ignored",
+            );
+        }
+        if !self._tproxy.is_empty() {
+            crate::log::warn(
+                "transport/internet/sockopt",
+                "outbound sockopt.tproxy is not supported and will be ignored",
+            );
+        }
+        if self._v6only {
+            crate::log::warn(
+                "transport/internet/sockopt",
+                "outbound sockopt.v6only is not supported and will be ignored",
+            );
+        }
+        if self._tcp_mptcp {
+            crate::log::warn(
+                "transport/internet/sockopt",
+                "outbound sockopt.tcpMptcp is not supported and will be ignored",
+            );
+        }
+        if self._tcp_window_clamp != 0 {
+            crate::log::warn(
+                "transport/internet/sockopt",
+                "outbound sockopt.tcpWindowClamp is not supported and will be ignored",
+            );
+        }
         // The device is bound when sockets are made, not here: a tunnel that is
         // down at start-up fails its own connections, not the whole config.
         address::check_device(&self.interface)
@@ -3146,6 +3176,35 @@ impl CascadeTls {
 
     fn compile(self, address: &str) -> Result<VlessSecurity> {
         ensure!(!self.allow_insecure, "allowInsecure is not supported");
+        ensure!(
+            !self._disable_system_root,
+            "outbound tlsSettings.disableSystemRoot is not supported (custom CA certificates are not enforced)"
+        );
+        if !self._verify_peer_cert_by_name.is_empty() || !self._verify_peer_cert_in_names.is_empty()
+        {
+            crate::log::warn(
+                "transport/internet/tls",
+                "outbound tlsSettings.verifyPeerCertByName is not supported and will be ignored",
+            );
+        }
+        if !self._certificates.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "outbound tlsSettings.certificates is not supported and will be ignored",
+            );
+        }
+        if !self._cipher_suites.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "outbound tlsSettings.cipherSuites is not enforced by rustls and will be ignored",
+            );
+        }
+        if !self._master_key_log.is_empty() {
+            crate::log::warn(
+                "transport/internet/tls",
+                "outbound tlsSettings.masterKeyLog is not supported and will be ignored",
+            );
+        }
         let server_name_str = self
             .server_name
             .filter(|name| !name.trim().is_empty())

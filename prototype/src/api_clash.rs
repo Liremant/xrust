@@ -523,6 +523,10 @@ pub async fn serve(
     serve_listener(listener, config, state, shutdown).await
 }
 
+pub(crate) fn should_warn_unauthenticated_non_loopback(addr: SocketAddr, secret: &str) -> bool {
+    !addr.ip().is_loopback() && secret.is_empty()
+}
+
 /// Serves the Clash / sing-box REST + WebSocket API on an already-bound `TcpListener`.
 pub async fn serve_listener(
     listener: TcpListener,
@@ -531,6 +535,14 @@ pub async fn serve_listener(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
+    if should_warn_unauthenticated_non_loopback(addr, &config.secret) {
+        crate::log::warn(
+            "app/clash-api",
+            &format!(
+                "Clash REST/WS API listening on non-loopback address {addr} with empty secret; authentication is disabled"
+            ),
+        );
+    }
     crate::log::info(
         "app/clash-api",
         &format!("Clash REST/WS API listening on {addr}"),
@@ -1765,5 +1777,29 @@ mod tests {
 
         let _ = stop_tx.send(true);
         handle.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn non_loopback_empty_secret_warning_check() {
+        assert!(should_warn_unauthenticated_non_loopback(
+            "0.0.0.0:9090".parse().unwrap(),
+            ""
+        ));
+        assert!(should_warn_unauthenticated_non_loopback(
+            "[::]:9090".parse().unwrap(),
+            ""
+        ));
+        assert!(!should_warn_unauthenticated_non_loopback(
+            "0.0.0.0:9090".parse().unwrap(),
+            "secret"
+        ));
+        assert!(!should_warn_unauthenticated_non_loopback(
+            "127.0.0.1:9090".parse().unwrap(),
+            ""
+        ));
+        assert!(!should_warn_unauthenticated_non_loopback(
+            "[::1]:9090".parse().unwrap(),
+            ""
+        ));
     }
 }

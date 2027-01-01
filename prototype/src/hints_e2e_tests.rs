@@ -454,15 +454,15 @@ async fn e2e_hints_config_json_parsing_and_defaults() {
         "protocol": "socks",
         "settings": {}
     }]);
-    // 1. Standard Xray config without "hints" key -> the server side answers, the
-    // client side stays on the stock wire format (older xrust servers need it).
+    // 1. Standard Xray config without "hints" key -> hints are disabled on both
+    // server and client by default unless explicitly enabled in config.
     let minimal = serde_json::json!({
         "inbounds": local_in,
         "outbounds": [{ "tag": "direct", "protocol": "freedom", "settings": {} }]
     })
     .to_string();
     let cfg = config::load_json(&minimal).await.unwrap();
-    assert!(cfg.state.stats.load_sampler.is_enabled());
+    assert!(!cfg.state.stats.load_sampler.is_enabled());
     if let Backend::Native(router) = cfg.backend.as_ref() {
         assert!(!router.hints_enabled());
     }

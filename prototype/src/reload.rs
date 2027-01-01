@@ -2862,12 +2862,13 @@ mod tests {
         let Backend::Native(router) = backend.as_ref() else {
             panic!("native backend expected");
         };
-        // Server replies are on by default, client advertisement is opt-in.
+        // Hints are disabled by default on both server and client until explicitly enabled.
         assert!(!router.hints_enabled());
-        assert!(state.stats.load_sampler.current_hint().is_some());
+        assert!(state.stats.load_sampler.current_hint().is_none());
         config["hints"] = serde_json::json!({});
         reloader.reload_value(config.clone()).await.unwrap();
         assert!(router.hints_enabled());
+        assert!(state.stats.load_sampler.current_hint().is_some());
 
         config["hints"] = serde_json::json!({"enabled": false});
         reloader.reload_value(config.clone()).await.unwrap();

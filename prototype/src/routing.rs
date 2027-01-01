@@ -808,6 +808,10 @@ impl Rule {
         if has_domain_input && (absorb || !domains.is_empty()) {
             present_mask |= FIELD_DOMAIN;
         }
+        ensure!(
+            present_mask != 0 || !user_levels.is_any(),
+            "this rule has no effective fields"
+        );
         let fully_trie_owned = absorb && domains.is_empty();
 
         Ok((
@@ -3773,6 +3777,7 @@ mod tests {
         let mut make_rule = |val: serde_json::Value| -> Result<Rule> {
             let cfg: RuleConfig = serde_json::from_value(json!({
                 "type": "field",
+                "network": "tcp",
                 "userLevel": val,
                 "outboundTag": "proxy"
             }))?;
@@ -4050,6 +4055,38 @@ mod tests {
         assert!(
             result.is_err(),
             "UseIP must not fall back to system resolver when built-in DNS is configured"
+        );
+    }
+
+    #[test]
+    fn rule_without_effective_fields_is_rejected() {
+        let routing_cfg: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "rules": [
+                {
+                    "type": "field",
+                    "outboundTag": "direct"
+                }
+            ]
+        }))
+        .unwrap();
+        let err = Router::new(
+            routing_cfg,
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "tag": "direct",
+                    "protocol": "freedom"
+                }))
+                .unwrap(),
+            ],
+            None,
+            None,
+        )
+        .err()
+        .expect("rule with no effective conditions must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("this rule has no effective fields"),
+            "unexpected error: {msg}"
         );
     }
 }
