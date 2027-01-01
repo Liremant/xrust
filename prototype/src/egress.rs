@@ -2362,9 +2362,10 @@ impl VlessProxy {
             .tls_settings
             .as_ref()
             .and_then(|tls| tls.server_name.clone())
+            .filter(|name| !name.is_empty())
             .or_else(|| {
                 let reality = stream.reality_settings.as_ref()?;
-                Some(reality.server_name.clone())
+                (!reality.server_name.is_empty()).then(|| reality.server_name.clone())
             })
             .unwrap_or_else(|| server.address.clone());
         let transport = Transport::compile(
