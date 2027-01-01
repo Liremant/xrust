@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -98,6 +98,28 @@ pub struct NodeLoadSampler {
     current: AtomicU64,
     /// Replaced as a whole by a config hot-reload.
     settings: RwLock<SamplerSettings>,
+    /// Background sampler task lifecycle (spawned lazily only when enabled).
+    task_state: Mutex<SamplerTaskState>,
+}
+
+#[derive(Default)]
+struct SamplerTaskState {
+    metrics: Option<Arc<MetricsRegistry>>,
+    handle: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for NodeLoadSampler {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .task_state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle
+            .take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -163,6 +185,7 @@ impl NodeLoadSampler {
                 ttl_secs,
                 sample_interval,
             }),
+            task_state: Mutex::new(SamplerTaskState::default()),
         })
     }
 
@@ -175,10 +198,35 @@ impl NodeLoadSampler {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// Takes over the `hints` section of an already validated sampler.
-    pub fn reconfigure(&self, next: &Self) {
+    /// Returns `true` if the background sampling task is currently running.
+    pub fn is_task_running(&self) -> bool {
+        self.task_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+
+    /// Stops the background sampling task if it is currently running.
+    pub fn stop(&self) {
+        if let Some(handle) = self
+            .task_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    /// Takes over the `hints` section of an already validated sampler,
+    /// starting or stopping the background task to match the new enabled state.
+    pub fn reconfigure(self: &Arc<Self>, next: &Self) {
         *self.settings.write().unwrap() = next.settings.read().unwrap().clone();
         self.set_enabled(next.is_enabled());
+        self.sync_task();
     }
 
     /// Marks this node as draining; subsequent hints immediately carry `FLAG_DRAINING`.
@@ -214,13 +262,40 @@ impl NodeLoadSampler {
         Some(hint)
     }
 
-    /// Starts the background sampling loop; stops automatically once all strong references drop.
+    /// Registers the metrics registry and starts the background sampling loop
+    /// only if `hints` are enabled. When disabled, no task is spawned; a later
+    /// [`reconfigure`](Self::reconfigure) that enables `hints` will spawn it.
     pub fn start(self: &Arc<Self>, metrics: Arc<MetricsRegistry>) {
-        // Runs even when disabled: a hot-reload may enable hints later.
+        {
+            let mut state = self.task_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.metrics = Some(metrics);
+        }
+        self.sync_task();
+    }
+
+    /// Reconciles the background sampling task with `self.is_enabled()`.
+    fn sync_task(self: &Arc<Self>) {
+        let mut state = self.task_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_enabled() {
+            if let Some(handle) = state.handle.take() {
+                handle.abort();
+            }
+            return;
+        }
+        if state.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let Some(metrics) = state.metrics.clone() else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
         let weak = Arc::downgrade(self);
         let mut settings = self.settings.read().unwrap().clone();
 
-        tokio::spawn(async move {
+        let join_handle = rt.spawn(async move {
             let mut ticker = tokio::time::interval(settings.sample_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -333,6 +408,7 @@ impl NodeLoadSampler {
                 sampler.current.store(hint.to_u64(), Ordering::Relaxed);
             }
         });
+        state.handle = Some(join_handle.abort_handle());
     }
 }
 
@@ -696,5 +772,68 @@ mod tests {
 
         sampler.set_enabled(false);
         assert!(sampler.current_hint().is_none());
+    }
+
+    #[tokio::test]
+    async fn sampler_lazy_startup_and_reload_lifecycle() {
+        let metrics = Arc::new(MetricsRegistry::default());
+
+        // 1. Disabled by default: start() MUST NOT spawn a background task.
+        let sampler = Arc::new(NodeLoadSampler::default());
+        assert!(!sampler.is_enabled());
+        sampler.start(metrics.clone());
+        assert!(
+            !sampler.is_task_running(),
+            "sampler task must not be spawned when hints are disabled"
+        );
+
+        // 2. Hot-reload enabling hints spawns the background task.
+        let enabled_cfg = NodeLoadSampler::new(&HintsConfig {
+            enabled: true,
+            sample_interval_ms: 200,
+            ..Default::default()
+        })
+        .unwrap();
+        sampler.reconfigure(&enabled_cfg);
+        assert!(sampler.is_enabled());
+        assert!(
+            sampler.is_task_running(),
+            "sampler task must start when reconfigured to enabled"
+        );
+
+        // 3. Reconfiguring while already enabled keeps the task running.
+        let updated_cfg = NodeLoadSampler::new(&HintsConfig {
+            enabled: true,
+            bandwidth: "1Gbit".into(),
+            sample_interval_ms: 500,
+            ..Default::default()
+        })
+        .unwrap();
+        sampler.reconfigure(&updated_cfg);
+        assert!(sampler.is_task_running());
+
+        // 4. Hot-reload disabling hints cleanly aborts/stops the task.
+        let disabled_cfg = NodeLoadSampler::default();
+        sampler.reconfigure(&disabled_cfg);
+        assert!(!sampler.is_enabled());
+        // Yield once so the aborted task transitions to finished if observed.
+        tokio::task::yield_now().await;
+        assert!(
+            !sampler.is_task_running(),
+            "sampler task must stop when reconfigured to disabled"
+        );
+
+        // 5. Re-enabling hints after disabling spawns a fresh task.
+        sampler.reconfigure(&enabled_cfg);
+        assert!(sampler.is_enabled());
+        assert!(
+            sampler.is_task_running(),
+            "sampler task must restart when re-enabled"
+        );
+
+        // 6. Explicit stop() halts the task cleanly.
+        sampler.stop();
+        tokio::task::yield_now().await;
+        assert!(!sampler.is_task_running());
     }
 }

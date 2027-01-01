@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::{api, backend::Backend, balancer, config, net_monitor, reload, state, tblocker};
+use crate::{api, backend::Backend, config, net_monitor, reload, state, tblocker};
 
 type NetworkHook = dyn Fn() + Send + Sync;
 
@@ -374,12 +374,18 @@ impl Instance {
                             }
                         }),
                     );
-                    let reloader = Arc::new(reload::ConfigReloader::new(
-                        Vec::new(),
-                        cfg.state.clone(),
-                        cfg.backend.clone(),
-                        cfg.cert_reloader.clone(),
-                    ));
+                    let reloader = Arc::new(
+                        reload::ConfigReloader::new(
+                            Vec::new(),
+                            cfg.state.clone(),
+                            cfg.backend.clone(),
+                            cfg.cert_reloader.clone(),
+                        )
+                        .with_observatory_hooks(
+                            cfg.state.stats.clone(),
+                            observatory_refresh.clone(),
+                        ),
+                    );
                     let start_res: Result<()> = async {
                         Box::pin(reloader.start_initial(&mut cfg)).await?;
                         // The embedded path has no raw profile here; the parsed
@@ -387,14 +393,6 @@ impl Instance {
                         reloader
                             .remember_initial(std::collections::HashMap::new())
                             .await;
-                        if matches!(cfg.backend.as_ref(), Backend::Native(_)) {
-                            services.spawn(balancer::observe_supervise(
-                                cfg.backend.clone(),
-                                Some(cfg.state.stats.clone()),
-                                Some(observatory_refresh.clone()),
-                                shutdown_rx.clone(),
-                            ));
-                        }
                         services.spawn(crate::sweep_bans_periodically(
                             std::time::Duration::from_secs(60),
                         ));
