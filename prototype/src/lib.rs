@@ -1,4 +1,5 @@
 pub mod abi;
+pub mod acme;
 pub mod address;
 pub mod anytls;
 mod api;

@@ -957,7 +957,10 @@ const TLS_SETTINGS_FIELDS: &[&str] = &[
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InboundTlsSettings {
+    #[serde(default)]
     certificates: Vec<InboundTlsCertificate>,
+    #[serde(default)]
+    pub(crate) acme: Option<crate::acme::AcmeConfig>,
     // Xray accepts serverName on inbound TLS. With a single certificate it
     // does not affect certificate selection; retain strict parsing elsewhere.
     #[serde(default)]
@@ -1096,6 +1099,55 @@ impl InboundTlsSettings {
         }
         let provider = tls_provider(&self.min_version, &self.max_version)?;
         self.keep_server_certificates();
+
+        let acme_cfg = self.acme.take().filter(|a| a.enabled);
+        let acme_paths = if let Some(ref acme) = acme_cfg {
+            let existing_paths = self.certificates.iter().find_map(|c| {
+                match (&c.certificate_file, &c.key_file) {
+                    (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
+                    _ => None,
+                }
+            });
+            let (cert_path, key_path) = existing_paths.unwrap_or_else(|| {
+                let (c, k) = acme.default_cert_paths();
+                if self.certificates.is_empty() {
+                    self.certificates.push(InboundTlsCertificate {
+                        certificate: None,
+                        certificate_file: Some(c.clone()),
+                        key: None,
+                        key_file: Some(k.clone()),
+                        ocsp_stapling: 0,
+                        one_time_loading: false,
+                        _usage: String::new(),
+                        _build_chain: false,
+                    });
+                }
+                (c, k)
+            });
+            // Run startup check/issuance gracefully without ever crashing core startup.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let acme_clone = acme.clone();
+                let cp = cert_path.clone();
+                let kp = key_path.clone();
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(crate::acme::ensure_certificate_graceful(
+                            &acme_clone,
+                            &cp,
+                            &kp,
+                        ))
+                    });
+                } else {
+                    handle.spawn(async move {
+                        crate::acme::ensure_certificate_graceful(&acme_clone, &cp, &kp).await;
+                    });
+                }
+            }
+            Some((cert_path, key_path))
+        } else {
+            None
+        };
+
         ensure!(
             !self.certificates.is_empty(),
             "expected at least one inbound TLS certificate"
@@ -1118,6 +1170,8 @@ impl InboundTlsSettings {
                 reload_paths.push(key.clone());
             }
         }
+        let fallback_provider = provider.clone();
+        let fallback_alpn = alpn.clone();
         let source = CertificateSource {
             certificates,
             provider,
@@ -1132,13 +1186,27 @@ impl InboundTlsSettings {
         };
         let acceptor = if reload_paths.is_empty() {
             crate::cert_reload::ReloadableTlsAcceptor::static_config(build()?)
+        } else if let Some(ref acme) = acme_cfg {
+            let fallback = crate::acme::build_fallback_self_signed_config(
+                &fallback_provider,
+                &acme.domains,
+                &fallback_alpn,
+            )?;
+            crate::cert_reload::ReloadableTlsAcceptor::from_file_paths_or_fallback(
+                reload_paths,
+                build,
+                fallback,
+            )
         } else {
             crate::cert_reload::ReloadableTlsAcceptor::from_file_paths(reload_paths, build)?
         };
-        Ok(ResolvedInboundTls {
-            acceptor: Arc::new(acceptor),
-            ech,
-        })
+        let acceptor = Arc::new(acceptor);
+        if let (Some(acme), Some((cert_path, key_path))) = (acme_cfg, acme_paths)
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            crate::acme::spawn_renewal_task(acme, cert_path, key_path, Arc::clone(&acceptor));
+        }
+        Ok(ResolvedInboundTls { acceptor, ech })
     }
 
     pub(crate) fn parse_ech_server_config(
