@@ -165,6 +165,8 @@ pub struct NaiveInboundConfig {
     pub transport: NaiveTransport,
     #[serde(default)]
     pub users: Vec<NaiveUser>,
+    #[serde(default)]
+    pub allow_anonymous: bool,
     #[serde(default = "default_true")]
     pub padding: bool,
     #[serde(default)]
@@ -179,6 +181,7 @@ impl Default for NaiveInboundConfig {
             port: 0,
             transport: NaiveTransport::H2,
             users: Vec::new(),
+            allow_anonymous: false,
             padding: true,
             extra_headers: HashMap::new(),
         }
@@ -820,11 +823,17 @@ impl NaiveInbound {
 
     /// Authenticates an incoming `CONNECT` request's headers.
     ///
-    /// If `config.users` is empty, returns `Ok(None)` without requiring credentials.
+    /// If `config.users` is empty and `config.allow_anonymous` is true, returns `Ok(None)`.
+    /// If `config.users` is empty without `allow_anonymous`, rejects the request.
     /// Otherwise requires a valid `Proxy-Authorization: Basic ...` header.
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<Option<NaiveUser>> {
         if self.config.users.is_empty() {
-            return Ok(None);
+            if self.config.allow_anonymous {
+                return Ok(None);
+            }
+            return Err(anyhow!(
+                "naive inbound has no configured users (set allowAnonymous=true to permit unauthenticated access)"
+            ));
         }
         let auth_val = headers
             .get(PROXY_AUTHORIZATION)
@@ -1483,6 +1492,25 @@ mod tests {
         assert_eq!(
             xcommon::quic_fingerprint::QUIC_CHROME.initial_max_stream_data_bidi_local,
             6_291_456
+        );
+    }
+
+    #[test]
+    fn naive_authenticate_rejects_empty_users_unless_allow_anonymous() {
+        let headers = HeaderMap::new();
+        let default_inbound = NaiveInbound::new(NaiveInboundConfig::default());
+        assert!(
+            default_inbound.authenticate(&headers).is_err(),
+            "empty users without allow_anonymous must reject"
+        );
+
+        let anon_inbound = NaiveInbound::new(NaiveInboundConfig {
+            allow_anonymous: true,
+            ..Default::default()
+        });
+        assert!(
+            anon_inbound.authenticate(&headers).unwrap().is_none(),
+            "empty users with allow_anonymous=true should permit anonymous access"
         );
     }
 }

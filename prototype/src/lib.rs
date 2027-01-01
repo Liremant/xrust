@@ -118,7 +118,40 @@ use vless::read_target_allow_zero_port;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INBOUND_CONNECTIONS: usize = 32_768;
+const MAX_FALLBACK_CONNECTIONS_CAP: usize = 4_096;
 const LISTEN_BACKLOG: i32 = 65_535;
+
+pub(crate) fn parse_max_inbound_connections(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_INBOUND_CONNECTIONS)
+}
+
+pub(crate) fn max_inbound_connections() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_max_inbound_connections(std::env::var("XRUST_MAX_INBOUND_CONNECTIONS").ok().as_deref())
+    })
+}
+
+pub(crate) fn parse_max_fallback_connections(raw: Option<&str>, inbound_limit: usize) -> usize {
+    let default_limit = (inbound_limit / 4).clamp(1, MAX_FALLBACK_CONNECTIONS_CAP);
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(inbound_limit.max(1)))
+        .unwrap_or(default_limit)
+}
+
+fn fallback_slots() -> &'static Semaphore {
+    static SLOTS: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let limit = parse_max_fallback_connections(
+            std::env::var("XRUST_MAX_FALLBACK_CONNECTIONS").ok().as_deref(),
+            max_inbound_connections(),
+        );
+        Semaphore::new(limit)
+    })
+}
 
 fn remnanode_api_socket(configured: Option<String>, environment: Option<String>) -> Option<String> {
     configured.or_else(|| {
@@ -1166,7 +1199,7 @@ pub(crate) async fn serve_unix(
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let slots = Arc::new(Semaphore::new(max_inbound_connections()));
     let (tag, label) = {
         let cur = live.read().unwrap();
         (cur.tag.clone(), cur.transport.label())
@@ -1247,7 +1280,7 @@ pub(crate) async fn serve_http3(
         "transport/internet/splithttp",
         &format!("listening udp (HTTP/3) on {}", endpoint.local_addr()?),
     );
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let slots = Arc::new(tokio::sync::Semaphore::new(max_inbound_connections()));
     let (tag, label) = {
         let cur = live.read().unwrap();
         (cur.tag.clone(), cur.transport.label())
@@ -1542,6 +1575,9 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 listener,
             };
             let mut target = site.open_with_retry(&[]).await?;
+            let _fallback_slot = fallback_slots()
+                .try_acquire()
+                .map_err(|_| anyhow::anyhow!("fallback connection limit reached"))?;
             let (mut client_read, mut client_write) = tokio::io::split(stream);
             let (mut target_read, mut target_write) = tokio::io::split(target.io());
             let progress = half_close::Progress::default();
@@ -1558,7 +1594,13 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Ok::<_, anyhow::Error>(())
             };
             half_close::until_idle(
-                half_close::join(up, down, progress.clone()),
+                half_close::join_with_timeouts(
+                    up,
+                    down,
+                    progress.clone(),
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                ),
                 progress.clone(),
                 FALLBACK_CONN_IDLE,
             )
@@ -2167,6 +2209,8 @@ async fn accept_reality<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 /// Xray `connIdle` default; bounds fallback/probe pass-through so a silent peer cannot pin a slot.
 const FALLBACK_CONN_IDLE: Duration = Duration::from_secs(300);
+/// Short half-close/drain timeout after one side sends FIN in unauthenticated fallback pass-through.
+const FALLBACK_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut socket: Io,
@@ -2174,6 +2218,9 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     limits: fallback_limit::Limits,
     fragment: Option<&finalmask::Fragment>,
 ) -> Result<()> {
+    let _fallback_slot = fallback_slots()
+        .try_acquire()
+        .map_err(|_| anyhow::anyhow!("fallback connection limit reached"))?;
     if let (Some(fragment), false) = (fragment, limits.enabled()) {
         let (mut client_read, mut client_write) = tokio::io::split(socket);
         let (mut site_read, mut site_write) = tokio::io::split(site.io());
@@ -2196,7 +2243,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             Ok::<_, anyhow::Error>(())
         };
         half_close::until_idle(
-            half_close::join(up, down, progress.clone()),
+            half_close::join_with_timeouts(
+                up,
+                down,
+                progress.clone(),
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+            ),
             progress.clone(),
             FALLBACK_CONN_IDLE,
         )
@@ -2228,7 +2281,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             Ok::<_, anyhow::Error>(())
         };
         half_close::until_idle(
-            half_close::join(up, down, progress.clone()),
+            half_close::join_with_timeouts(
+                up,
+                down,
+                progress.clone(),
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+            ),
             progress.clone(),
             FALLBACK_CONN_IDLE,
         )
@@ -2241,7 +2300,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 && let Some(tcp) =
                     (&mut socket as &mut dyn std::any::Any).downcast_mut::<TcpStream>()
             {
-                splice::copy_tcp(tcp, &mut site, FALLBACK_CONN_IDLE).await?;
+                splice::copy_tcp_with_half_close(
+                    tcp,
+                    &mut site,
+                    FALLBACK_CONN_IDLE,
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                )
+                .await?;
             } else {
                 let (mut cr, mut cw) = tokio::io::split(socket);
                 let (mut sr, mut sw) = site.split();
@@ -2259,7 +2324,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     Ok::<_, anyhow::Error>(())
                 };
                 half_close::until_idle(
-                    half_close::join(up, down, progress.clone()),
+                    half_close::join_with_timeouts(
+                        up,
+                        down,
+                        progress.clone(),
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                    ),
                     progress.clone(),
                     FALLBACK_CONN_IDLE,
                 )
@@ -2284,7 +2355,13 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Ok::<_, anyhow::Error>(())
             };
             half_close::until_idle(
-                half_close::join(up, down, progress.clone()),
+                half_close::join_with_timeouts(
+                    up,
+                    down,
+                    progress.clone(),
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                ),
                 progress.clone(),
                 FALLBACK_CONN_IDLE,
             )
@@ -4252,5 +4329,78 @@ mod listen_sockopt_tests {
         let parts = crate::config::parse_reload_parts(profile("0.0.0.0")).unwrap();
         let listener = bind(&parts.inbounds[0], parts.inbounds[0].addresses[0]).unwrap();
         assert!(!SockRef::from(&listener).only_v6().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod inbound_limit_tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_inbound_connections_defaults_and_overrides() {
+        assert_eq!(parse_max_inbound_connections(None), MAX_INBOUND_CONNECTIONS);
+        assert_eq!(
+            parse_max_inbound_connections(Some("")),
+            MAX_INBOUND_CONNECTIONS
+        );
+        assert_eq!(
+            parse_max_inbound_connections(Some("0")),
+            MAX_INBOUND_CONNECTIONS
+        );
+        assert_eq!(
+            parse_max_inbound_connections(Some("invalid")),
+            MAX_INBOUND_CONNECTIONS
+        );
+        assert_eq!(parse_max_inbound_connections(Some("8192")), 8_192);
+        assert_eq!(parse_max_inbound_connections(Some(" 65536 ")), 65_536);
+    }
+
+    #[test]
+    fn parse_max_fallback_connections_bounds_unauthenticated_budget() {
+        // Default is 1/4 of inbound limit, capped at MAX_FALLBACK_CONNECTIONS_CAP.
+        assert_eq!(
+            parse_max_fallback_connections(None, 32_768),
+            MAX_FALLBACK_CONNECTIONS_CAP
+        );
+        assert_eq!(parse_max_fallback_connections(None, 1_000), 250);
+        assert_eq!(parse_max_fallback_connections(None, 2), 1);
+        // Explicit override is clamped to inbound_limit.
+        assert_eq!(parse_max_fallback_connections(Some("512"), 32_768), 512);
+        assert_eq!(parse_max_fallback_connections(Some("99999"), 1_000), 1_000);
+        assert_eq!(parse_max_fallback_connections(Some("0"), 1_000), 250);
+    }
+
+    #[tokio::test]
+    async fn copy_tcp_with_half_close_exits_promptly_after_target_fin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, (mut relay_client, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let (mut relay_target, (mut target, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+
+        // Target closes immediately (sends FIN), while client stays silent and open.
+        target.shutdown().await.unwrap();
+        drop(target);
+
+        let started = Instant::now();
+        let res = splice::copy_tcp_with_half_close(
+            &mut relay_client,
+            &mut relay_target,
+            Duration::from_secs(300),
+            Duration::from_millis(80),
+        )
+        .await;
+        drop(client);
+
+        assert!(
+            res.is_err(),
+            "silent client after target FIN should time out promptly"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "half-close drain took too long: {:?}",
+            started.elapsed()
+        );
     }
 }
