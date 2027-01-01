@@ -21,7 +21,6 @@ async fn vless(port: u16, user: Uuid, command: u8, target: u16) -> TcpStream {
     request.push(1);
     request.extend(LOCAL.octets());
     stream.write_all(&request).await.unwrap();
-    assert_eq!(stream.read_u16().await.unwrap(), 0);
     stream
 }
 
@@ -91,6 +90,7 @@ async fn run() {
     let (n, peer) = socket.recv_from(&mut buffer).await.unwrap();
     assert_eq!(&buffer[..n], dns);
     socket.send_to(dns, peer).await.unwrap();
+    assert_eq!(relay.read_u16().await.unwrap(), 0);
     assert_eq!(relay.read_u16().await.unwrap(), dns.len() as u16);
     relay.read_exact(&mut buffer[..n]).await.unwrap();
     assert_eq!(&buffer[..n], dns);
