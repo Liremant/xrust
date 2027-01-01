@@ -30,7 +30,7 @@ pub const DEFAULT_BUF_SIZE: usize = 64 * 1024;
 /// Maximum number of fixed registered buffers per ring.
 pub const MAX_REGISTERED_BUFFERS: usize = 64;
 /// Default number of fixed registered buffers per ring.
-pub const DEFAULT_REGISTERED_BUFFERS: usize = 2;
+pub const DEFAULT_REGISTERED_BUFFERS: usize = 1;
 
 /// Configuration for the experimental `io_uring` relay path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,9 +261,20 @@ pub async fn copy_shaped(
 }
 
 /// Bidirectional TCP relay using the process-wide `IoUringConfig`, automatically
-/// falling back to `crate::splice::copy_tcp` or `crate::half_close::copy`.
+/// falling back to `crate::splice::copy_tcp_splice_only` or `crate::half_close::copy`.
 pub async fn copy_tcp(a: &mut TcpStream, b: &mut TcpStream, idle: Duration) -> io::Result<Backend> {
-    copy_tcp_with_config(a, b, idle, global_config()).await
+    copy_tcp_with_half_close(a, b, idle, crate::half_close::IDLE_AFTER_FIN).await
+}
+
+/// Bidirectional TCP relay using the process-wide `IoUringConfig` and explicit
+/// half-close timeout.
+pub async fn copy_tcp_with_half_close(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    idle: Duration,
+    half_close_timeout: Duration,
+) -> io::Result<Backend> {
+    copy_tcp_with_config_and_half_close(a, b, idle, half_close_timeout, global_config()).await
 }
 
 /// Bidirectional TCP relay with an explicit [`IoUringConfig`].
@@ -273,40 +284,60 @@ pub async fn copy_tcp_with_config(
     idle: Duration,
     config: &IoUringConfig,
 ) -> io::Result<Backend> {
+    copy_tcp_with_config_and_half_close(a, b, idle, crate::half_close::IDLE_AFTER_FIN, config).await
+}
+
+/// Bidirectional TCP relay with explicit [`IoUringConfig`] and half-close timeout.
+pub async fn copy_tcp_with_config_and_half_close(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    idle: Duration,
+    half_close_timeout: Duration,
+    config: &IoUringConfig,
+) -> io::Result<Backend> {
     if config.enabled && kernel_supported() {
         let cfg = config.sanitized();
-        if imp::try_copy_tcp(a, b, idle, &cfg).await? {
+        if imp::try_copy_tcp(a, b, idle, half_close_timeout, &cfg).await? {
             return Ok(Backend::IoUring);
         }
     }
     if crate::splice::enabled() {
-        crate::splice::copy_tcp(a, b, idle).await?;
+        crate::splice::copy_tcp_splice_only(a, b, idle, half_close_timeout).await?;
         return Ok(Backend::Splice);
     }
-    copy_tcp_tokio(a, b, idle).await?;
+    copy_tcp_tokio(a, b, idle, half_close_timeout).await?;
     Ok(Backend::TokioCopy)
 }
 
-async fn copy_tcp_tokio(a: &mut TcpStream, b: &mut TcpStream, idle: Duration) -> io::Result<()> {
+async fn copy_tcp_tokio(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    idle: Duration,
+    half_close_timeout: Duration,
+) -> io::Result<()> {
     let (mut a_read, mut a_write) = a.split();
     let (mut b_read, mut b_write) = b.split();
     let progress = crate::half_close::Progress::default();
     let up_progress = progress.clone();
     let up = async {
-        let mut reader = up_progress.reader(&mut a_read);
-        crate::half_close::copy(&mut reader, &mut b_write).await?;
+        crate::half_close::copy_progress(&mut a_read, &mut b_write, up_progress).await?;
         let _ = b_write.shutdown().await;
         Ok::<_, io::Error>(())
     };
     let down_progress = progress.clone();
     let down = async {
-        let mut reader = down_progress.reader(&mut b_read);
-        crate::half_close::copy(&mut reader, &mut a_write).await?;
+        crate::half_close::copy_progress(&mut b_read, &mut a_write, down_progress).await?;
         let _ = a_write.shutdown().await;
         Ok::<_, io::Error>(())
     };
     crate::half_close::until_idle(
-        crate::half_close::join(up, down, progress.clone()),
+        crate::half_close::join_with_timeouts(
+            up,
+            down,
+            progress.clone(),
+            half_close_timeout,
+            half_close_timeout,
+        ),
         progress,
         idle,
     )
@@ -328,6 +359,7 @@ mod imp {
     use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::ptr;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
@@ -571,10 +603,59 @@ mod imp {
         cq_off: IoCqringOffsets,
         sq_entries: u32,
         sqpoll: bool,
+        req_entries: u32,
+        req_sqpoll: bool,
+        req_buf_size: usize,
+        req_registered: bool,
         buffers: Vec<Box<[u8]>>,
         registered: bool,
         tainted: bool,
         next_user_data: u64,
+    }
+
+    const RING_POOL_LIMIT: usize = 64;
+    static RING_POOL: Mutex<Vec<Ring>> = Mutex::new(Vec::new());
+
+    struct RingLease(Option<Ring>);
+
+    impl RingLease {
+        fn acquire(config: &IoUringConfig) -> io::Result<Self> {
+            let cfg = config.sanitized();
+            let req_registered = cfg.registered_buffers > 0;
+            let reused = {
+                let mut pool = RING_POOL.lock().unwrap();
+                pool.iter()
+                    .position(|r| {
+                        r.req_entries == cfg.ring_entries
+                            && r.req_sqpoll == cfg.sqpoll
+                            && r.req_buf_size == cfg.buf_size
+                            && r.req_registered == req_registered
+                    })
+                    .map(|idx| pool.swap_remove(idx))
+            };
+            let ring = match reused {
+                Some(r) => r,
+                None => Ring::new(&cfg)?,
+            };
+            Ok(Self(Some(ring)))
+        }
+
+        fn as_mut(&mut self) -> &mut Ring {
+            self.0.as_mut().expect("active io_uring lease")
+        }
+    }
+
+    impl Drop for RingLease {
+        fn drop(&mut self) {
+            if let Some(ring) = self.0.take()
+                && !ring.tainted
+            {
+                let mut pool = RING_POOL.lock().unwrap();
+                if pool.len() < RING_POOL_LIMIT {
+                    pool.push(ring);
+                }
+            }
+        }
     }
 
     impl Ring {
@@ -621,7 +702,8 @@ mod imp {
             let sqes_len = (params.sq_entries as usize) * size_of::<IoUringSqe>();
             let sqes = MmapRegion::map(fd.as_raw_fd(), sqes_len, IORING_OFF_SQES)?;
 
-            let buf_count = cfg.registered_buffers.max(1);
+            // Each ring only uses buffer index 0 in copy_shaped; avoid pinning unused fixed buffers.
+            let buf_count = 1usize;
             let mut buffers: Vec<Box<[u8]>> = (0..buf_count)
                 .map(|_| vec![0u8; cfg.buf_size].into_boxed_slice())
                 .collect();
@@ -655,6 +737,10 @@ mod imp {
                 cq_off: params.cq_off,
                 sq_entries: params.sq_entries,
                 sqpoll,
+                req_entries: cfg.ring_entries,
+                req_sqpoll: cfg.sqpoll,
+                req_buf_size: cfg.buf_size,
+                req_registered: cfg.registered_buffers > 0,
                 buffers,
                 registered,
                 tainted: false,
@@ -824,18 +910,14 @@ mod imp {
         }
     }
 
-    pub async fn copy_shaped(
+    async fn copy_shaped_with_ring(
         input: &TcpStream,
         output: &TcpStream,
-        config: &IoUringConfig,
+        mut ring_lease: RingLease,
         shaper: Option<(&crate::state::Meter, bool)>,
         mut written: impl FnMut(usize),
     ) -> io::Result<Transfer> {
-        let mut ring = match Ring::new(config) {
-            Ok(ring) => ring,
-            Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
-            Err(err) => return Err(err),
-        };
+        let ring = ring_lease.as_mut();
         let buf_cap = ring.buffers[0].len();
         loop {
             let chunk = shaper
@@ -873,7 +955,9 @@ mod imp {
                     Err(err) => return Err(err),
                 };
                 offset += n;
-                written(n);
+            }
+            if read_n != 0 {
+                written(read_n);
             }
 
             if let Some((meter, uplink)) = shaper {
@@ -885,30 +969,50 @@ mod imp {
         }
     }
 
+    pub async fn copy_shaped(
+        input: &TcpStream,
+        output: &TcpStream,
+        config: &IoUringConfig,
+        shaper: Option<(&crate::state::Meter, bool)>,
+        written: impl FnMut(usize),
+    ) -> io::Result<Transfer> {
+        let ring = match RingLease::acquire(config) {
+            Ok(ring) => ring,
+            Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
+            Err(err) => return Err(err),
+        };
+        copy_shaped_with_ring(input, output, ring, shaper, written).await
+    }
+
     pub async fn try_copy_tcp(
         a: &mut TcpStream,
         b: &mut TcpStream,
         idle: Duration,
+        half_close_timeout: Duration,
         config: &IoUringConfig,
     ) -> io::Result<bool> {
         use tokio::net::tcp::{ReadHalf, WriteHalf};
 
-        // Verify a ring can be created before committing to the io_uring path.
-        if let Err(err) = Ring::new(config) {
-            if unsupported(&err) {
-                return Ok(false);
-            }
-            return Err(err);
-        }
+        // Acquire the two pooled rings directly without an extra probe Ring::new.
+        let up_ring = match RingLease::acquire(config) {
+            Ok(ring) => ring,
+            Err(err) if unsupported(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let down_ring = match RingLease::acquire(config) {
+            Ok(ring) => ring,
+            Err(err) if unsupported(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
 
         let progress = crate::half_close::Progress::default();
         async fn relay(
             mut read: ReadHalf<'_>,
             mut write: WriteHalf<'_>,
-            config: &IoUringConfig,
+            ring: RingLease,
             progress: crate::half_close::Progress,
         ) -> io::Result<()> {
-            match copy_shaped(read.as_ref(), write.as_ref(), config, None, |n| {
+            match copy_shaped_with_ring(read.as_ref(), write.as_ref(), ring, None, |n| {
                 progress.add(n)
             })
             .await?
@@ -916,12 +1020,10 @@ mod imp {
                 Transfer::Complete => {}
                 Transfer::Buffered(tail) => {
                     write.write_all(&tail).await?;
-                    let mut reader = progress.reader(&mut read);
-                    crate::half_close::copy(&mut reader, &mut write).await?;
+                    crate::half_close::copy_progress(&mut read, &mut write, progress).await?;
                 }
                 Transfer::Fallback => {
-                    let mut reader = progress.reader(&mut read);
-                    crate::half_close::copy(&mut reader, &mut write).await?;
+                    crate::half_close::copy_progress(&mut read, &mut write, progress).await?;
                 }
             }
             write.shutdown().await
@@ -929,13 +1031,16 @@ mod imp {
 
         let (a_read, a_write) = a.split();
         let (b_read, b_write) = b.split();
-        let up = relay(a_read, b_write, config, progress.clone());
-        let down = relay(b_read, a_write, config, progress.clone());
+        let up = relay(a_read, b_write, up_ring, progress.clone());
+        let down = relay(b_read, a_write, down_ring, progress.clone());
         crate::half_close::until_idle(
-            async move {
-                tokio::try_join!(up, down)?;
-                Ok::<(), io::Error>(())
-            },
+            crate::half_close::join_with_timeouts(
+                up,
+                down,
+                progress.clone(),
+                half_close_timeout,
+                half_close_timeout,
+            ),
             progress,
             idle,
         )
@@ -976,6 +1081,7 @@ mod imp {
         _a: &mut TcpStream,
         _b: &mut TcpStream,
         _idle: Duration,
+        _half_close_timeout: Duration,
         _config: &IoUringConfig,
     ) -> io::Result<bool> {
         Ok(false)

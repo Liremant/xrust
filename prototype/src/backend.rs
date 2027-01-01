@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +18,7 @@ use crate::sniff::{Detected, Sniffing};
 use crate::vision;
 
 static CLASH_API: RwLock<Option<Arc<ClashApiState>>> = RwLock::new(None);
+static CLASH_API_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any> Tunnel for T {}
@@ -46,11 +48,16 @@ impl Backend {
 
     /// Sets or clears the live [`ClashApiState`] without changing the `Backend` enum layout.
     pub fn set_clash_api(&self, clash_api: Option<Arc<ClashApiState>>) {
+        let enabled = clash_api.is_some();
         *CLASH_API.write().unwrap_or_else(|e| e.into_inner()) = clash_api;
+        CLASH_API_ENABLED.store(enabled, Ordering::Release);
     }
 
     /// Returns the currently attached [`ClashApiState`], if any.
     pub fn clash_api(&self) -> Option<Arc<ClashApiState>> {
+        if !CLASH_API_ENABLED.load(Ordering::Acquire) {
+            return None;
+        }
         CLASH_API.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -97,11 +104,9 @@ impl Backend {
                             route.balancer = None;
                         }
                     }
-                    let mut tried = vec![route.tag.clone()];
-                    let has_alt = route
-                        .balancer
-                        .as_deref()
-                        .is_some_and(|b| router.has_balancer_alternative(b, &tried));
+                    let has_alt = route.balancer.as_deref().is_some_and(|b| {
+                        router.has_balancer_alternative(b, std::slice::from_ref(&route.tag))
+                    });
                     let started = tokio::time::Instant::now();
                     let first_res = if has_alt {
                         match timeout(
@@ -151,6 +156,8 @@ impl Backend {
                         Err(first_err) => {
                             router.report_dial_failure(&route.tag, &route.egress);
                             if let Some(balancer_tag) = route.balancer.as_deref() {
+                                let mut tried = Vec::with_capacity(1 + MAX_BALANCER_RETRIES);
+                                tried.push(route.tag.clone());
                                 for _ in 0..MAX_BALANCER_RETRIES {
                                     let Some((alt_tag, alt_egress, alt_addrs)) = router
                                         .pick_balancer_retry(
@@ -542,104 +549,401 @@ impl AsyncWrite for Http403Stream {
 /// Xray waits this long for the first bytes to send along with the request header.
 const FIRST_PAYLOAD: Duration = Duration::from_millis(500);
 
-/// The client side of Vision: pads the upload, unpads the download.
+/// The client side of Vision: pads the upload, unpads the download directly
+/// inline over `TlsStream` with no intermediate `duplex` pipe or extra task.
 /// `header` is the VLESS request, not yet sent.
 pub fn vision_cascade<Io>(
     stream: crate::tls_stream::TlsStream<rustls::ClientSide, Io>,
     id: Uuid,
     header: Vec<u8>,
     hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
-) -> tokio::io::DuplexStream
+) -> VisionCascadeStream<Io>
 where
     Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (client, bridge) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        let direct_read = stream.direct_read_control();
-        let direct_write = stream.direct_write_switch();
-        // Both directions feed one filter: the ServerHello comes with the download.
-        let encoder = Mutex::new(vision::Encoder::new(id, direct_write.is_some()));
-        let (mut remote_read, mut remote_write) = tokio::io::split(stream);
-        let (mut from_client, mut to_client) = tokio::io::split(bridge);
-        let progress = crate::half_close::Progress::default();
-        let uplink = async {
-            let mut first = vec![0; 64 * 1024];
-            let mut request = header;
-            let mut switch = false;
-            let mut raw_tail = None;
-            match timeout(FIRST_PAYLOAD, from_client.read(&mut first)).await {
-                Ok(size) => {
-                    let size = size?;
-                    if size != 0 {
-                        progress.add(size);
-                        let output = encoder.lock().unwrap().encode(&first[..size]);
-                        request.extend(output.bytes);
-                        switch = output.switch_to_direct;
-                        if switch && output.raw_tail_start < size {
-                            raw_tail = Some((output.raw_tail_start, size));
+    let direct_read = stream.direct_read_control();
+    let direct_write = stream.direct_write_switch();
+    let encoder = vision::Encoder::new(id, direct_write.is_some());
+    VisionCascadeStream {
+        stream,
+        id,
+        encoder,
+        direct_read,
+        direct_write,
+        header: Some(header),
+        first_timer: Some(Box::pin(tokio::time::sleep(FIRST_PAYLOAD))),
+        pending_out: Vec::new(),
+        pending_pos: 0,
+        pending_switch_direct: false,
+        pending_raw_tail: Vec::new(),
+        pending_raw_pos: 0,
+        direct_tx: false,
+        read_header: RelayHeaderState::Prefix {
+            buf: [0; 2],
+            offset: 0,
+        },
+        hint_sink,
+        vision_read: CascadeReadState::Uuid {
+            buf: [0; 16],
+            pos: 0,
+        },
+    }
+}
+
+enum CascadeReadState {
+    Uuid { buf: [u8; 16], pos: usize },
+    Header { buf: [u8; 5], pos: usize },
+    Content { cmd: u8, left: usize, padding: usize },
+    Padding { cmd: u8, left: usize },
+    Passthrough,
+}
+
+pub struct VisionCascadeStream<Io> {
+    stream: crate::tls_stream::TlsStream<rustls::ClientSide, Io>,
+    id: Uuid,
+    encoder: vision::Encoder,
+    direct_read: Arc<AtomicBool>,
+    direct_write: Option<crate::tls_stream::DirectWrite>,
+    header: Option<Vec<u8>>,
+    first_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    pending_out: Vec<u8>,
+    pending_pos: usize,
+    pending_switch_direct: bool,
+    pending_raw_tail: Vec<u8>,
+    pending_raw_pos: usize,
+    direct_tx: bool,
+    read_header: RelayHeaderState,
+    hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
+    vision_read: CascadeReadState,
+}
+
+impl<Io: AsyncRead + AsyncWrite + Unpin> VisionCascadeStream<Io> {
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while self.pending_pos < self.pending_out.len() {
+            let n = ready!(
+                Pin::new(&mut self.stream).poll_write(cx, &self.pending_out[self.pending_pos..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.pending_pos += n;
+        }
+        if !self.pending_out.is_empty() {
+            self.pending_out.clear();
+            self.pending_pos = 0;
+        }
+        if self.pending_switch_direct {
+            ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
+            if let Some(direct) = self.direct_write.take() {
+                direct.switch.store(true, Ordering::Relaxed);
+            }
+            self.pending_switch_direct = false;
+            self.direct_tx = true;
+            // Release write scratch capacity once direct mode begins.
+            self.pending_out = Vec::new();
+        }
+        while self.pending_raw_pos < self.pending_raw_tail.len() {
+            let n = ready!(
+                Pin::new(&mut self.stream)
+                    .poll_write(cx, &self.pending_raw_tail[self.pending_raw_pos..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.pending_raw_pos += n;
+        }
+        if !self.pending_raw_tail.is_empty() {
+            self.pending_raw_tail = Vec::new();
+            self.pending_raw_pos = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn finish_read_frame(&mut self, cmd: u8) {
+        if cmd == 2 {
+            self.direct_read.store(true, Ordering::Relaxed);
+            self.vision_read = CascadeReadState::Passthrough;
+        } else if cmd != 0 {
+            self.vision_read = CascadeReadState::Passthrough;
+        } else {
+            self.vision_read = CascadeReadState::Header {
+                buf: [0; 5],
+                pos: 0,
+            };
+        }
+    }
+}
+
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionCascadeStream<Io> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        use std::future::Future;
+        let this = &mut *self;
+
+        // If the client has not written within FIRST_PAYLOAD (e.g. server-speaks-first),
+        // flush the VLESS header + an empty Vision frame so the server dials the origin.
+        if this.header.is_some()
+            && let Some(timer) = this.first_timer.as_mut()
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            this.first_timer = None;
+            if let Some(mut header) = this.header.take() {
+                header.extend(this.encoder.empty_frame());
+                this.pending_out = header;
+                this.pending_pos = 0;
+            }
+        }
+        if this.pending_pos < this.pending_out.len()
+            || this.pending_switch_direct
+            || this.pending_raw_pos < this.pending_raw_tail.len()
+        {
+            if let Poll::Ready(Err(err)) = this.poll_drain_write(cx) {
+                return Poll::Ready(Err(err));
+            }
+        }
+
+        // Strip VLESS response header + record optional response hint.
+        loop {
+            match &mut this.read_header {
+                RelayHeaderState::Prefix { buf, offset } => {
+                    while *offset < buf.len() {
+                        let mut hdr = ReadBuf::new(&mut buf[*offset..]);
+                        ready!(Pin::new(&mut this.stream).poll_read(cx, &mut hdr))?;
+                        if hdr.filled().is_empty() {
+                            return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                        }
+                        *offset += hdr.filled().len();
+                    }
+                    if buf[0] != 0 {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "unsupported VLESS response version",
+                        )));
+                    }
+                    let addons_len = usize::from(buf[1]);
+                    if addons_len == 0 {
+                        this.read_header = RelayHeaderState::Done;
+                        break;
+                    }
+                    this.read_header = RelayHeaderState::Addons {
+                        buf: vec![0; addons_len],
+                        offset: 0,
+                    };
+                }
+                RelayHeaderState::Addons { buf, offset } => {
+                    while *offset < buf.len() {
+                        let mut addons = ReadBuf::new(&mut buf[*offset..]);
+                        ready!(Pin::new(&mut this.stream).poll_read(cx, &mut addons))?;
+                        if addons.filled().is_empty() {
+                            return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                        }
+                        *offset += addons.filled().len();
+                    }
+                    if let Some((cache, tag)) = &this.hint_sink
+                        && let Ok(Some(hint)) = crate::hints::decode_response_addons(buf)
+                    {
+                        cache.record(tag, hint);
+                    }
+                    this.read_header = RelayHeaderState::Done;
+                    break;
+                }
+                RelayHeaderState::Done => break,
+            }
+        }
+
+        if dst.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            match &mut this.vision_read {
+                CascadeReadState::Uuid { buf, pos } => {
+                    let start = *pos;
+                    let mut rb = ReadBuf::new(&mut buf[start..]);
+                    ready!(Pin::new(&mut this.stream).poll_read(cx, &mut rb))?;
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    *pos += n;
+                    if *pos == 16 {
+                        if !bool::from(buf.ct_eq(this.id.as_bytes())) {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid Vision prefix",
+                            )));
+                        }
+                        this.vision_read = CascadeReadState::Header {
+                            buf: [0; 5],
+                            pos: 0,
+                        };
+                    }
+                }
+                CascadeReadState::Header { buf, pos } => {
+                    let start = *pos;
+                    let mut rb = ReadBuf::new(&mut buf[start..]);
+                    ready!(Pin::new(&mut this.stream).poll_read(cx, &mut rb))?;
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return if start == 0 {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()))
+                        };
+                    }
+                    *pos += n;
+                    if *pos == 5 {
+                        let cmd = buf[0];
+                        if cmd > 2 {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid Vision command",
+                            )));
+                        }
+                        let content = usize::from(u16::from_be_bytes([buf[1], buf[2]]));
+                        let padding = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+                        if content > 0 {
+                            this.vision_read = CascadeReadState::Content {
+                                cmd,
+                                left: content,
+                                padding,
+                            };
+                        } else if padding > 0 {
+                            this.vision_read = CascadeReadState::Padding { cmd, left: padding };
+                        } else {
+                            this.finish_read_frame(cmd);
                         }
                     }
                 }
-                Err(_) => request.extend(encoder.lock().unwrap().empty_frame()),
-            }
-            remote_write.write_all(&request).await?;
-            remote_write.flush().await?;
-            if let Some(direct) = direct_write.as_ref().filter(|_| switch) {
-                direct.switch.store(true, Ordering::Relaxed);
-                if let Some((start, end)) = raw_tail {
-                    remote_write.write_all(&first[start..end]).await?;
+                CascadeReadState::Content { cmd, left, padding } => {
+                    let limit = (*left).min(dst.remaining());
+                    let before = dst.filled().len();
+                    let mut limited = dst.take(limit);
+                    ready!(Pin::new(&mut this.stream).poll_read(cx, &mut limited))?;
+                    let n = limited.filled().len();
+                    let init = limited.initialized().len();
+                    drop(limited);
+                    // SAFETY: `limited` initialized `init` bytes in `dst`'s unfilled region.
+                    unsafe { dst.assume_init(init) };
+                    dst.advance(n);
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "incomplete Vision payload",
+                        )));
+                    }
+                    this.encoder.observe(&dst.filled()[before..before + n]);
+                    *left -= n;
+                    if *left == 0 {
+                        let c = *cmd;
+                        let p = *padding;
+                        if p > 0 {
+                            this.vision_read = CascadeReadState::Padding { cmd: c, left: p };
+                        } else {
+                            this.finish_read_frame(c);
+                        }
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                CascadeReadState::Padding { cmd, left } => {
+                    let mut discard = [0u8; 2048];
+                    let limit = (*left).min(discard.len());
+                    let mut rb = ReadBuf::new(&mut discard[..limit]);
+                    ready!(Pin::new(&mut this.stream).poll_read(cx, &mut rb))?;
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "incomplete Vision padding",
+                        )));
+                    }
+                    *left -= n;
+                    if *left == 0 {
+                        let c = *cmd;
+                        this.finish_read_frame(c);
+                    }
+                }
+                CascadeReadState::Passthrough => {
+                    let before = dst.filled().len();
+                    ready!(Pin::new(&mut this.stream).poll_read(cx, dst))?;
+                    if !this.encoder.finished() {
+                        let after = dst.filled().len();
+                        if after > before {
+                            this.encoder.observe(&dst.filled()[before..after]);
+                        }
+                    }
+                    return Poll::Ready(Ok(()));
                 }
             }
-            drop(first);
-            crate::relay_vision_padded(
-                &mut from_client,
-                &mut remote_write,
-                &encoder,
-                direct_write.filter(|_| !switch),
-                None,
-                &progress,
-            )
-            .await
-        };
-        let downlink = async {
-            if let Some(hint) = crate::go_router::read_response_hint(&mut remote_read).await?
-                && let Some((cache, tag)) = &hint_sink
-            {
-                cache.record(tag, hint);
-            }
-            let mut remote_tracked = progress.reader(&mut remote_read);
-            let mut observed = Observed {
-                inner: &mut to_client,
-                encoder: &encoder,
-            };
-            crate::strip_vision(&mut remote_tracked, &mut observed, id, Some(&direct_read)).await
-        };
-        let _ = crate::half_close::join(uplink, downlink, progress.clone()).await;
-    });
-    client
+        }
+    }
 }
 
-/// Shows the encoder everything written through.
-struct Observed<'a, W> {
-    inner: &'a mut W,
-    encoder: &'a Mutex<vision::Encoder>,
-}
-
-impl<W: AsyncWrite + Unpin> AsyncWrite for Observed<'_, W> {
+impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionCascadeStream<Io> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let written = ready!(Pin::new(&mut *self.inner).poll_write(cx, data))?;
-        self.encoder.lock().unwrap().observe(&data[..written]);
-        Poll::Ready(Ok(written))
+        let this = &mut *self;
+        ready!(this.poll_drain_write(cx))?;
+        if this.direct_tx || (this.header.is_none() && this.encoder.finished()) {
+            return Pin::new(&mut this.stream).poll_write(cx, data);
+        }
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = data.len().min(64 * 1024);
+        let chunk = &data[..take];
+        this.first_timer = None;
+        if let Some(header) = this.header.take() {
+            this.pending_out = header;
+            this.pending_pos = 0;
+        } else {
+            this.pending_out.clear();
+            this.pending_pos = 0;
+        }
+        let res = this.encoder.encode_into(chunk, &mut this.pending_out);
+        if res.switch_to_direct && this.direct_write.is_some() {
+            this.pending_switch_direct = true;
+            if res.raw_tail_start < take {
+                this.pending_raw_tail.clear();
+                this.pending_raw_tail
+                    .extend_from_slice(&chunk[res.raw_tail_start..take]);
+                this.pending_raw_pos = 0;
+            }
+        }
+        // Best-effort immediate flush into TlsStream so small writes coalesce without delay.
+        if let Poll::Ready(Err(err)) = this.poll_drain_write(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Poll::Ready(Ok(take))
     }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_flush(cx)
+        let this = &mut *self;
+        if let Some(mut header) = this.header.take() {
+            this.first_timer = None;
+            header.extend(this.encoder.empty_frame());
+            this.pending_out = header;
+            this.pending_pos = 0;
+        }
+        ready!(this.poll_drain_write(cx))?;
+        Pin::new(&mut this.stream).poll_flush(cx)
     }
+
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_shutdown(cx)
+        let this = &mut *self;
+        if let Some(header) = this.header.take() {
+            this.first_timer = None;
+            this.pending_out = header;
+            this.pending_pos = 0;
+        }
+        ready!(this.poll_drain_write(cx))?;
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 

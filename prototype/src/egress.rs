@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -631,11 +631,42 @@ async fn connect_proxy(
 /// Connect to a proxy server, honouring the outbound `sockopt` the same way a
 /// freedom outbound does: connect options first, then socket options.
 async fn connect_sockopt(host: &str, port: u16, sockopt: &OutboundSockopt) -> Result<TcpStream> {
-    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+    const PROXY_DNS_TTL: Duration = Duration::from_secs(30);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, port);
+        return sockopt.connect_tcp(&[addr]).await;
+    }
+    static CACHE: OnceLock<
+        tokio::sync::RwLock<HashMap<(String, u16), (tokio::time::Instant, Arc<[SocketAddr]>)>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    let now = tokio::time::Instant::now();
+    {
+        let guard = cache.read().await;
+        if let Some((expires, addrs)) = guard
+            .iter()
+            .find(|((h, p), _)| *p == port && h.as_str() == host)
+            .map(|(_, v)| v)
+            && now < *expires
+        {
+            let addrs = Arc::clone(addrs);
+            drop(guard);
+            return sockopt.connect_tcp(&addrs).await;
+        }
+    }
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .with_context(|| format!("resolve {host}:{port}"))?
         .collect();
-    sockopt.connect_tcp(&addresses).await
+    if !resolved.is_empty() {
+        let addrs: Arc<[SocketAddr]> = resolved.clone().into();
+        let mut guard = cache.write().await;
+        if guard.len() > 256 {
+            guard.retain(|_, (exp, _)| *exp > now);
+        }
+        guard.insert((host.to_owned(), port), (now + PROXY_DNS_TTL, addrs));
+    }
+    sockopt.connect_tcp(&resolved).await
 }
 
 /// Outbound AnyTLS client with session pooling, `sockopt` (`sendThrough`), and TLS settings.
@@ -671,14 +702,13 @@ impl AnyTlsProxy {
     }
 
     pub async fn connect(&self, target: &Target) -> Result<Box<dyn Tunnel>> {
-        let config = self.pool.config().clone();
-        let sockopt = self.sockopt.clone();
-        let security = self.security.clone();
         let stream = self
             .pool
-            .open_stream(target, || async move {
+            .open_stream(target, || async {
+                let config = self.pool.config();
                 let (stream, _peer) =
-                    connect_proxy(&config.server, config.port, &sockopt, &security).await?;
+                    connect_proxy(&config.server, config.port, &self.sockopt, &self.security)
+                        .await?;
                 Ok(stream)
             })
             .await?;
@@ -986,17 +1016,27 @@ impl TryFrom<FirewallReplyConfig> for FirewallReply {
     }
 }
 
+const FINAL_NET_TCP: u8 = 1 << 0;
+const FINAL_NET_UDP: u8 = 1 << 1;
+const FINAL_NET_UNIX: u8 = 1 << 2;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "FinalRuleConfig")]
 pub struct FinalRule {
     /// Lower-cased `allow` or `block`.
     pub action: String,
+    /// Pre-compiled action bit (`action == "allow"`).
+    allow: bool,
     /// Empty matches every address, as in Xray.
     pub ip: Vec<ipnet::IpNet>,
     /// Empty matches every port; otherwise `80,443,1000-2000`.
     pub port: String,
+    /// Pre-compiled inclusive port ranges (empty means match all ports).
+    port_ranges: Vec<(u16, u16)>,
     /// Empty matches every network; this core's freedom dials only TCP here.
     pub network: Vec<String>,
+    /// Pre-compiled network bitmask (0 means match all networks).
+    network_mask: u8,
     /// Optional reply for `block` rules (`none`, `http`, or `custom`).
     pub reply: Option<FirewallReply>,
 }
@@ -1051,17 +1091,35 @@ impl TryFrom<FinalRuleConfig> for FinalRule {
                 .collect(),
             Some(_) => bail!("invalid finalRules network"),
         };
+        let mut network_mask = 0u8;
         for name in &network {
-            ensure!(
-                matches!(name.as_str(), "tcp" | "udp" | "unix"),
-                "unknown finalRules network {name:?}"
-            );
+            match name.as_str() {
+                "tcp" => network_mask |= FINAL_NET_TCP,
+                "udp" => network_mask |= FINAL_NET_UDP,
+                "unix" => network_mask |= FINAL_NET_UNIX,
+                _ => bail!("unknown finalRules network {name:?}"),
+            }
         }
         let port = match cfg.port {
             None | Some(serde_json::Value::Null) => String::new(),
             Some(serde_json::Value::String(text)) => text,
             Some(serde_json::Value::Number(number)) => number.to_string(),
             Some(_) => bail!("invalid finalRules port"),
+        };
+        let port_ranges = if port.trim().is_empty() {
+            Vec::new()
+        } else {
+            let mut ranges = Vec::new();
+            for entry in port.split(',') {
+                let entry = entry.trim();
+                let (first, last) = entry.split_once('-').unwrap_or((entry, entry));
+                if let (Ok(first), Ok(last)) =
+                    (first.trim().parse::<u16>(), last.trim().parse::<u16>())
+                {
+                    ranges.push((first, last));
+                }
+            }
+            ranges
         };
         let mut ip = Vec::new();
         for item in cfg.ip.unwrap_or_default() {
@@ -1075,11 +1133,15 @@ impl TryFrom<FinalRuleConfig> for FinalRule {
             };
             ip.push(net);
         }
+        let allow = action == "allow";
         Ok(Self {
             action,
+            allow,
             ip,
             port,
+            port_ranges,
             network,
+            network_mask,
             reply,
         })
     }
@@ -1096,18 +1158,27 @@ impl FinalRule {
     /// Xray `FinalRule.Apply` for the given network (`"tcp"` or `"udp"`):
     /// empty fields match everything.
     pub(crate) fn matches(&self, network: &str, address: SocketAddr) -> bool {
-        (self.network.is_empty() || self.network.iter().any(|n| n.eq_ignore_ascii_case(network)))
-            && (self.port.trim().is_empty()
-                || self.port.split(',').any(|port| {
-                    let port = port.trim();
-                    let (first, last) = port.split_once('-').unwrap_or((port, port));
-                    first
-                        .trim()
-                        .parse::<u16>()
-                        .ok()
-                        .zip(last.trim().parse::<u16>().ok())
-                        .is_some_and(|(first, last)| (first..=last).contains(&address.port()))
-                }))
+        let net_ok = if self.network_mask == 0 {
+            true
+        } else if network.eq_ignore_ascii_case("tcp") {
+            (self.network_mask & FINAL_NET_TCP) != 0
+        } else if network.eq_ignore_ascii_case("udp") {
+            (self.network_mask & FINAL_NET_UDP) != 0
+        } else if network.eq_ignore_ascii_case("unix") {
+            (self.network_mask & FINAL_NET_UNIX) != 0
+        } else {
+            false
+        };
+        let port_ok = if self.port.trim().is_empty() {
+            true
+        } else {
+            let p = address.port();
+            self.port_ranges
+                .iter()
+                .any(|&(first, last)| first <= p && p <= last)
+        };
+        net_ok
+            && port_ok
             && (self.ip.is_empty() || self.ip.iter().any(|net| net.contains(&address.ip())))
     }
 
@@ -1284,7 +1355,7 @@ impl Direct {
                 .iter()
                 .find(|rule| rule.matches(network, *address));
             match matched {
-                Some(rule) => rule.action == "allow",
+                Some(rule) => rule.allow,
                 None => allow_private || !private_address(address.ip()),
             }
         });
@@ -1356,9 +1427,11 @@ pub struct FragmentedStream {
     stream: TcpStream,
     fragment: FreedomFragment,
     packet_index: usize,
-    pending_chunks: std::collections::VecDeque<(Vec<u8>, u64)>,
+    pending_buf: Vec<u8>,
+    pending_chunks: std::collections::VecDeque<(usize, usize, u64)>,
     written: usize,
     sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    sleep_active: bool,
     /// Length to report once the queued chunks of the current write are sent.
     ack: Option<usize>,
 }
@@ -1369,56 +1442,84 @@ impl FragmentedStream {
             stream,
             fragment,
             packet_index: 0,
+            pending_buf: Vec::new(),
             pending_chunks: std::collections::VecDeque::new(),
             written: 0,
             sleep: None,
+            sleep_active: false,
             ack: None,
         }
     }
 
-    fn split_payload(&self, buf: &[u8]) -> Option<Vec<(Vec<u8>, u64)>> {
+    #[cfg(test)]
+    fn split_payload(&mut self, buf: &[u8]) -> Option<Vec<(Vec<u8>, u64)>> {
+        if !self.split_payload_into(buf) {
+            return None;
+        }
+        Some(
+            self.pending_chunks
+                .iter()
+                .map(|&(start, end, delay)| (self.pending_buf[start..end].to_vec(), delay))
+                .collect(),
+        )
+    }
+
+    fn split_payload_into(&mut self, buf: &[u8]) -> bool {
+        self.pending_buf.clear();
+        self.pending_chunks.clear();
         if self.fragment.tls_hello {
             if buf.len() <= 5 || buf[0] != 22 {
-                return None;
+                return false;
             }
             let end = 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]));
-            let data = buf.get(5..end)?;
+            let Some(data) = buf.get(5..end) else {
+                return false;
+            };
             let limit = self.fragment.max_split.random();
-            let mut out = Vec::new();
+            let mut count = 0usize;
             let mut from = 0;
+            let coalesced = self.fragment.interval.to == 0;
+            let join_start = self.pending_buf.len();
             while from < data.len() {
                 let mut to = from + self.fragment.length.random();
-                if to > data.len() || (limit > 0 && out.len() + 1 >= limit) {
+                if to > data.len() || (limit > 0 && count + 1 >= limit) {
                     to = data.len();
                 }
-                let mut record = buf[..3].to_vec();
-                record.extend_from_slice(&((to - from) as u16).to_be_bytes());
-                record.extend_from_slice(&data[from..to]);
-                let delay = if to < data.len() {
-                    self.fragment.interval.random() as u64
-                } else {
-                    0
-                };
-                out.push((record, delay));
+                let start = self.pending_buf.len();
+                self.pending_buf.extend_from_slice(&buf[..3]);
+                self.pending_buf
+                    .extend_from_slice(&((to - from) as u16).to_be_bytes());
+                self.pending_buf.extend_from_slice(&data[from..to]);
+                let rec_end = self.pending_buf.len();
+                count += 1;
+                if !coalesced {
+                    let delay = if to < data.len() {
+                        self.fragment.interval.random() as u64
+                    } else {
+                        0
+                    };
+                    self.pending_chunks.push_back((start, rec_end, delay));
+                }
                 from = to;
             }
-            if self.fragment.interval.to == 0 && out.len() > 1 {
-                // Xray sends the records of one hello as a single write when
-                // there is no delay between them.
-                let joined = out.drain(..).flat_map(|(record, _)| record).collect();
-                out.push((joined, 0));
+            if coalesced && self.pending_buf.len() > join_start {
+                self.pending_chunks
+                    .push_back((join_start, self.pending_buf.len(), 0));
             }
             if end < buf.len() {
-                out.push((buf[end..].to_vec(), 0));
+                let tail_start = self.pending_buf.len();
+                self.pending_buf.extend_from_slice(&buf[end..]);
+                self.pending_chunks
+                    .push_back((tail_start, self.pending_buf.len(), 0));
             }
-            Some(out)
+            true
         } else {
             let limit = self.fragment.max_split.random();
-            let mut out = Vec::new();
+            self.pending_buf.extend_from_slice(buf);
             let mut from = 0;
             while from < buf.len() {
                 let mut to = from + self.fragment.length.random();
-                if to > buf.len() || (limit > 0 && out.len() + 1 >= limit) {
+                if to > buf.len() || (limit > 0 && self.pending_chunks.len() + 1 >= limit) {
                     to = buf.len();
                 }
                 let delay = if to < buf.len() {
@@ -1426,10 +1527,10 @@ impl FragmentedStream {
                 } else {
                     0
                 };
-                out.push((buf[from..to].to_vec(), delay));
+                self.pending_chunks.push_back((from, to, delay));
                 from = to;
             }
-            Some(out)
+            true
         }
     }
 
@@ -1442,16 +1543,22 @@ impl FragmentedStream {
         use std::task::Poll;
         use tokio::io::AsyncWrite;
         loop {
-            if let Some(sleep) = self.sleep.as_mut() {
+            if self.sleep_active
+                && let Some(sleep) = self.sleep.as_mut()
+            {
                 match sleep.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => self.sleep = None,
+                    Poll::Ready(()) => self.sleep_active = false,
                 }
             }
-            let Some((chunk, delay)) = self.pending_chunks.front() else {
+            let Some(&(start, end, delay)) = self.pending_chunks.front() else {
+                if self.pending_buf.capacity() > 0 && self.packet_index > self.fragment.to_packet {
+                    self.pending_buf = Vec::new();
+                    self.sleep = None;
+                }
                 return Poll::Ready(Ok(()));
             };
-            let rest = &chunk[self.written..];
+            let rest = &self.pending_buf[start + self.written..end];
             match Pin::new(&mut self.stream).poll_write(cx, rest) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -1463,14 +1570,17 @@ impl FragmentedStream {
                 }
                 Poll::Ready(Ok(n)) => {
                     self.written += n;
-                    if self.written >= chunk.len() {
-                        let delay_ms = *delay;
+                    if start + self.written >= end {
                         self.pending_chunks.pop_front();
                         self.written = 0;
-                        if delay_ms > 0 {
-                            self.sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(
-                                delay_ms,
-                            ))));
+                        if delay > 0 {
+                            let deadline =
+                                tokio::time::Instant::now() + Duration::from_millis(delay);
+                            match self.sleep.as_mut() {
+                                Some(s) => s.as_mut().reset(deadline),
+                                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+                            }
+                            self.sleep_active = true;
                         }
                     }
                 }
@@ -1497,7 +1607,7 @@ impl tokio::io::AsyncWrite for FragmentedStream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         use std::pin::Pin;
         use std::task::Poll;
-        if !self.pending_chunks.is_empty() || self.sleep.is_some() {
+        if !self.pending_chunks.is_empty() || self.sleep_active {
             match self.poll_drain(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => {
@@ -1514,9 +1624,8 @@ impl tokio::io::AsyncWrite for FragmentedStream {
         self.packet_index += 1;
         if self.packet_index >= self.fragment.from_packet
             && self.packet_index <= self.fragment.to_packet
-            && let Some(chunks) = self.split_payload(buf)
+            && self.split_payload_into(buf)
         {
-            self.pending_chunks.extend(chunks);
             self.ack = Some(buf.len());
             return match self.poll_drain(cx) {
                 Poll::Pending => Poll::Pending,
@@ -1556,51 +1665,55 @@ impl tokio::io::AsyncWrite for FragmentedStream {
         }
     }
 }
+#[inline]
 fn private_address(address: IpAddr) -> bool {
-    // Xray's default Freedom policy for VLESS inbounds.
-    static PRIVATE: LazyLock<Vec<ipnet::IpNet>> = LazyLock::new(|| {
-        [
-            "0.0.0.0/8",
-            "10.0.0.0/8",
-            "100.64.0.0/10",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "172.16.0.0/12",
-            "192.0.0.0/24",
-            "192.0.2.0/24",
-            "192.88.99.0/24",
-            "192.168.0.0/16",
-            "198.18.0.0/15",
-            "198.51.100.0/24",
-            "203.0.113.0/24",
-            "224.0.0.0/3",
-            "::/127",
-            "64:ff9b::/96",
-            "64:ff9b:1::/48",
-            "100::/64",
-            "100:0:0:1::/64",
-            "2001::/32",
-            "2001:2::/48",
-            "2001:3::/32",
-            "2001:20::/28",
-            "2001:30::/28",
-            "2001:db8::/32",
-            "2002::/16",
-            "3fff::/20",
-            "5f00::/16",
-            "fc00::/7",
-            "fe80::/10",
-            "ff00::/8",
-        ]
-        .iter()
-        .map(|value| value.parse().expect("fixed CIDR"))
-        .collect()
-    });
+    // Xray's default Freedom policy for VLESS inbounds (direct bitmask checks).
     let ip = match address {
         IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(address, IpAddr::V4),
         IpAddr::V4(_) => address,
     };
-    PRIVATE.iter().any(|range| range.contains(&ip))
+    match ip {
+        IpAddr::V4(v4) => {
+            let v = u32::from(v4);
+            let hi8 = v >> 24;
+            let hi16 = v >> 16;
+            let hi24 = v >> 8;
+            hi8 == 0 // 0.0.0.0/8
+                || hi8 == 10 // 10.0.0.0/8
+                || (v & 0xffc0_0000) == 0x6440_0000 // 100.64.0.0/10
+                || hi8 == 127 // 127.0.0.0/8
+                || hi16 == 0xa9fe // 169.254.0.0/16
+                || (v & 0xfff0_0000) == 0xac10_0000 // 172.16.0.0/12
+                || hi24 == 0xc00000 // 192.0.0.0/24
+                || hi24 == 0xc00002 // 192.0.2.0/24
+                || hi24 == 0xc05863 // 192.88.99.0/24
+                || hi16 == 0xc0a8 // 192.168.0.0/16
+                || (v & 0xfffe_0000) == 0xc612_0000 // 198.18.0.0/15
+                || hi24 == 0xc63364 // 198.51.100.0/24
+                || hi24 == 0xcb0071 // 203.0.113.0/24
+                || (v >> 29) == 0b111 // 224.0.0.0/3
+        }
+        IpAddr::V6(v6) => {
+            let v = u128::from(v6);
+            (v >> 1) == 0 // ::/127
+                || (v >> 32) == 0x0064_ff9b_0000_0000_0000_0000 // 64:ff9b::/96
+                || (v >> 80) == 0x0064_ff9b_0001 // 64:ff9b:1::/48
+                || (v >> 64) == 0x0100_0000_0000_0000 // 100::/64
+                || (v >> 64) == 0x0100_0000_0000_0001 // 100:0:0:1::/64
+                || (v >> 96) == 0x2001_0000 // 2001::/32
+                || (v >> 80) == 0x2001_0002_0000 // 2001:2::/48
+                || (v >> 96) == 0x2001_0003 // 2001:3::/32
+                || (v >> 100) == 0x2001_002 // 2001:20::/28
+                || (v >> 100) == 0x2001_003 // 2001:30::/28
+                || (v >> 96) == 0x2001_0db8 // 2001:db8::/32
+                || (v >> 112) == 0x2002 // 2002::/16
+                || (v >> 108) == 0x3fff_0 // 3fff::/20
+                || (v >> 112) == 0x5f00 // 5f00::/16
+                || (v >> 121) == 0x7e // fc00::/7
+                || (v >> 118) == 0x3fa // fe80::/10
+                || (v >> 120) == 0xff // ff00::/8
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -1733,13 +1846,14 @@ impl SocksProxy {
             stream.read_exact(&mut hello).await?;
             ensure!(hello == [5, 0], "SOCKS proxy rejected authentication");
         }
-        let mut request = vec![5, command, 0];
+        let mut request = Vec::with_capacity(32);
+        request.extend_from_slice(&[5, command, 0]);
         put_socks_target(&mut request, target)?;
         stream.write_all(&request).await?;
-        let mut reply = [0; 3];
+        let mut reply = [0u8; 4];
         stream.read_exact(&mut reply).await?;
-        ensure!(reply == [5, 0, 0], "SOCKS proxy rejected the request");
-        let mut bound = read_socks_target(stream).await?;
+        ensure!(reply[..3] == [5, 0, 0], "SOCKS proxy rejected the request");
+        let mut bound = read_socks_target_with_atyp(stream, reply[3]).await?;
         if matches!(bound.host, Host::Ip(ip) if ip.is_unspecified()) {
             bound.host = Host::Ip(peer.ip());
         }
@@ -1787,22 +1901,94 @@ pub fn put_socks_target(buf: &mut Vec<u8>, target: &Target) -> Result<()> {
 }
 
 pub async fn read_socks_target(input: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<Target> {
-    let host = match input.read_u8().await? {
-        1 => Host::Ip(IpAddr::from(input.read_u32().await?.to_be_bytes())),
-        4 => Host::Ip(IpAddr::from(input.read_u128().await?.to_be_bytes())),
+    let atyp = input.read_u8().await?;
+    read_socks_target_with_atyp(input, atyp).await
+}
+
+async fn read_socks_target_with_atyp(
+    input: &mut (impl AsyncRead + Unpin + ?Sized),
+    atyp: u8,
+) -> Result<Target> {
+    match atyp {
+        1 => {
+            let mut buf = [0u8; 6];
+            input.read_exact(&mut buf).await?;
+            Ok(Target {
+                host: Host::Ip(IpAddr::from([buf[0], buf[1], buf[2], buf[3]])),
+                port: u16::from_be_bytes([buf[4], buf[5]]),
+            })
+        }
+        4 => {
+            let mut buf = [0u8; 18];
+            input.read_exact(&mut buf).await?;
+            let ip: [u8; 16] = buf[..16].try_into().unwrap();
+            Ok(Target {
+                host: Host::Ip(IpAddr::from(ip)),
+                port: u16::from_be_bytes([buf[16], buf[17]]),
+            })
+        }
         3 => {
-            let mut bytes = vec![0; usize::from(input.read_u8().await?)];
-            input.read_exact(&mut bytes).await?;
-            let name = std::str::from_utf8(&bytes)?;
+            let len = usize::from(input.read_u8().await?);
+            let mut buf = [0u8; 258];
+            input.read_exact(&mut buf[..len + 2]).await?;
+            let name = std::str::from_utf8(&buf[..len])?;
             validate_domain(name)?;
-            Host::Name(name.to_ascii_lowercase())
+            Ok(Target {
+                host: Host::Name(name.to_ascii_lowercase()),
+                port: u16::from_be_bytes([buf[len], buf[len + 1]]),
+            })
         }
         _ => bail!("invalid SOCKS address"),
-    };
-    Ok(Target {
-        host,
-        port: input.read_u16().await?,
-    })
+    }
+}
+
+struct PrefixedTunnel {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: Box<dyn Tunnel>,
+}
+
+impl tokio::io::AsyncRead for PrefixedTunnel {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let rem = &self.prefix[self.pos..];
+            let take = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..take]);
+            self.pos += take;
+            if self.pos >= self.prefix.len() {
+                self.prefix = Vec::new();
+                self.pos = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PrefixedTunnel {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -1814,6 +2000,8 @@ pub struct HttpProxy {
     users: Vec<HttpUser>,
     #[serde(default)]
     headers: HashMap<String, String>,
+    #[serde(skip)]
+    compiled_headers: Arc<str>,
     #[serde(skip)]
     sockopt: OutboundSockopt,
     #[serde(skip)]
@@ -1851,64 +2039,53 @@ pub(crate) struct HttpSettings {
 
 impl HttpSettings {
     fn into_server(self) -> Result<HttpProxy> {
-        if !self.servers.is_empty() {
+        let mut server = if !self.servers.is_empty() {
             let mut server = only(self.servers, "HTTP server")?;
             if !self.headers.is_empty() {
                 server.headers = self.headers;
             }
-            return Ok(server);
-        }
-        ensure!(
-            !self.address.is_empty() && self.port != 0,
-            "HTTP server missing"
-        );
-        let users = if self.user.is_empty() && self.pass.is_empty() {
-            Vec::new()
+            server
         } else {
-            vec![HttpUser {
-                user: self.user,
-                pass: self.pass,
-            }]
+            ensure!(
+                !self.address.is_empty() && self.port != 0,
+                "HTTP server missing"
+            );
+            let users = if self.user.is_empty() && self.pass.is_empty() {
+                Vec::new()
+            } else {
+                vec![HttpUser {
+                    user: self.user,
+                    pass: self.pass,
+                }]
+            };
+            HttpProxy {
+                address: self.address,
+                port: self.port,
+                users,
+                headers: self.headers,
+                compiled_headers: Arc::from(""),
+                sockopt: OutboundSockopt::default(),
+                security: VlessSecurity::Plain,
+            }
         };
-        Ok(HttpProxy {
-            address: self.address,
-            port: self.port,
-            users,
-            headers: self.headers,
-            sockopt: OutboundSockopt::default(),
-            security: VlessSecurity::Plain,
-        })
+        server.compile_headers()?;
+        Ok(server)
     }
 }
 
 impl HttpProxy {
-    fn with_stream(mut self, stream: ProxyConnection) -> Self {
-        self.sockopt = stream.sockopt;
-        self.security = stream.security;
-        self
-    }
-
-    pub async fn connect(&self, target: &Target) -> Result<Box<dyn Tunnel>> {
-        if let Host::Name(name) = &target.host {
-            validate_domain(name)?;
-        }
-        let authority = target.authority();
-        let (mut boxed, _) =
-            connect_proxy(&self.address, self.port, &self.sockopt, &self.security).await?;
-        let stream = &mut *boxed;
-        let has = |name: &str| {
-            self.headers
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case(name))
-        };
-        // As Xray (Go's `Request.Write`): `Host` is always the CONNECT target and
-        // a `Host` entry in `headers` is dropped.
-        let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    fn compile_headers(&mut self) -> Result<()> {
+        use std::fmt::Write as _;
+        let has_proxy_auth = self
+            .headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("proxy-authorization"));
+        let mut static_headers = String::new();
         if let Some(user) = self.users.first()
-            && !has("proxy-authorization")
+            && !has_proxy_auth
         {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
-            request.push_str(&format!("Proxy-Authorization: Basic {credentials}\r\n"));
+            let _ = write!(static_headers, "Proxy-Authorization: Basic {credentials}\r\n");
         }
         for (name, value) in &self.headers {
             ensure!(
@@ -1918,19 +2095,109 @@ impl HttpProxy {
             if name.eq_ignore_ascii_case("host") {
                 continue;
             }
-            request.push_str(&format!("{name}: {value}\r\n"));
+            let _ = write!(static_headers, "{name}: {value}\r\n");
         }
-        stream.write_all((request + "\r\n").as_bytes()).await?;
-        let mut headers = Vec::new();
-        while !headers.ends_with(b"\r\n\r\n") {
-            ensure!(headers.len() < 16 * 1024, "oversized HTTP CONNECT response");
-            headers.push(stream.read_u8().await?);
+        static_headers.push_str("\r\n");
+        self.compiled_headers = Arc::from(static_headers);
+        Ok(())
+    }
+
+    fn with_stream(mut self, stream: ProxyConnection) -> Self {
+        self.sockopt = stream.sockopt;
+        self.security = stream.security;
+        self
+    }
+
+    pub async fn connect(&self, target: &Target) -> Result<Box<dyn Tunnel>> {
+        use std::fmt::Write as _;
+        if let Host::Name(name) = &target.host {
+            validate_domain(name)?;
         }
-        let status = std::str::from_utf8(&headers)?
+        let authority = target.authority();
+        let (mut boxed, _) =
+            connect_proxy(&self.address, self.port, &self.sockopt, &self.security).await?;
+        let stream = &mut *boxed;
+        // As Xray (Go's `Request.Write`): `Host` is always the CONNECT target and
+        // a `Host` entry in `headers` is dropped.
+        let mut request =
+            String::with_capacity(32 + authority.len() * 2 + self.compiled_headers.len());
+        let _ = write!(
+            request,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
+        );
+        if !self.compiled_headers.is_empty() {
+            request.push_str(&self.compiled_headers);
+        } else {
+            let has_proxy_auth = self
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("proxy-authorization"));
+            if let Some(user) = self.users.first()
+                && !has_proxy_auth
+            {
+                let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
+                let _ = write!(request, "Proxy-Authorization: Basic {credentials}\r\n");
+            }
+            for (name, value) in &self.headers {
+                ensure!(
+                    !name.contains(['\r', '\n']) && !value.contains(['\r', '\n']),
+                    "HTTP proxy header contains a line break"
+                );
+                if name.eq_ignore_ascii_case("host") {
+                    continue;
+                }
+                let _ = write!(request, "{name}: {value}\r\n");
+            }
+            request.push_str("\r\n");
+        }
+        stream.write_all(request.as_bytes()).await?;
+        let mut stack_buf = [0u8; 1024];
+        let mut filled = 0usize;
+        let mut overflow: Option<Vec<u8>> = None;
+        let mut scan_from = 0usize;
+        let header_end = loop {
+            let n = if let Some(buf) = overflow.as_mut() {
+                let start = buf.len();
+                let room = (16 * 1024 - start).min(1024);
+                ensure!(room > 0, "oversized HTTP CONNECT response");
+                buf.resize(start + room, 0);
+                let n = stream.read(&mut buf[start..]).await?;
+                buf.truncate(start + n);
+                n
+            } else {
+                let n = stream.read(&mut stack_buf[filled..]).await?;
+                filled += n;
+                n
+            };
+            ensure!(n != 0, "unexpected EOF reading HTTP CONNECT response");
+            let data: &[u8] = overflow.as_deref().unwrap_or(&stack_buf[..filled]);
+            if let Some(pos) = data[scan_from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                break scan_from + pos + 4;
+            }
+            scan_from = data.len().saturating_sub(3);
+            if overflow.is_none() && filled == stack_buf.len() {
+                let mut v = Vec::with_capacity(2048);
+                v.extend_from_slice(&stack_buf[..filled]);
+                overflow = Some(v);
+            }
+        };
+        let data: &[u8] = overflow.as_deref().unwrap_or(&stack_buf[..filled]);
+        let status = std::str::from_utf8(&data[..header_end])?
             .lines()
             .next()
             .and_then(|line| line.split_ascii_whitespace().nth(1));
         ensure!(status == Some("200"), "HTTP proxy rejected CONNECT");
+        if data.len() > header_end {
+            let prefix = data[header_end..].to_vec();
+            return Ok(Box::new(PrefixedTunnel {
+                prefix,
+                pos: 0,
+                inner: boxed,
+            }));
+        }
         Ok(boxed)
     }
 }
@@ -2374,6 +2641,20 @@ impl OutboundSockopt {
 
     fn apply_tcp(&self, socket: &TcpStream) -> Result<()> {
         socket.set_nodelay(true)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let one: libc::c_int = 1;
+            unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_QUICKACK,
+                    (&raw const one).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
         if self.tcp_keep_alive_idle != 0 || self.tcp_keep_alive_interval != 0 {
             let mut settings = TcpKeepalive::new();
             if self.tcp_keep_alive_idle != 0 {
@@ -2782,7 +3063,8 @@ impl VlessProxy {
             "VLESS reverse account requires Rvs"
         );
         let mut stream = self.connect_with_source(router, source).await?;
-        let mut request = vec![0];
+        let mut request = Vec::with_capacity(64);
+        request.push(0);
         request.extend(self.id.as_bytes());
         let flow = if self.vision {
             crate::state::VISION
@@ -3129,32 +3411,58 @@ impl VlessProxy {
                 shared,
             } => {
                 let (sender, arrived) = {
-                    // One connection for every stream, as grpc-go; the lock also
-                    // keeps a burst of tunnels from dialling one each.
-                    let mut shared = shared.lock().await;
+                    // Snapshot candidate under mutex, then release before awaiting `ready()`
+                    // so healthy concurrent gRPC stream opens are never serialized.
                     let current_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
-                    let alive = match shared.as_ref() {
-                        // A half-open connection must not hold the lock for every tunnel.
-                        Some((epoch, sender, arrived)) if *epoch == current_gen => {
-                            tokio::time::timeout(GRPC_READY_TIMEOUT, sender.clone().ready())
+                    let candidate = {
+                        let guard = shared.lock().await;
+                        match guard.as_ref() {
+                            Some((epoch, sender, arrived)) if *epoch == current_gen => {
+                                Some((sender.clone(), arrived.clone()))
+                            }
+                            _ => None,
+                        }
+                    };
+                    let alive = match candidate {
+                        Some((sender, arrived)) => {
+                            tokio::time::timeout(GRPC_READY_TIMEOUT, sender.ready())
                                 .await
                                 .ok()
                                 .and_then(Result::ok)
-                                .map(|sender| (sender, arrived.clone()))
+                                .map(|sender| (sender, arrived))
                         }
-                        _ => None,
+                        None => None,
                     };
                     match alive {
                         Some(alive) => alive,
                         None => {
+                            let mut guard = shared.lock().await;
                             let dial_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
-                            let io = self.secured(router).await?;
-                            let (sender, arrived) =
-                                transport::connect_grpc(io, *keepalive, *initial_window).await?;
-                            if generation.load(std::sync::atomic::Ordering::Relaxed) == dial_gen {
-                                *shared = Some((dial_gen, sender.clone(), arrived.clone()));
+                            let retry_existing = match guard.as_ref() {
+                                Some((epoch, sender, arrived)) if *epoch == dial_gen => {
+                                    tokio::time::timeout(GRPC_READY_TIMEOUT, sender.clone().ready())
+                                        .await
+                                        .ok()
+                                        .and_then(Result::ok)
+                                        .map(|sender| (sender, arrived.clone()))
+                                }
+                                _ => None,
+                            };
+                            match retry_existing {
+                                Some(alive) => alive,
+                                None => {
+                                    let io = self.secured(router).await?;
+                                    let (sender, arrived) =
+                                        transport::connect_grpc(io, *keepalive, *initial_window)
+                                            .await?;
+                                    if generation.load(std::sync::atomic::Ordering::Relaxed)
+                                        == dial_gen
+                                    {
+                                        *guard = Some((dial_gen, sender.clone(), arrived.clone()));
+                                    }
+                                    (sender, arrived)
+                                }
                             }
-                            (sender, arrived)
                         }
                     }
                 };

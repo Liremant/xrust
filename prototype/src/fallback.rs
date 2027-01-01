@@ -147,7 +147,7 @@ pub fn select<'a>(
     alpn: &str,
     head: &[u8],
 ) -> Option<&'a Fallback> {
-    let normalized = normalize_domain(name);
+    let trimmed_name = name.trim_end_matches('.');
     // Path fallback only applies to valid HTTP/1.x requests, never h2.
     let path = if alpn.eq_ignore_ascii_case("h2") {
         b""
@@ -157,7 +157,7 @@ pub fn select<'a>(
     let matched_name = fallbacks
         .iter()
         .map(|fallback| fallback.name.as_str())
-        .find(|part| !part.is_empty() && *part == normalized.as_str())
+        .find(|part| !part.is_empty() && part.eq_ignore_ascii_case(trimmed_name))
         .unwrap_or("");
     fallbacks
         .iter()

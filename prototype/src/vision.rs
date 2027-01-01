@@ -231,7 +231,12 @@ impl Encoder {
         prefix_len: usize,
         out: &mut Vec<u8>,
     ) -> EncodeResult {
-        out.reserve(estimate_padded_cap(data.len()));
+        let reserve = if self.direct_allowed {
+            estimate_padded_cap(prefix_len)
+        } else {
+            estimate_padded_cap(prefix_len) + (data.len() - prefix_len)
+        };
+        out.reserve(reserve);
         let mut first = true;
         for_each_reshaped(&data[..prefix_len], |buffer, is_last| {
             let command = match (is_last, self.direct_allowed) {
@@ -317,10 +322,22 @@ impl Encoder {
 }
 
 fn random(bound: usize) -> usize {
-    let mut bytes = [0; 4];
-    // Padding length only hides sizes; a failed draw just means minimal padding.
-    let _ = aws_lc_rs::rand::fill(&mut bytes);
-    u32::from_ne_bytes(bytes) as usize % bound
+    thread_local! {
+        static RNG: std::cell::Cell<u64> = std::cell::Cell::new({
+            let mut seed = [0u8; 8];
+            let _ = aws_lc_rs::rand::fill(&mut seed);
+            let s = u64::from_ne_bytes(seed);
+            if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s }
+        });
+    }
+    RNG.with(|cell| {
+        let mut x = cell.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        cell.set(x);
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) as usize) % bound
+    })
 }
 
 fn is_tls_record_header(h: &[u8; 5]) -> bool {

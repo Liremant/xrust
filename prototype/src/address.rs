@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Deserializer};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
-use tokio::task::JoinSet;
 
 /// Optional callback invoked on newly created outbound sockets before `connect`/`bind`
 /// (e.g. Android `VpnService.protect(fd)` so core traffic bypasses the TUN device).
@@ -67,7 +67,7 @@ pub async fn connect_tcp_with(
             "destination does not match sendThrough address family",
         ));
     }
-    dial(address, options.clone()).await
+    dial(address, options).await
 }
 
 /// Connects a TCP stream to the first reachable `(address, options)` pair.
@@ -367,27 +367,25 @@ impl Strategy {
     }
 
     /// The addresses of a name that may be dialled.
-    pub fn select(self, addresses: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+    pub fn select(self, mut addresses: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
         let Some(prefer) = self.prefer else {
             ensure!(!addresses.is_empty(), "no address for the name");
             return Ok(addresses);
         };
-        let of = |family: Family| {
-            addresses
-                .iter()
-                .copied()
-                .filter(|address| family.holds(address))
-                .collect::<Vec<_>>()
-        };
-        let mut chosen = of(prefer);
-        if chosen.is_empty() {
-            chosen = self.fallback.map(of).unwrap_or_default();
+        if addresses.iter().any(|address| prefer.holds(address)) {
+            addresses.retain(|address| prefer.holds(address));
+            return Ok(addresses);
         }
-        if chosen.is_empty() && !self.force {
-            chosen = addresses;
+        if let Some(fallback) = self.fallback
+            && addresses.iter().any(|address| fallback.holds(address))
+        {
+            addresses.retain(|address| fallback.holds(address));
+            return Ok(addresses);
         }
-        ensure!(!chosen.is_empty(), "no address of the family asked for");
-        Ok(chosen)
+        if !self.force && !addresses.is_empty() {
+            return Ok(addresses);
+        }
+        bail!("no address of the family asked for")
     }
 }
 
@@ -419,25 +417,40 @@ impl HappyEyeballs {
 
     /// RFC 8305's alternation, `interleave` addresses of one family at a time.
     fn order(&self, addresses: &[SocketAddr]) -> Vec<SocketAddr> {
-        let (v4, v6): (Vec<SocketAddr>, Vec<SocketAddr>) =
-            addresses.iter().partition(|address| address.is_ipv4());
-        if v4.is_empty() || v6.is_empty() {
+        let has_v4 = addresses.iter().any(SocketAddr::is_ipv4);
+        let has_v6 = addresses.iter().any(SocketAddr::is_ipv6);
+        if !has_v4 || !has_v6 {
             return addresses.to_vec();
         }
-        let (first, second) = if self.prioritize_ipv6 {
-            (v6, v4)
-        } else {
-            (v4, v6)
-        };
-        let run = (self.interleave.max(1)) as usize;
-        let (mut first, mut second) = (first.chunks(run), second.chunks(run));
         let mut ordered = Vec::with_capacity(addresses.len());
+        let run = (self.interleave.max(1)) as usize;
+        let first_is_v4 = !self.prioritize_ipv6;
+        let mut i1 = 0usize;
+        let mut i2 = 0usize;
+        let n = addresses.len();
         loop {
-            let (a, b) = (first.next(), second.next());
-            if a.is_none() && b.is_none() {
+            let mut pushed = false;
+            let mut taken = 0;
+            while i1 < n && taken < run {
+                if addresses[i1].is_ipv4() == first_is_v4 {
+                    ordered.push(addresses[i1]);
+                    taken += 1;
+                    pushed = true;
+                }
+                i1 += 1;
+            }
+            let mut taken = 0;
+            while i2 < n && taken < run {
+                if addresses[i2].is_ipv4() != first_is_v4 {
+                    ordered.push(addresses[i2]);
+                    taken += 1;
+                    pushed = true;
+                }
+                i2 += 1;
+            }
+            if !pushed {
                 return ordered;
             }
-            ordered.extend(a.into_iter().chain(b).flatten());
         }
     }
 }
@@ -466,7 +479,7 @@ impl Options {
     }
 }
 
-async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStream> {
+async fn dial(address: SocketAddr, options: &Options) -> std::io::Result<TcpStream> {
     if options.is_default() && !has_fd_protector() {
         return TcpStream::connect(address).await;
     }
@@ -516,14 +529,14 @@ async fn dial(address: SocketAddr, options: Options) -> std::io::Result<TcpStrea
 /// Upper bound for one connection attempt (Xray `system_dialer.go`: 16 s).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(16);
 
-async fn dial_bounded(address: SocketAddr, options: Options) -> std::io::Result<TcpStream> {
+async fn dial_bounded(address: SocketAddr, options: &Options) -> std::io::Result<TcpStream> {
     dial_within(DIAL_TIMEOUT, address, options).await
 }
 
 async fn dial_within(
     limit: Duration,
     address: SocketAddr,
-    options: Options,
+    options: &Options,
 ) -> std::io::Result<TcpStream> {
     tokio::time::timeout(limit, dial(address, options))
         .await
@@ -550,7 +563,7 @@ pub async fn connect(
         for (index, &address) in addresses.iter().enumerate() {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let share = attempt_budget(left, addresses.len() - index);
-            match dial_within(share, address, options.clone()).await {
+            match dial_within(share, address, options).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => failure = Some(error),
             }
@@ -562,22 +575,19 @@ pub async fn connect(
     };
     let mut left = happy.order(addresses).into_iter();
     let delay = Duration::from_millis(happy.try_delay_ms);
-    let mut tries = JoinSet::new();
+    let mut tries = FuturesUnordered::new();
     let mut failure = None;
     loop {
-        if tries.len() < happy.max_concurrent_try as usize {
-            if let Some(address) = left.next() {
-                tries.spawn(dial_bounded(address, options.clone()));
-            }
+        if tries.len() < happy.max_concurrent_try as usize
+            && let Some(address) = left.next()
+        {
+            tries.push(dial_bounded(address, options));
         }
         let more = left.len() != 0 && tries.len() < happy.max_concurrent_try as usize;
         tokio::select! {
-            done = tries.join_next() => match done {
-                Some(done) => match done? {
-                    // Dropping the set cancels the other attempts.
-                    Ok(stream) => return Ok(stream),
-                    Err(error) => failure = Some(error),
-                },
+            done = tries.next() => match done {
+                Some(Ok(stream)) => return Ok(stream),
+                Some(Err(error)) => failure = Some(error),
                 None => match failure.take() {
                     Some(error) => return Err(error.into()),
                     None => bail!("no address to dial"),

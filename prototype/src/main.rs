@@ -8,6 +8,10 @@ fn main() -> anyhow::Result<()> {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
 
+    if let Some(result) = xrust::try_run_sync_cli() {
+        return result;
+    }
+
     let run_mode = is_run_mode(std::env::args().skip(1));
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
