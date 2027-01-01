@@ -441,7 +441,7 @@ pub(crate) async fn check(paths: &[String], json_output: bool) -> bool {
     if json_output {
         println!("{}", json!({"ok":ok,"diagnostics":issues}));
     } else if ok {
-        println!("Configuration OK");
+        println!("{}", crate::i18n::t(crate::i18n::Msg::ConfigOk));
     } else {
         for d in issues {
             eprintln!(

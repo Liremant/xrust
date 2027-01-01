@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
         Err(error) if run_mode => {
             // Go main/run.go: configuration/start errors exit with 23 so that
             // systemd's RestartPreventExitStatus=23 stops restart loops.
-            println!("Failed to start: {error:#}");
+            println!("{}", xrust::i18n::failed_to_start(&error));
             std::process::exit(23);
         }
         other => other,
@@ -28,10 +28,19 @@ fn main() -> anyhow::Result<()> {
 /// True when the CLI arguments select the run/-test/-dump modes (the default
 /// mode or an explicit `run`), as opposed to a utility subcommand.
 fn is_run_mode(args: impl IntoIterator<Item = String>) -> bool {
-    match args.into_iter().next() {
-        None => false,
-        Some(first) => !matches!(
-            first.as_str(),
+    let mut iter = args.into_iter();
+    let first = loop {
+        match iter.next() {
+            None => return false,
+            Some(arg) if matches!(arg.as_str(), "--lang" | "-lang") => {
+                let _ = iter.next();
+            }
+            Some(arg) if arg.starts_with("--lang=") || arg.starts_with("-lang=") => {}
+            Some(arg) => break arg,
+        }
+    };
+    !matches!(
+        first.as_str(),
             "version"
                 | "-version"
                 | "--version"
@@ -50,8 +59,7 @@ fn is_run_mode(args: impl IntoIterator<Item = String>) -> bool {
                 | "vlessenc"
                 | "base64"
                 | "convert"
-        ),
-    }
+        )
 }
 
 #[cfg(test)]

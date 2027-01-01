@@ -637,7 +637,7 @@ fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
 /// Remnawave swaps the core without touching the config, and this line is the
 /// only record of which build is running.
 pub fn started() {
-    let message = format!("{} started", crate::version::short());
+    let message = crate::i18n::core_started(&crate::version::short());
     let sink = {
         let guard = logger_read();
         guard
