@@ -1280,11 +1280,11 @@ pub(crate) async fn serve_unix(
             let _slot = slot;
             let _active = traffic.metrics.track_connection(&counters);
             if let Err(error) = unix_session(socket, &inbound, &backend, traffic).await {
-                log::emit(
-                    log::session_level(&error),
-                    "proxy/vless/inbound",
-                    &format!("session rejected or closed: {error:#}"),
-                );
+                if log::is_any_error_enabled() {
+                    log::emit_with(log::session_level(&error), "proxy/vless/inbound", || {
+                        format!("session rejected or closed: {error:#}")
+                    });
+                }
             }
         });
     }
@@ -1382,11 +1382,13 @@ pub(crate) async fn serve_http3(
                 .await
             };
             if let Err(error) = served.await {
-                log::emit(
-                    log::session_level(&error),
-                    "transport/internet/splithttp",
-                    &format!("HTTP/3 connection closed: {error:#}"),
-                );
+                if log::is_any_error_enabled() {
+                    log::emit_with(
+                        log::session_level(&error),
+                        "transport/internet/splithttp",
+                        || format!("HTTP/3 connection closed: {error:#}"),
+                    );
+                }
             }
         });
     }
