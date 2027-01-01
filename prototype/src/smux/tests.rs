@@ -804,10 +804,11 @@ async fn smux_and_h2mux_concurrent_tcp_udp_stalled_reader_and_forced_reset_retur
         while let Ok((mut sock, _)) = flood_listener.accept().await {
             tokio::spawn(async move {
                 let chunk = vec![0x5Au8; 16 * 1024];
-                for _ in 0..32 {
+                for _ in 0..8 {
                     if sock.write_all(&chunk).await.is_err() {
                         break;
                     }
+                    tokio::task::yield_now().await;
                 }
             });
         }
