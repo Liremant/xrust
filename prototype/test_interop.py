@@ -254,19 +254,19 @@ def traffic_profiles(echo, tcp_port, stack, start, write_config, fetch, client, 
                                  "settings": {"udp": True}}], "outbounds": [outbound]}
         start(name, [binary, "run", "-c", write_config(name + ".json", profile)], port)
 
-    outbound = {"protocol": "vless", "settings": {"vnext": [{
-        "address": "127.0.0.1", "port": raw["port"], "users": [{"id": account, "encryption": "none"}]}]}}
+    outbound = {"protocol": "vless", "settings": {
+        "address": "127.0.0.1", "port": raw["port"], "id": account, "encryption": "none"}}
     launch("raw-client", 11110, outbound)
     url = f"http://127.0.0.1:{ORIGINS[0]}/"
     fetch(11110, url, upload=True)
     datagrams(11110, udp_port)
     print("PASS VLESS RAW TCP/UDP")
     mux = deepcopy(outbound)
-    mux["settings"]["vnext"][0]["port"] = ws["port"]
+    mux["settings"]["port"] = ws["port"]
     mux["streamSettings"] = deepcopy(ws["streamSettings"])
     mux["streamSettings"]["tlsSettings"] = dict(client["outbounds"][0]["streamSettings"]["tlsSettings"],
                                                 alpn=["http/1.1"])
-    mux["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 16}
+    mux["settings"]["multiplex"] = {"maxInnerConns": 8, "xudpMaxInnerConns": 16}
     launch("ws-mux", 11111, mux)
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(fetch, 11111, url, upload=True) for _ in range(3)]
@@ -274,8 +274,8 @@ def traffic_profiles(echo, tcp_port, stack, start, write_config, fetch, client, 
         for future in futures:
             future.result()
     print("PASS WebSocket TLS + Mux.Cool concurrent TCP and XUDP")
-    launch("ss-client", 11112, {"protocol": "shadowsocks", "settings": {"servers": [
-        {"address": "127.0.0.1", "port": ss["port"], "method": method, "password": password}]}})
+    launch("ss-client", 11112, {"protocol": "shadowsocks", "settings": {
+        "address": "127.0.0.1", "port": ss["port"], "method": method, "password": password}})
     fetch(11112, url, upload=True)
     datagrams(11112, udp_port)
     print("PASS Shadowsocks TCP/UDP")
@@ -396,11 +396,10 @@ def run(smoke=False, release=False):
             "inbounds": [{"port": 11080, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": True}}],
             "outbounds": [{
                 "protocol": "vless",
-                "settings": {"vnext": [{
-                    "address": "127.0.0.1",
-                    "port": 18443,
-                    "users": [{"id": client_id, "flow": "xtls-rprx-vision", "encryption": "none"}],
-                }]},
+                "settings": {
+                    "address": "127.0.0.1", "port": 18443,
+                    "id": client_id, "flow": "xtls-rprx-vision", "encryption": "none",
+                },
                 "streamSettings": {
                     "network": "raw",
                     "security": "reality",
@@ -448,7 +447,7 @@ def run(smoke=False, release=False):
         for name, port in (("plain", 11081), ("wrong-uuid", 11082), ("wrong-short-id", 11083)):
             config = deepcopy(client)
             outbound = config["outbounds"][0]
-            user = outbound["settings"]["vnext"][0]["users"][0]
+            user = outbound["settings"]
             if name == "plain":
                 user["id"] = plain_id
                 del user["flow"]
@@ -517,7 +516,7 @@ def run(smoke=False, release=False):
             threading.Thread(target=relay.serve_forever, daemon=True).start()
             stack.callback(relay.shutdown)
             config = deepcopy(client)
-            config["outbounds"][0]["settings"]["vnext"][0]["port"] = relay.server_address[1]
+            config["outbounds"][0]["settings"]["port"] = relay.server_address[1]
             socks_port = 11089 + version
             start_client(f"proxy-v{version}", config, socks_port)
             fetch(socks_port, f"https://127.0.0.1:{ORIGINS[2]}/", upload=True)
@@ -545,9 +544,9 @@ def run(smoke=False, release=False):
         for index, mode in enumerate(("auto", "stream-one")):
             xhttp_client = deepcopy(client)
             outbound = xhttp_client["outbounds"][0]
-            server = outbound["settings"]["vnext"][0]
+            server = outbound["settings"]
             server["port"] = xhttp_port
-            server["users"][0].pop("flow")
+            server.pop("flow")
             stream = outbound["streamSettings"]
             stream.update(network="xhttp", xhttpSettings={"path": xhttp_path, "mode": mode})
             stream["realitySettings"]["fingerprint"] = "firefox"
@@ -576,7 +575,7 @@ def run(smoke=False, release=False):
             for multi in (False, True):
                 grpc_client = deepcopy(xhttp_client)
                 outbound = grpc_client["outbounds"][0]
-                outbound["settings"]["vnext"][0]["port"] = grpc_port
+                outbound["settings"]["port"] = grpc_port
                 old_stream = outbound["streamSettings"]
                 outbound["streamSettings"] = {"network": "grpc", "security": security,
                                                "grpcSettings": {"serviceName": "syncV2", "multiMode": multi}}
@@ -631,7 +630,7 @@ def run(smoke=False, release=False):
                     assert conn.selected_alpn_protocol() == "h2"
         bridge_client = deepcopy(client)
         outbound = bridge_client["outbounds"][0]
-        outbound["settings"]["vnext"][0]["port"] = bridge_port
+        outbound["settings"]["port"] = bridge_port
         outbound["streamSettings"] = {
             "network": "raw", "security": "tls",
             "tlsSettings": {"serverName": "localhost",
@@ -640,7 +639,7 @@ def run(smoke=False, release=False):
         start_client("tls-bridge", bridge_client, 11084)
         fetch(11084, f"http://127.0.0.1:{ORIGINS[0]}/")
         fetch(11084, f"https://127.0.0.1:{ORIGINS[2]}/", upload=True)
-        outbound["settings"]["vnext"][0]["users"][0]["id"] = str(uuid.uuid4())
+        outbound["settings"]["id"] = str(uuid.uuid4())
         start_client("tls-bridge-wrong-uuid", bridge_client, 11085)
         fetch(11085, f"http://127.0.0.1:{ORIGINS[0]}/", succeeds=False)
         print("PASS VLESS RAW TLS bridge with inline certificate, pinned Vision client and TLS 1.2/1.3")
@@ -677,8 +676,8 @@ def run(smoke=False, release=False):
             name = f"dot-{index}"
             start(name, [PROTOTYPE, write_config(f"{name}.json", config)], backend_port,
                   env={**os.environ, "SSL_CERT_FILE": str(dot_cert)})
-            outbound["settings"]["vnext"][0]["port"] = backend_port
-            outbound["settings"]["vnext"][0]["users"][0]["id"] = client_id
+            outbound["settings"]["port"] = backend_port
+            outbound["settings"]["id"] = client_id
             start_client(f"{name}-client", deepcopy(bridge_client), socks_port)
             fetch(socks_port, f"http://dot.example.test:{ORIGINS[0]}/", succeeds=index == 0)
         print("PASS DNS over TLS framing, certificate identity verification and TCP route ACL")

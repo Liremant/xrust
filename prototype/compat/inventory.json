@@ -1,8 +1,8 @@
 {
   "reference": {
     "module": "github.com/xtls/xray-core",
-    "release": "26.11.9",
-    "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+    "release": "26.12.31",
+    "commit": "b1ed35bdafa1625a8764fe8df95009fc66df0841",
     "pinned_in": "prototype/abi_tests/go.mod"
   },
   "statuses": [
@@ -65,7 +65,7 @@
     {
       "id": "dns",
       "status": "partial",
-      "reason": "UDP/TCP/DoT/DoH/DoQ servers, hosts, expectIPs and fallback switches follow Xray; DNS scripts and parallel queries are not implemented.",
+      "reason": "Parallel queries race within adjacent policy groups; higher groups take priority, and only the selected answer is cached.",
       "upstream": [
         "infra/conf/dns.go",
         "app/dns",
@@ -81,14 +81,17 @@
         "query_timeout_matches_xray",
         "local_names_follow_xray_list",
         "hosts_merge_all_matching_rules_in_written_order",
-        "localhost_server_is_case_insensitive"
+        "localhost_server_is_case_insensitive",
+        "parallel_priority_waits_for_the_first_group_and_only_caches_the_winner"
       ],
       "go_tests": [],
       "fixtures": [],
       "gaps": [
         "dns.script is not implemented",
-        "enableParallelQuery is accepted and ignored",
-        "no differential fixtures yet: upstream resolution needs a live resolver"
+        "Local comparison covers IPv4 UDP, not every resolver transport."
+      ],
+      "local": [
+        "test_stability.py"
       ]
     },
     {
@@ -125,7 +128,7 @@
     {
       "id": "vless-vision",
       "status": "partial",
-      "reason": "VLESS inbound/outbound, Vision (xtls-rprx-vision) and VLESS Encryption follow Xray; VLESS reverse accounts are not served and client ids must be real UUIDs.",
+      "reason": "VLESS inbound/outbound, Vision (xtls-rprx-vision) and VLESS Encryption follow Xray; client ids must be real UUIDs.",
       "upstream": [
         "infra/conf/vless.go",
         "proxy/vless",
@@ -163,10 +166,11 @@
       "local": [
         "test_interop.py",
         "test_late_header.py",
-        "test_online.py"
+        "test_online.py",
+        "test_stability.py"
       ],
       "gaps": [
-        "VLESS reverse accounts (clients[].reverse) are accepted and not served",
+        "Legacy settings.vnext is still accepted; Xray 26.12.31 requires flat outbound settings.",
         "1-30 byte client ids (UUIDv5 mapping) are refused (divergence vless-uuidv5-ids)"
       ]
     },
@@ -371,6 +375,7 @@
         "profile-shadowsocks-unknown-method"
       ],
       "gaps": [
+        "Legacy settings.servers is still accepted; Xray 26.12.31 requires flat outbound settings.",
         "xchacha20-poly1305 and none ciphers are refused"
       ]
     },
@@ -478,9 +483,9 @@
       "id": "mux-xudp",
       "status": "supported",
       "upstream": [
-        "common/mux",
+        "proxy/vless/multiplex",
         "common/xudp",
-        "infra/conf/xray.go"
+        "infra/conf/vless.go"
       ],
       "rust": [
         "src/mux.rs"
@@ -491,6 +496,10 @@
         "xray_mux_frame_tolerates_extra_metadata_like_go",
         "xudp_global_id_is_stable_per_source",
         "client_xudp_mux_relays_udp_with_server_mux"
+      ],
+      "local": [
+        "test_interop.py",
+        "test_online.py"
       ],
       "go_tests": [],
       "fixtures": []
@@ -507,7 +516,9 @@
         "src/smux/mod.rs",
         "src/smux/engine.rs",
         "src/smux/wire.rs",
-        "src/smux/client.rs"
+        "src/smux/client.rs",
+        "src/smux/h2mux.rs",
+        "src/smux/brutal.rs"
       ],
       "rust_tests": [
         "authenticated_carrier_shares_user_limit_and_kick_closes_children",
@@ -515,12 +526,20 @@
         "pool_isolates_rejection_delivers_before_eof_and_resets",
         "udp_address_and_datagram_boundaries",
         "padding_can_split_headers_and_end_mid_frame",
-        "config_rejects_unsupported_options_and_conflicts"
+        "config_rejects_unsupported_options_and_conflicts",
+        "h2mux_tcp_udp_and_padding_round_trip",
+        "h2mux_force_reset_releases_real_socket_and_blocked_io",
+        "logical_half_close_require_and_auto_fallback",
+        "brutal_parse_rate_and_wire_exchange"
       ],
       "go_tests": [],
       "fixtures": [],
       "gaps": [
-        "Only sing-mux v0/v1 with SMUX v1; no H2MUX, Brutal, negotiated half-close or replay."
+        "H2MUX and SMUX logicalHalfClose are native extensions; not validated against stock Xray. Negotiated logicalHalfClose requires SMUX.",
+        "TCP Brutal requires a dedicated Linux TCP carrier and tcp_brutal on both peers. A positive module test is separate from negotiation and rejection checks."
+      ],
+      "local": [
+        "test_stability.py"
       ]
     },
     {
@@ -556,7 +575,7 @@
       "upstream": [
         "infra/conf/transport_sockopt.go",
         "transport/internet/sockopt_linux.go",
-        "transport/internet/happy_eyeballs.go"
+        "transport/internet/dialer.go"
       ],
       "rust": [
         "src/config.rs",
@@ -601,7 +620,6 @@
       "upstream": [
         "infra/conf/policy.go",
         "app/policy",
-        "features/policy",
         "app/stats",
         "app/commander",
         "infra/conf/api.go",
@@ -691,11 +709,11 @@
     {
       "id": "reverse",
       "status": "intentional-difference",
-      "reason": "xrust serves the legacy top-level reverse bridges/portals, which current Xray refuses, and does not serve VLESS reverse accounts, which current Xray uses instead.",
+      "reason": "VLESS command 4: static accounts, gRPC and outbound reverse.tag; XRUST also retains legacy bridges/portals.",
       "upstream": [
-        "app/reverse",
-        "infra/conf/reverse.go",
-        "infra/conf/xray.go",
+        "proxy/vless/reverse",
+        "infra/conf/vless.go",
+        "proxy/vless/outbound",
         "proxy/vless/inbound"
       ],
       "rust": [
@@ -710,7 +728,10 @@
       "go_tests": [],
       "fixtures": [],
       "gaps": [
-        "VLESS reverse accounts are not served"
+        "Reverse sniffing overrides are not supported. Stock interop covers Xray client to XRUST server, not the opposite direction."
+      ],
+      "local": [
+        "test_stability.py"
       ]
     },
     {
@@ -908,14 +929,6 @@
       "upstream": "A REALITY target starting with '@' is an abstract unix socket ('@@' pads the name).",
       "xrust": "Only absolute unix socket paths are accepted; '@name' is refused ('invalid target address').",
       "reason": "Not needed by the nginx-based node layout (path sockets); supporting it needs the abstract-name connect path in the fallback dialer."
-    },
-    {
-      "id": "quicparams-bandwidth-units",
-      "area": "finalmask",
-      "kind": "intentional",
-      "upstream": "Reference 26.11.9 (`infra/conf/transport_method.go`): `Bandwidth.Bps` multiplies by 1024 (k/m/g/t), then divides by 8, so `100 mbps` = 13 107 200 B/s. Xray master after f082058 (#7356, Hysteria Brutal) uses 1000: `100 mbps` = 12 500 000 B/s.",
-      "xrust": "`quicParams.brutalUp`/`brutalDown` (and `\"100 mbps\"` strings anywhere `quic::bandwidth` is used) follow master: decimal multiples, bits to bytes/s, via `xcommon::finalmask::params::parse_bandwidth`. Since v43; v42 and earlier used 1024.",
-      "reason": "xcommon is shared with crust and was checked against Xray master (2026-12-12), where the units are decimal; clients and docs for current Xray read `100 mbps` as 100 000 000 bit/s. The pinned reference is older: a profile tuned for v42 gets about 4.6% less Brutal rate on v43. Revisit when the reference moves to a release that contains #7356."
     }
   ]
 }

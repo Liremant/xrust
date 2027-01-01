@@ -57,11 +57,8 @@ fn semver_tag(build: &str) -> String {
     tag
 }
 
-/// `xrust-v45`: the core name and build tag without the Xray compatibility
-/// prefix or commit hash (when built from a release tag like `v45`).
-///
-/// This is what Remnawave Node, gRPC, and the first line of `xrust version`
-/// report as the core version.
+/// Core name and build tag, e.g. `xrust-v45`. RemnaNode 3.4.6 needs the
+/// parser patch in `docs/REMNANODE-VERSION.md` to preserve this non-SemVer name.
 pub fn core_version() -> String {
     core_version_for(BUILD)
 }

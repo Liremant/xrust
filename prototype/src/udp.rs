@@ -906,11 +906,8 @@ async fn open(
                         }
                         if let Some(client) = proxy.smux.as_ref().filter(|c| !c.only_tcp) {
                             let stream = client
-                                .open(&route.target, true, || async {
-                                    let tunnel =
-                                        proxy.open_smux_transport(router, Some(flow.peer)).await?;
-                                    let fd = crate::backend::tunnel_raw_fd(tunnel.as_ref());
-                                    Ok((tunnel, fd))
+                                .open(&route.target, true, || {
+                                    proxy.open_smux_transport(router, Some(flow.peer))
                                 })
                                 .await?;
                             let (mut reader, writer) = tokio::io::split(stream);

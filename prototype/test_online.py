@@ -116,14 +116,13 @@ def client_config(socks, server, user, ip, mux):
         xhttp["headers"] = {"X-Forwarded-For": ip}
     outbound = {
         "protocol": "vless",
-        "settings": {"vnext": [{"address": "127.0.0.1", "port": server,
-                                "users": [{"id": USERS[user], "encryption": "none"}]}]},
+        "settings": {"address": "127.0.0.1", "port": server, "id": USERS[user], "encryption": "none"},
         "streamSettings": {"network": "xhttp", "xhttpSettings": xhttp},
     }
     if mux:
         outbound["streamSettings"] = {"network": "ws", "wsSettings": {
             "path": "/x", "headers": {"X-Forwarded-For": ip}}}
-        outbound["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 8}
+        outbound["settings"]["multiplex"] = {"maxInnerConns": 8, "xudpMaxInnerConns": 8}
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": socks, "protocol": "socks",

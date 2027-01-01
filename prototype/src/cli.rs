@@ -42,7 +42,7 @@ pub fn print_help_for(topic: Option<&str>) {
                 "{} (Rust native core)\n\
                  Usage:\n\
                  \txrust [run] [-c config.json ...] [-confdir dir] [-format json] [-test] [-dump]\n\
-                 \txrust check [-c config.json ...] [-confdir dir]\n\
+                 \txrust check [--strict [--json]] [-c config.json ...] [-confdir dir]\n\
                  \txrust version\n\
                  \txrust api <command> [arguments]\n\
                  \txrust tls <command> [arguments]\n\
@@ -1049,16 +1049,20 @@ pub fn strip_jsonc(input: &str) -> String {
                 i += 1;
             }
         } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    no_comments.push(b'\n');
-                }
                 i += 1;
             }
             if i + 1 < bytes.len() {
                 i += 2;
             }
+            // Keep JSONC diagnostics aligned with the original byte columns.
+            no_comments.extend(
+                bytes[start..i]
+                    .iter()
+                    .map(|b| if *b == b'\n' { b'\n' } else { b' ' }),
+            );
         } else {
             no_comments.push(b);
             i += 1;

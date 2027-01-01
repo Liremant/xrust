@@ -1153,6 +1153,45 @@ impl Router {
         }
     }
 
+    pub(crate) fn add_vless_portal(&self, tag: &str) -> Result<()> {
+        let mut policy = self.policy.write().unwrap();
+        if let Some(egress) = policy.outbounds.get(tag) {
+            ensure!(
+                matches!(egress.as_ref(), Egress::ReversePortal(p) if p.is_vless()),
+                "reverse tag conflicts with outbound"
+            );
+        } else {
+            policy.outbounds.insert(
+                tag.to_owned(),
+                Arc::new(Egress::ReversePortal(crate::reverse::Portal::vless(
+                    tag.to_owned(),
+                ))),
+            );
+        }
+        Ok(())
+    }
+
+    /// Called under State::mutations after removing an account or listener.
+    pub(crate) fn prune_vless_portals(&self, state: &crate::state::State) {
+        let mut live = HashSet::new();
+        let inbounds = state.inbounds.read().unwrap();
+        let removed = state.removed_inbounds.read().unwrap();
+        for (tag, users) in inbounds.iter() {
+            if !removed.contains(tag) {
+                live.extend(
+                    users
+                        .read()
+                        .unwrap()
+                        .values()
+                        .filter_map(|u| u.reverse_tag.clone()),
+                );
+            }
+        }
+        self.policy.write().unwrap().outbounds.retain(|tag, e| {
+            !matches!(e.as_ref(), Egress::ReversePortal(p) if p.is_vless()) || live.contains(tag)
+        });
+    }
+
     pub fn insert_local(&self, tag: String) {
         self.policy.write().unwrap().local.insert(tag);
     }
@@ -1189,12 +1228,17 @@ impl Router {
         portals: Vec<Arc<crate::reverse::Portal>>,
         local: HashSet<String>,
     ) -> Result<Policy> {
-        let has_portals = !portals.is_empty();
+        let has_portals = portals.iter().any(|p| !p.is_vless());
         // As Xray: with no outbound there is no default handler and traffic is dropped.
         let default = outbounds
             .first()
             .map(|o| o.tag.clone())
-            .or_else(|| portals.first().map(|p| p.tag().to_string()))
+            .or_else(|| {
+                portals
+                    .iter()
+                    .find(|p| !p.is_vless())
+                    .map(|p| p.tag().to_string())
+            })
             .unwrap_or_default();
         let mut handlers = HashMap::new();
         for outbound in outbounds {
@@ -1397,6 +1441,16 @@ impl Router {
                 Arc::into_inner(fresh).expect("unpublished FakeDNS must be uniquely owned")
             });
             live.reload(replacement);
+        }
+        // Keep live carriers for retained VLESS tags. Per-user revocation
+        // independently tears down workers for removed/retagged accounts.
+        for (tag, egress) in &mut next.outbounds {
+            if matches!(egress.as_ref(), Egress::ReversePortal(p) if p.is_vless())
+                && let Some(old) = policy.outbounds.get(tag)
+                && matches!(old.as_ref(), Egress::ReversePortal(p) if p.is_vless())
+            {
+                *egress = old.clone();
+            }
         }
         *policy = next;
         self.rules_gen.fetch_add(1, Release);

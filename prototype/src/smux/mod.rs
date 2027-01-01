@@ -5,6 +5,9 @@ mod client;
 mod engine;
 mod h2mux;
 pub(crate) use brutal::{BrutalConfig, BrutalOpts};
+
+/// Own a duplicate of the physical socket, never a borrowed fd across an await.
+pub(crate) type CarrierSocket = Arc<std::net::TcpStream>;
 pub(crate) use client::{Client, Settings};
 #[cfg(test)]
 mod tests;
@@ -116,7 +119,7 @@ pub(crate) async fn relay_with_config(
     context: mux::Context,
     mut vision: Option<Uuid>,
     inbound_cfg: Option<InboundConfig>,
-    fd: Option<i32>,
+    fd: Option<CarrierSocket>,
 ) -> Result<()> {
     let preface = timeout(HANDSHAKE, wire::preface(&mut reader)).await??;
     if let Some(resp) = preface.v2_response {
@@ -144,6 +147,7 @@ pub(crate) async fn relay_with_config(
             let first = Arc::clone(&first);
             let brutal_done = Arc::clone(&brutal_done);
             let close = close_for_handler.clone();
+            let fd = fd.clone();
             async move {
                 let _ =
                     serve_stream_io(stream, None, &ctx, &first, brutal, fd, &brutal_done, &close)
@@ -186,7 +190,7 @@ async fn serve_stream_io<S>(
     ctx: &mux::Context,
     first: &Semaphore,
     brutal_cfg: Option<BrutalConfig>,
-    fd: Option<i32>,
+    fd: Option<CarrierSocket>,
     brutal_done: &AtomicBool,
     carrier_close: &CancellationToken,
 ) -> Result<()>

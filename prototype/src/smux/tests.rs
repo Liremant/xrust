@@ -354,15 +354,15 @@ async fn brief_reader_pause_does_not_truncate_a_full_window() -> Result<()> {
     let (session, queue) = Session::new();
     let mut stream = session.open(3, &[0, 0])?;
     b.write_all(&encode(DATA, 3, &[0])).await?;
-    // One frame beyond the 256 KiB window is ready before the reader runs.
-    for i in 0..17 {
+    // Several frames beyond the 256 KiB window arrive before the reader runs.
+    for i in 0..24 {
         b.write_all(&encode(DATA, 3, &[i; 16384])).await?;
     }
     let (r, w) = tokio::io::split(a);
     let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut buf = vec![0; 16384];
-    for i in 0..17 {
+    for i in 0..24 {
         timeout(Duration::from_secs(1), stream.read_exact(&mut buf)).await??;
         assert!(buf.iter().all(|&b| b == i));
     }
@@ -499,6 +499,84 @@ async fn h2mux_tcp_udp_and_padding_round_trip() -> Result<()> {
 }
 
 #[tokio::test]
+async fn h2mux_force_reset_releases_real_socket_and_blocked_io() -> Result<()> {
+    use crate::egress::Egress;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let egress = Egress::compile(serde_json::from_value(serde_json::json!({
+        "protocol":"vless", "settings":{"address":"127.0.0.1","port":addr.port(),
+        "id":Uuid::new_v4().to_string(),"encryption":"none"},
+        "smux":{"enabled":true,"protocol":"h2mux","maxConnections":1}
+    }))?)?;
+    let Egress::Vless(proxy) = &egress else {
+        unreachable!()
+    };
+    let client = proxy.smux.as_ref().unwrap();
+    let target = Target::socket(addr);
+    let initial_tasks = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    for cycle in 0..12 {
+        let peer = async {
+            let (mut socket, _) = listener.accept().await?;
+            assert_eq!(preface(&mut socket).await?.protocol, PROTO_H2MUX);
+            // Keep the peer open, never consume the request bodies or grant more window.
+            let _ = h2mux::serve(socket, 0, |stream| async move {
+                std::future::pending::<()>().await;
+                drop(stream);
+            })
+            .await;
+            Ok::<_, anyhow::Error>(())
+        };
+        let reset = async {
+            let mut reader = client
+                .open(&target, false, || async {
+                    Ok((
+                        Box::new(TcpStream::connect(addr).await?)
+                            as Box<dyn crate::backend::Tunnel>,
+                        None,
+                    ))
+                })
+                .await?;
+            let mut writer = client
+                .open(&target, false, || async { panic!("unexpected redial") })
+                .await?;
+            let data = vec![1; 512 * 1024];
+            let read = reader.read_u8();
+            let write = writer.write_all(&data);
+            tokio::pin!(read, write);
+            tokio::select! {
+                _ = &mut read => panic!("read completed before reset"),
+                _ = &mut write => panic!("write completed before reset"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => (),
+            }
+            if cycle % 2 == 0 {
+                egress.reset_connections();
+            } else {
+                egress.on_network_changed();
+            }
+            let (r, w) = tokio::join!(read, write);
+            assert!(r.is_err() && w.is_err());
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::try_join!(peer, reset)
+        })
+        .await??;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks(),
+            initial_tasks
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn logical_half_close_require_and_auto_fallback() -> Result<()> {
     // 1. `require`: directional half-close allows server to reply after client shutdown.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -620,6 +698,17 @@ async fn brutal_parse_rate_and_wire_exchange() -> Result<()> {
         .expect_err("disabled server must reject brutal");
     assert!(err.to_string().contains("not enabled"));
     srv.await??;
+
+    let (mut c_io, mut s_io) = tokio::io::duplex(128);
+    s_io.write_all(&[0, 1]).await?;
+    s_io.write_all(&cfg.recv_bps.to_be_bytes()).await?;
+    assert!(
+        brutal::client_exchange(&mut c_io, cfg, None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unavailable")
+    );
 
     // InboundSettings validation for h2muxMaxReadFrameSize
     let valid: InboundSettings = serde_json::from_str(

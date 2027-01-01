@@ -64,6 +64,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 x509-parser = { version = "0.18", default-features = false }
 # Shared verbatim with crust (sync: ../crates/xcommon/sync.py --check).
 xcommon = { path = "../crates/xcommon" }
+serde_ignored = "0.1.14"
+serde_path_to_error = "0.1.20"
 
 # musl's allocator gives pages back on every large free and serialises threads
 # doing it: WebSocket upload ran 2-3x slower. For 64 KiB-page aarch64 hosts,

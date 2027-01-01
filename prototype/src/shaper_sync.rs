@@ -769,6 +769,16 @@ mod tests {
         assert_eq!(bucket.uplink.rate_bps(), 4_000_000);
         assert_eq!(bucket.downlink.rate_bps(), 8_000_000);
 
+        // A second connection must not regrant the full quota before the next tick.
+        shaper.configure_user("alice@test", 0, None);
+        assert_eq!(bucket.downlink.rate_bps(), reduced.downlink_bps);
+        // A saturated direction reports demand, not merely its current share.
+        let _ = bucket.reserve_down(8_000_000);
+        let _ = bucket.reserve_up(100_000);
+        let demands = shaper.snapshot_active_demands(1.0);
+        assert_eq!(demands[0].down_bps, base.downlink_bps);
+        assert_eq!(demands[0].up_bps, 100_000);
+
         // Reset restores base_limit.
         shaper.reset_effective_limits();
         assert_eq!(bucket.base_limit(), base);

@@ -1005,7 +1005,19 @@ fn build_add_user_typed(
                 id,
                 flow,
                 encryption,
-                reverse: Vec::new(),
+                reverse: client
+                    .get("reverse")
+                    .map(|r| -> Result<_> {
+                        ensure!(
+                            r.as_object().is_some_and(|o| o.len() == 1),
+                            "expected reverse.tag only"
+                        );
+                        Ok(crate::api::handler::Reverse {
+                            tag: r["tag"].as_str().context("missing reverse.tag")?.to_owned(),
+                            ..Default::default()
+                        })
+                    })
+                    .transpose()?,
             };
             Ok((
                 email,

@@ -58,7 +58,7 @@ pub struct Inbound {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Profile {
+pub(crate) struct Profile {
     #[serde(default)]
     tag: String,
     #[serde(default)]

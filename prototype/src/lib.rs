@@ -303,6 +303,10 @@ enum CliAction {
     VlessEnc,
     Base64(Vec<String>),
     Convert(Vec<String>),
+    Strict {
+        paths: Vec<String>,
+        json: bool,
+    },
     Run {
         paths: Vec<String>,
         test_only: bool,
@@ -316,6 +320,8 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     let Some(first) = args.peek() else {
         bail!("supply a config file");
     };
+    let checking = first == "check";
+    let (mut strict, mut json) = (false, false);
     let mut test_only = false;
     match first.as_str() {
         "version" | "-version" | "--version" | "-v" => return Ok(CliAction::Version),
@@ -385,7 +391,11 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
     let mut watch_secs: Option<u64> = None;
     let mut paths: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
-        if matches!(arg.as_str(), "-test" | "--test") {
+        if checking && arg == "--strict" {
+            strict = true;
+        } else if checking && arg == "--json" {
+            json = true;
+        } else if matches!(arg.as_str(), "-test" | "--test") {
             test_only = true;
         } else if matches!(arg.as_str(), "-dump" | "--dump") {
             dump = true;
@@ -444,6 +454,13 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         }
     }
     ensure!(!paths.is_empty(), "supply a config file");
+    if strict || json {
+        ensure!(
+            strict && !dump && watch_secs.is_none(),
+            "use check --strict [--json] without dump/watch"
+        );
+        return Ok(CliAction::Strict { paths, json });
+    }
     Ok(CliAction::Run {
         paths,
         test_only,
@@ -469,6 +486,12 @@ pub async fn run_cli() -> Result<()> {
         cli::allow_sigpipe();
     }
     let (paths, test_only, dump, watch_secs) = match action {
+        CliAction::Strict { paths, json } => {
+            if !config::strict::check(&paths, json).await {
+                std::process::exit(23);
+            }
+            return Ok(());
+        }
         CliAction::Version => {
             println!("{}", version::banner());
             println!("A native Rust implementation of Xray-core.");
@@ -1209,7 +1232,7 @@ async fn unix_session(
         )
         .await??;
     }
-    cleartext_session(socket, peer, listener, inbound, backend, traffic, None).await
+    cleartext_session(socket, peer, listener, inbound, backend, traffic).await
 }
 
 /// XHTTP over HTTP/3.
@@ -1296,7 +1319,6 @@ pub(crate) async fn serve_http3(
 }
 
 /// gRPC, XHTTP and WebSocket without TLS of their own.
-#[allow(clippy::too_many_arguments)]
 async fn cleartext_session(
     socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     peer: SocketAddr,
@@ -1304,7 +1326,6 @@ async fn cleartext_session(
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
-    raw_fd: Option<i32>,
 ) -> Result<()> {
     match &inbound.transport {
         Transport::Grpc(settings) => {
@@ -1317,7 +1338,6 @@ async fn cleartext_session(
                 inbound,
                 backend,
                 traffic,
-                raw_fd,
             )
             .await
         }
@@ -1331,7 +1351,6 @@ async fn cleartext_session(
                 inbound,
                 backend,
                 traffic,
-                raw_fd,
             )
             .await
         }
@@ -1346,7 +1365,7 @@ async fn cleartext_session(
             )
             .await??;
             let peer = forwarded_ip.map_or(peer, |ip| SocketAddr::new(ip, 0));
-            vless_session_with_fd(
+            vless_session(
                 stream,
                 canonical_address(peer),
                 canonical_address(listener),
@@ -1354,15 +1373,11 @@ async fn cleartext_session(
                 backend,
                 traffic,
                 None,
-                raw_fd,
             )
             .await
         }
         Transport::HttpUpgrade(settings) => {
-            upgrade_session(
-                socket, settings, peer, listener, inbound, backend, traffic, raw_fd,
-            )
-            .await
+            upgrade_session(socket, settings, peer, listener, inbound, backend, traffic).await
         }
         _ => bail!("not a cleartext transport"),
     }
@@ -1377,7 +1392,6 @@ async fn upgrade_session(
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
-    raw_fd: Option<i32>,
 ) -> Result<()> {
     let trusted = &inbound.socket_options.trusted_x_forwarded_for;
     let (stream, forwarded) = timeout(
@@ -1386,7 +1400,7 @@ async fn upgrade_session(
     )
     .await??;
     let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
-    vless_session_with_fd(
+    vless_session(
         stream,
         canonical_address(peer),
         canonical_address(listener),
@@ -1394,7 +1408,6 @@ async fn upgrade_session(
         backend,
         traffic,
         None,
-        raw_fd,
     )
     .await
 }
@@ -1409,16 +1422,12 @@ async fn grpc_session(
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
-    raw_fd: Option<i32>,
 ) -> Result<()> {
     grpc::serve(stream, settings, trusted, |stream, forwarded| {
         let (inbound, backend, traffic) = (inbound.clone(), backend.clone(), traffic.clone());
         let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
         async move {
-            vless_session_with_fd(
-                stream, peer, listener, &inbound, &backend, traffic, None, raw_fd,
-            )
-            .await
+            vless_session(stream, peer, listener, &inbound, &backend, traffic, None).await
         }
     })
     .await
@@ -1434,7 +1443,6 @@ async fn xhttp_session(
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
-    raw_fd: Option<i32>,
 ) -> Result<()> {
     let (inbound, backend) = (inbound.clone(), backend.clone());
     xhttp::serve(stream, settings, trusted, move |stream, forwarded| {
@@ -1442,17 +1450,13 @@ async fn xhttp_session(
         let peer = forwarded.map_or(peer, |ip| SocketAddr::new(ip, 0));
         async move {
             let peer = canonical_address(peer);
-            vless_session_with_fd(
-                stream, peer, listener, &inbound, &backend, traffic, None, raw_fd,
-            )
-            .await
+            vless_session(stream, peer, listener, &inbound, &backend, traffic, None).await
         }
     })
     .await
 }
 
 /// What follows a TLS or REALITY handshake without a carrier transport.
-#[allow(clippy::too_many_arguments)]
 async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: TlsStream<rustls::ServerSide, Io>,
     peer: SocketAddr,
@@ -1461,7 +1465,6 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
     handshake_done: std::time::Instant,
-    raw_fd: Option<i32>,
 ) -> Result<()> {
     if !inbound.fallbacks.is_empty() {
         // Anchor the header/fallback read timeout to TLS handshake completion
@@ -1564,7 +1567,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let direct = stream.direct_read_control();
-    vless_session_with_fd(
+    vless_session(
         stream,
         peer,
         listener,
@@ -1572,7 +1575,6 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         backend,
         traffic,
         Some(direct),
-        raw_fd,
     )
     .await
 }
@@ -1741,13 +1743,6 @@ async fn session(
             "peer blocked by finalmask filter"
         );
     }
-    #[cfg(unix)]
-    let raw_fd = {
-        use std::os::unix::io::AsRawFd;
-        Some(socket.as_raw_fd())
-    };
-    #[cfg(not(unix))]
-    let raw_fd: Option<i32> = None;
     if let Some(mask) = inbound
         .fragment
         .as_ref()
@@ -1762,15 +1757,14 @@ async fn session(
             None => masked,
         };
         Box::pin(serve_transport(
-            masked, peer, listener, inbound, backend, traffic, raw_fd,
+            masked, peer, listener, inbound, backend, traffic,
         ))
         .await
     } else {
-        serve_transport(socket, peer, listener, inbound, backend, traffic, raw_fd).await
+        serve_transport(socket, peer, listener, inbound, backend, traffic).await
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: Io,
     peer: SocketAddr,
@@ -1778,7 +1772,6 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
-    raw_fd: Option<i32>,
 ) -> Result<()> {
     match &inbound.transport {
         Transport::Reality {
@@ -1873,7 +1866,6 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     inbound,
                     backend,
                     traffic,
-                    raw_fd,
                 ))
                 .await;
             }
@@ -1887,7 +1879,6 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     inbound,
                     backend,
                     traffic,
-                    raw_fd,
                 ))
                 .await;
             }
@@ -1899,13 +1890,12 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 backend,
                 traffic,
                 std::time::Instant::now(),
-                raw_fd,
             )
             .await
         }
         Transport::Raw => {
-            Box::pin(vless_session_with_fd(
-                socket, peer, listener, inbound, backend, traffic, None, raw_fd,
+            Box::pin(vless_session(
+                socket, peer, listener, inbound, backend, traffic, None,
             ))
             .await
         }
@@ -1914,7 +1904,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         | Transport::WebSocket(_)
         | Transport::HttpUpgrade(_) => {
             Box::pin(cleartext_session(
-                socket, peer, listener, inbound, backend, traffic, raw_fd,
+                socket, peer, listener, inbound, backend, traffic,
             ))
             .await
         }
@@ -1939,7 +1929,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
             .await??;
             let peer = forwarded_ip.map_or(peer, |ip| SocketAddr::new(ip, 0));
-            Box::pin(vless_session_with_fd(
+            Box::pin(vless_session(
                 stream,
                 canonical_address(peer),
                 canonical_address(listener),
@@ -1947,7 +1937,6 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 backend,
                 traffic,
                 None,
-                raw_fd,
             ))
             .await
         }
@@ -1963,7 +1952,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
             .await??;
             Box::pin(upgrade_session(
-                stream, settings, peer, listener, inbound, backend, traffic, raw_fd,
+                stream, settings, peer, listener, inbound, backend, traffic,
             ))
             .await
         }
@@ -1989,7 +1978,6 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     inbound,
                     backend,
                     traffic,
-                    raw_fd,
                 ))
                 .await;
             }
@@ -2003,7 +1991,6 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     inbound,
                     backend,
                     traffic,
-                    raw_fd,
                 ))
                 .await;
             }
@@ -2015,7 +2002,6 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 backend,
                 traffic,
                 std::time::Instant::now(),
-                raw_fd,
             )
             .await
         }
@@ -2632,41 +2618,18 @@ pub(crate) async fn vless_session(
     traffic: Arc<Traffic>,
     direct: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
-    let raw_fd = backend::tunnel_raw_fd(&stream);
-    vless_session_with_fd(
-        stream, peer, listener, inbound, backend, traffic, direct, raw_fd,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn vless_session_with_fd(
-    stream: impl Tunnel,
-    peer: SocketAddr,
-    listener: SocketAddr,
-    inbound: &Arc<Inbound>,
-    backend: &Arc<Backend>,
-    traffic: Arc<Traffic>,
-    direct: Option<Arc<AtomicBool>>,
-    raw_fd: Option<i32>,
-) -> Result<()> {
-    let raw_fd = raw_fd.or_else(|| backend::tunnel_raw_fd(&stream));
     if let Some(decryption) = &inbound.decryption {
         let deadline = request_timeout(&inbound.transport, &traffic.policy)
             .map(|limit| Instant::now() + limit);
         let encrypted = Box::pin(before(deadline, decryption.handshake(stream))).await??;
         return Box::pin(vless_session_inner(
-            encrypted, peer, listener, inbound, backend, traffic, None, raw_fd,
+            encrypted, peer, listener, inbound, backend, traffic, None,
         ))
         .await;
     }
-    vless_session_inner(
-        stream, peer, listener, inbound, backend, traffic, direct, raw_fd,
-    )
-    .await
+    vless_session_inner(stream, peer, listener, inbound, backend, traffic, direct).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn vless_session_inner(
     mut stream: impl Tunnel,
     peer: SocketAddr,
@@ -2675,7 +2638,6 @@ async fn vless_session_inner(
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
     direct: Option<Arc<AtomicBool>>,
-    raw_fd: Option<i32>,
 ) -> Result<()> {
     // One deadline for the whole request, the target included.
     let deadline =
@@ -2747,6 +2709,10 @@ async fn vless_session_inner(
         "Vision requires a TLS or REALITY TCP inbound"
     );
     ensure!(!vision || command != 2, "Vision UDP requires XUDP");
+    ensure!(
+        (command == 4) == user.reverse_tag.is_some(),
+        "VLESS reverse account/command mismatch"
+    );
     let target = match command {
         1 | 2 => {
             let target = target.context("missing VLESS target")?;
@@ -2758,7 +2724,7 @@ async fn vless_session_inner(
             }
             Some(target)
         }
-        3 => None,
+        3 | 4 => None,
         _ => bail!("unsupported VLESS command"),
     };
     let flow = Flow {
@@ -2772,7 +2738,9 @@ async fn vless_session_inner(
     let proxy = async {
         if let Some(ref reverse_tag) = user.reverse_tag {
             let portal = match backend.as_ref() {
-                Backend::Native(router) => router.reverse_portal(reverse_tag),
+                Backend::Native(router) => {
+                    router.reverse_portal(reverse_tag).filter(|p| p.is_vless())
+                }
                 Backend::Go(_) => None,
             }
             .with_context(|| format!("VLESS reverse portal {reverse_tag:?} not found"))?;
@@ -2945,6 +2913,16 @@ async fn vless_session_inner(
                 peer,
                 listener,
             };
+            let socket = if sing && context.inbound.smux.and_then(|cfg| cfg.brutal).is_some() {
+                let io = &stream as &dyn std::any::Any;
+                io.downcast_ref::<TcpStream>()
+                    .or_else(|| io.downcast_ref::<TlsStream>().map(TlsStream::tcp_socket))
+                    .map(splice::dup_socket)
+                    .transpose()?
+                    .map(Arc::new)
+            } else {
+                None
+            };
             let (read, write) = split_stream(stream);
             let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
                 read
@@ -2959,7 +2937,7 @@ async fn vless_session_inner(
                     let first = vision.then_some(id);
                     if sing {
                         let smux_cfg = context.inbound.smux;
-                        smux::relay_with_config(input, write, context, first, smux_cfg, raw_fd)
+                        smux::relay_with_config(input, write, context, first, smux_cfg, socket)
                             .await
                     } else {
                         mux::relay(input, write, context, first).await

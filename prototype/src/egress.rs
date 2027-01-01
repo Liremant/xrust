@@ -391,7 +391,7 @@ impl Egress {
                 Self::Socks(SocksProxy::from_config(server)?.with_stream(stream))
             }
             "vless" => {
-                let stream = if smux.is_some() && stream.is_null() {
+                let stream = if stream.is_null() {
                     serde_json::json!({"network":"raw"})
                 } else {
                     stream
@@ -482,7 +482,7 @@ impl Egress {
 /// be applied.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProxyStream {
+pub(crate) struct ProxyStream {
     #[serde(default)]
     sockopt: OutboundSockopt,
     #[serde(default)]
@@ -930,7 +930,7 @@ pub struct Direct {
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DirectStream {
+pub(crate) struct DirectStream {
     #[serde(default)]
     network: String,
     #[serde(default)]
@@ -1592,7 +1592,7 @@ struct SocksUserConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SocksServerConfig {
+pub(crate) struct SocksServerConfig {
     address: String,
     port: u16,
     #[serde(default)]
@@ -1609,7 +1609,7 @@ struct SocksServerConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SocksSettings {
+pub(crate) struct SocksSettings {
     servers: Vec<SocksServerConfig>,
 }
 
@@ -1784,7 +1784,7 @@ struct HttpUser {
 /// Xray writes one server flat into `settings`; older profiles nest `servers`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct HttpSettings {
+pub(crate) struct HttpSettings {
     #[serde(default)]
     servers: Vec<HttpProxy>,
     #[serde(default)]
@@ -1895,7 +1895,7 @@ fn default_hysteria_version() -> u8 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HysteriaSettings {
+pub(crate) struct HysteriaSettings {
     #[serde(default = "default_hysteria_version")]
     version: u8,
     address: String,
@@ -1904,7 +1904,7 @@ struct HysteriaSettings {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct HysteriaStream {
+pub(crate) struct HysteriaStream {
     network: String,
     security: String,
     tls_settings: CascadeTls,
@@ -2003,6 +2003,7 @@ pub struct VlessProxy {
     udp_mask: crate::udpmask::UdpMask,
     mux: Option<crate::mux::MuxClient>,
     pub(crate) smux: Option<Arc<crate::smux::Client>>,
+    pub(crate) reverse_tag: Option<String>,
     encryption: Option<Arc<crate::vless_enc::ClientInstance>>,
 }
 
@@ -2032,7 +2033,7 @@ pub enum VlessStream {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VlessSettings {
+pub(crate) struct VlessSettings {
     vnext: Vec<VlessServer>,
     #[serde(default)]
     multiplex: Option<VlessMultiplexSettings>,
@@ -2048,7 +2049,7 @@ struct VlessServer {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OutboundVlessReverse {
+pub(crate) struct OutboundVlessReverse {
     tag: String,
 }
 
@@ -2084,7 +2085,7 @@ fn default_raw_network() -> String {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CascadeStream {
+pub(crate) struct CascadeStream {
     #[serde(default = "default_raw_network")]
     network: String,
     #[serde(default)]
@@ -2117,7 +2118,7 @@ struct RawHeader {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CascadeTls {
+pub(crate) struct CascadeTls {
     #[serde(default)]
     server_name: Option<String>,
     /// Without pins the system's root certificates decide.
@@ -2162,7 +2163,7 @@ struct CascadeTls {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CascadeReality {
+pub(crate) struct CascadeReality {
     #[serde(default)]
     server_name: String,
     #[serde(alias = "password")]
@@ -2552,6 +2553,7 @@ impl VlessProxy {
                 .map(Arc::new),
             mux,
             smux: None,
+            reverse_tag: user.reverse.map(|r| r.tag),
             encryption,
         })
     }
@@ -2621,10 +2623,25 @@ impl VlessProxy {
         &'a self,
         router: &'a Router,
         source: Option<SocketAddr>,
-    ) -> futures_util::future::BoxFuture<'a, Result<Box<dyn Tunnel>>> {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<(Box<dyn Tunnel>, Option<crate::smux::CarrierSocket>)>,
+    > {
         Box::pin(async move {
-            self.open_tunnel(router, &crate::smux::carrier_target(), 1, source)
-                .await
+            let (stream, header) = self
+                .open_with_source(router, &crate::smux::carrier_target(), 1, source)
+                .await?;
+            let socket = if self.smux.as_ref().is_some_and(|c| c.needs_socket()) {
+                let tcp = match &stream {
+                    VlessStream::Plain(socket) => socket,
+                    VlessStream::Tls(tls) => tls.tcp_socket(),
+                    _ => bail!("TCP Brutal requires a dedicated TCP transport"),
+                };
+                Some(Arc::new(crate::splice::dup_socket(tcp)?))
+            } else {
+                None
+            };
+            Ok((self.relay_stream(router, stream, header), socket))
         })
     }
 
@@ -2638,8 +2655,17 @@ impl VlessProxy {
         let (stream, header) = self
             .open_with_source(router, target, command, source)
             .await?;
+        Ok(self.relay_stream(router, stream, header))
+    }
+
+    fn relay_stream(
+        &self,
+        router: &Router,
+        stream: VlessStream,
+        header: Vec<u8>,
+    ) -> Box<dyn Tunnel> {
         let hint_sink = router.hint_sink(&self.tag);
-        Ok(match stream {
+        match stream {
             VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
             VlessStream::Tls(s) if self.vision => Box::new(crate::backend::vision_cascade(
                 s, self.id, header, hint_sink,
@@ -2652,7 +2678,7 @@ impl VlessProxy {
                 Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink))
             }
             VlessStream::Wrapped(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
-        })
+        }
     }
 
     /// Connects and sends the request. With Vision the request is returned instead,
@@ -2674,6 +2700,10 @@ impl VlessProxy {
         command: u8,
         source: Option<SocketAddr>,
     ) -> Result<(VlessStream, Vec<u8>)> {
+        ensure!(
+            (command == 4) == self.reverse_tag.is_some(),
+            "VLESS reverse account requires Rvs"
+        );
         let mut stream = self.connect_with_source(router, source).await?;
         let mut request = vec![0];
         request.extend(self.id.as_bytes());
@@ -2691,7 +2721,7 @@ impl VlessProxy {
         request.push(addons.len() as u8);
         request.extend_from_slice(&addons);
         request.push(command);
-        if command != 3 {
+        if !matches!(command, 3 | 4) {
             put_target(&mut request, target);
         }
         if self.vision {

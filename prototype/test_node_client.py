@@ -219,26 +219,25 @@ def cascade_fixture(stack, stage):
         wait_port(port, process)
     outbounds = [
         {"tag": "SOCKS-TEST", "protocol": "socks", "settings": {
-            "servers": [{"address": "127.0.0.1", "port": 18490}]
+            "address": "127.0.0.1", "port": 18490
         }},
-        {"tag": "VLESS-TEST", "protocol": "vless", "settings": {"vnext": [{
-            "address": "127.0.0.1", "port": 18491, "users": [{"id": identity, "encryption": "none"}],
-        }]}, "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {
+        {"tag": "VLESS-TEST", "protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": 18491, "id": identity, "encryption": "none",
+        }, "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {
             "serverName": "example.test", "pinnedPeerCertSha256": pin,
         }}},
     ]
     vision = json.loads(json.dumps(outbounds[1]))
     vision["tag"] = "VISION-TEST"
-    vision["settings"]["vnext"][0]["port"] = 18493
-    vision["settings"]["vnext"][0]["users"][0]["flow"] = "xtls-rprx-vision"
+    vision["settings"]["port"] = 18493
+    vision["settings"]["flow"] = "xtls-rprx-vision"
     bad_pin = json.loads(json.dumps(vision))
     bad_pin["tag"] = "PIN-MISMATCH-TEST"
     bad_pin["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"] = "0" * 64
     plain = {
-        "tag": "VLESS-PLAIN-TEST", "protocol": "vless", "settings": {"vnext": [{
-            "address": "127.0.0.1", "port": 18494,
-            "users": [{"id": identity, "level": 0, "encryption": "none"}],
-        }]}, "streamSettings": {"network": "raw", "sockopt": {
+        "tag": "VLESS-PLAIN-TEST", "protocol": "vless", "settings": {
+            "address": "127.0.0.1", "port": 18494, "id": identity, "level": 0, "encryption": "none",
+        }, "streamSettings": {"network": "raw", "sockopt": {
             "domainStrategy": "ForceIPv4", "tcpNoDelay": True, "tcpFastOpen": True,
             "tcpKeepAliveIdle": 30, "tcpKeepAliveInterval": 15,
         }},
@@ -249,8 +248,8 @@ def cascade_fixture(stack, stage):
 def xray_client(stack, stage, account, flow, public, short_id, port, source=None):
     return start_xray_client(stack, stage, port, {
         "protocol": "vless", **({"sendThrough": source} if source else {}),
-        "settings": {"vnext": [{"address": "127.0.0.1", "port": CORE_PORT,
-                     "users": [{"id": account, "flow": flow, "encryption": "none"}]}]},
+        "settings": {"address": "127.0.0.1", "port": CORE_PORT,
+                     "id": account, "flow": flow, "encryption": "none"},
         "streamSettings": {"network": "raw", "security": "reality",
                            "realitySettings": {"serverName": "example.test", "fingerprint": "chrome",
                                                "password": public, "shortId": short_id}},
@@ -330,7 +329,7 @@ def check_shadowsocks(kind="shadowsocks"):
         if kind == "shadowsocks22":
             server["password"] = f"{server_key}:{key(password)}"
         start_xray_client(stack, stage, socks_port,
-                          {"protocol": "shadowsocks", "settings": {"servers": [server]}})
+                          {"protocol": "shadowsocks", "settings": server})
 
     def counters(reset):
         return {entry["username"]: (entry["uplink"], entry["downlink"])
@@ -503,7 +502,7 @@ def main():
                 "tcpNoDelay": True, "tcpKeepAliveIdle": 30, "tcpKeepAliveInterval": 15, "tcpFastOpen": True,
             }
             profile["outbounds"].append({"tag": "HTTP-TEST", "protocol": "http", "settings": {
-                "servers": [{"address": "127.0.0.1", "port": 18489, "users": [{"user": "lab", "pass": "test"}]}],
+                "address": "127.0.0.1", "port": 18489, "user": "lab", "pass": "test",
             }})
             profile["routing"]["rules"][0:0] = [
                 {"type": "field", "domain": ["full:blocked.example.test"], "outboundTag": "BLOCK"},
@@ -538,7 +537,7 @@ def main():
             # Route the lab request to a local test proxy. The live DIRECT security policy stays in place.
             original_outbounds = len(profile["outbounds"])
             profile["outbounds"].append({"tag": "LAB-HTTP", "protocol": "http", "settings": {
-                "servers": [{"address": "127.0.0.1", "port": 18489, "users": [{"user": "lab", "pass": "test"}]}],
+                "address": "127.0.0.1", "port": 18489, "user": "lab", "pass": "test",
             }})
             profile["routing"]["rules"].insert(0, {
                 "type": "field", "network": "tcp", "port": 18480, "outboundTag": "LAB-HTTP"
@@ -605,18 +604,23 @@ def main():
         })
         manifest = Path(__file__).with_name("Cargo.toml")
         version = tomllib.loads(manifest.read_text())["package"]["version"]
-        # The node shows `semver.coerce` of the first `version` line: 26.11.10-xrust.<build>.
-        assert status["isStarted"] and status["version"].startswith(f"{version}-xrust."), status
+        assert status["isStarted"], status
+        if "--expect-core-version" in sys.argv:
+            expected = sys.argv[sys.argv.index("--expect-core-version") + 1]
+            assert status["version"] == expected, (status["version"], expected)
+            health = api("xray/healthcheck")
+            assert health["xrayVersion"] == expected, (health["xrayVersion"], expected)
+        else:
+            assert status["version"].startswith(f"{version}-xrust."), status
         api("stats/get-system-stats")
-        print("PASS stock Remnanode 3.4.3 started Rust from abstract socket and read gRPC system stats")
+        print("PASS RemnaNode started Rust from abstract socket and read gRPC system stats")
 
         if "--xhttp" in sys.argv:
             start_xray_client(stack, stage, 11096, {
                 "protocol": "vless",
-                "settings": {"vnext": [{
-                    "address": "127.0.0.1", "port": xhttp_port,
-                    "users": [{"id": xhttp_account, "encryption": "none"}],
-                }]},
+                "settings": {
+                    "address": "127.0.0.1", "port": xhttp_port, "id": xhttp_account, "encryption": "none",
+                },
                 "streamSettings": {
                     "network": "xhttp", "security": "reality",
                     "xhttpSettings": {"path": xhttp_path, "mode": "auto"},
@@ -673,11 +677,11 @@ def main():
             mux_port = 11082
             start_xray_client(stack, stage, mux_port, {
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": WS_PORT,
-                                       "users": [{"id": mux_account, "encryption": "none"}]}]},
+                "settings": {"address": "127.0.0.1", "port": WS_PORT,
+                             "id": mux_account, "encryption": "none",
+                             "multiplex": {"maxInnerConns": 8, "xudpMaxInnerConns": 16,
+                                           "xudpProxyUDP443": "reject"}},
                 "streamSettings": {"network": "ws", "wsSettings": {"path": "/mux-test?ed=2048"}},
-                "mux": {"enabled": True, "concurrency": 8, "xudpConcurrency": 16,
-                        "xudpProxyUDP443": "reject"},
             })
             with ThreadPoolExecutor(max_workers=8) as requests:
                 futures = [

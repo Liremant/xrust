@@ -53,7 +53,7 @@ struct Account {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Profile {
+pub(crate) struct Profile {
     protocol: String,
     #[serde(default)]
     tag: String,

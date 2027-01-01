@@ -354,7 +354,6 @@ impl User {
     }
 
     /// True for accounts added through the API rather than the config file.
-    #[cfg(test)]
     pub fn is_dynamic(&self) -> bool {
         self.dynamic
     }

@@ -148,7 +148,7 @@ async fn write_brutal_failure(stream: &mut (impl AsyncWrite + Unpin), msg: &str)
 pub(super) async fn client_exchange(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     cfg: BrutalConfig,
-    fd: Option<i32>,
+    fd: Option<super::CarrierSocket>,
 ) -> Result<u64> {
     stream.write_all(&cfg.recv_bps.to_be_bytes()).await?;
     stream.flush().await?;
@@ -181,9 +181,8 @@ pub(super) async fn client_exchange(
         "negotiated TCP Brutal rate {negotiated} B/s is below minimum {MIN_SPEED_BPS} B/s"
     );
 
-    if let Some(fd) = fd {
-        set_brutal_options(fd, negotiated)?;
-    }
+    let socket = fd.context("TCP Brutal unavailable on this transport")?;
+    set_brutal_options(&socket, negotiated)?;
 
     Ok(negotiated)
 }
@@ -192,7 +191,7 @@ pub(super) async fn server_exchange(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     flags: u16,
     cfg: Option<BrutalConfig>,
-    fd: Option<i32>,
+    fd: Option<super::CarrierSocket>,
     negotiated_flag: &AtomicBool,
 ) -> Result<bool> {
     stream.write_all(&[0u8]).await?;
@@ -237,7 +236,8 @@ pub(super) async fn server_exchange(
         };
 
         let rate = cfg.send_bps.min(client_recv_bps);
-        if set_brutal_options(fd, rate).is_err() {
+        if let Err(err) = set_brutal_options(&fd, rate) {
+            crate::log::debug("smux", &format!("TCP Brutal unavailable: {err:#}"));
             write_brutal_failure(stream, "Brutal socket control failed").await?;
             return Ok(true);
         }
@@ -252,7 +252,9 @@ pub(super) async fn server_exchange(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn set_brutal_options(fd: i32, rate_bps: u64) -> Result<()> {
+pub(super) fn set_brutal_options(socket: &std::net::TcpStream, rate_bps: u64) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_raw_fd();
     const TCP_BRUTAL_PARAMS: libc::c_int = 23301;
 
     #[repr(C)]
@@ -295,10 +297,8 @@ pub(super) fn set_brutal_options(fd: i32, rate_bps: u64) -> Result<()> {
         )
     };
     if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EPERM) || !is_brutal_congestion(fd) {
-            return Err(err).context("setsockopt(TCP_CONGESTION, \"brutal\") failed");
-        }
+        return Err(std::io::Error::last_os_error())
+            .context("setsockopt(TCP_CONGESTION, \"brutal\") failed");
     }
 
     let params = TcpBrutalParams {
@@ -316,17 +316,20 @@ pub(super) fn set_brutal_options(fd: i32, rate_bps: u64) -> Result<()> {
         )
     };
     if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EPERM) || !is_brutal_congestion(fd) {
-            return Err(err).context("setsockopt(TCP_BRUTAL_PARAMS) failed");
-        }
+        return Err(std::io::Error::last_os_error())
+            .context("setsockopt(TCP_BRUTAL_PARAMS) failed");
     }
 
+    ensure!(is_brutal_congestion(fd), "TCP Brutal was not applied");
+    crate::log::debug(
+        "smux",
+        &format!("TCP_CONGESTION=brutal rate={rate_bps} B/s gain=20"),
+    );
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn set_brutal_options(fd: i32, rate_bps: u64) -> Result<()> {
-    let _ = (fd, rate_bps);
+pub(super) fn set_brutal_options(socket: &std::net::TcpStream, rate_bps: u64) -> Result<()> {
+    let _ = (socket, rate_bps);
     bail!("TCP Brutal is only supported on Linux")
 }

@@ -588,7 +588,13 @@ fn format_line(timestamp: &str, tag: &str, module: &str, message: &str) -> Strin
     format!("{timestamp} [{tag}] {module}: {message}")
 }
 
+tokio::task_local! { pub(crate) static CHECK_ONLY: (); }
+
 fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
+    // Strict CLI diagnostics are emitted separately, never echo configuration values.
+    if CHECK_ONLY.try_with(|_| ()).is_ok() {
+        return;
+    }
     let Some(tag) = level_tag(level) else {
         return;
     };

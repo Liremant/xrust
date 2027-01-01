@@ -1,0 +1,12 @@
+diff --git a/src/modules/xray-core/xray-process.service.ts b/src/modules/xray-core/xray-process.service.ts
+index 3a63de6..8eb7913 100644
+--- a/src/modules/xray-core/xray-process.service.ts
++++ b/src/modules/xray-core/xray-process.service.ts
+@@ -61,3 +61,6 @@ export class XrayProcessService {
+         try {
+-            return (await readCoreVersion(XrayProcessService.CORE_LINK)).semver;
++            const { raw, semver } = await readCoreVersion(XrayProcessService.CORE_LINK);
++            // Only exact XRUST releases, never git-describe snapshots or other cores.
++            const release = /^XRUST Core (?:\d+\.\d+\.\d+-xrust\.|xrust-)(v\d+) \(build \1\)(?: |$)/.exec(raw);
++            return release ? `xrust-${release[1]}` : semver;
+         } catch (error) {

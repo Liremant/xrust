@@ -633,7 +633,9 @@ impl UserShaper {
         self.any_enabled.store(any, Ordering::Release);
         drop(buckets);
         drop(policy_guard);
-        let _ = self.sync_tx.send((speed_scope, speed_redis));
+        // Initial policy is applied before the sync task subscribes. send()
+        // discards that value if there is no receiver yet.
+        self.sync_tx.send_replace((speed_scope, speed_redis));
     }
 
     /// Snapshots per-interval demand for all active shaped users and resets their interval counters.
@@ -651,8 +653,20 @@ impl UserShaper {
             if up_bytes == 0 && down_bytes == 0 && Arc::strong_count(bucket) <= 1 {
                 continue;
             }
-            let up_bps = ((up_bytes as f64) / elapsed).round() as u64;
-            let down_bps = ((down_bytes as f64) / elapsed).round() as u64;
+            // Bytes already shaped to a peer share are a lower bound on
+            // offered load. Reporting them as unconstrained demand causes a
+            // cap -> half -> cap oscillation when both nodes are saturated.
+            let demand = |bytes: u64, bucket: &AtomicBucket, base: u64| {
+                let measured = ((bytes as f64) / elapsed).round() as u64;
+                let rate = bucket.rate_bps();
+                if rate != 0 && measured >= rate - rate / 10 {
+                    base
+                } else {
+                    measured
+                }
+            };
+            let up_bps = demand(up_bytes, &bucket.uplink, base_limit.uplink_bps);
+            let down_bps = demand(down_bytes, &bucket.downlink, base_limit.downlink_bps);
             out.push(UserDemand {
                 user_key: user_key.clone(),
                 up_bps,
@@ -709,7 +723,9 @@ impl UserShaper {
             if let Some(bucket) = existing {
                 bucket.level.store(level, Ordering::Relaxed);
                 *bucket.override_limit.lock().unwrap() = override_limit;
-                bucket.set_base_and_effective(effective);
+                if bucket.base_limit() != effective {
+                    bucket.set_base_and_effective(effective);
+                }
             } else {
                 // Slow path: insert bucket (write lock).
                 let mut buckets = self.buckets.write().unwrap();
@@ -718,7 +734,9 @@ impl UserShaper {
                     .or_insert_with(|| Arc::new(UserBucket::new(level, override_limit, effective)));
                 bucket.level.store(level, Ordering::Relaxed);
                 *bucket.override_limit.lock().unwrap() = override_limit;
-                bucket.set_base_and_effective(effective);
+                if bucket.base_limit() != effective {
+                    bucket.set_base_and_effective(effective);
+                }
             }
             effective
         };

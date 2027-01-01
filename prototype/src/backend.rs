@@ -21,24 +21,6 @@ static CLASH_API: RwLock<Option<Arc<ClashApiState>>> = RwLock::new(None);
 pub trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any> Tunnel for T {}
 
-#[cfg(unix)]
-pub(crate) fn tunnel_raw_fd(tunnel: &dyn Tunnel) -> Option<i32> {
-    use std::os::unix::io::AsRawFd;
-    let any = tunnel as &dyn std::any::Any;
-    if let Some(relay) = any.downcast_ref::<RelayTcp<tokio::net::TcpStream>>() {
-        return Some(relay.stream.as_raw_fd());
-    }
-    if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
-        return Some(tcp.as_raw_fd());
-    }
-    None
-}
-
-#[cfg(not(unix))]
-pub(crate) fn tunnel_raw_fd(_tunnel: &dyn Tunnel) -> Option<i32> {
-    None
-}
-
 pub enum Backend {
     Native(Router),
     Go(GoRouter),
@@ -426,11 +408,7 @@ pub async fn dial_with_source(
         Egress::Vless(proxy) => {
             if let Some(client) = &proxy.smux {
                 return client
-                    .open(target, false, || async {
-                        let tunnel = proxy.open_smux_transport(router, source).await?;
-                        let fd = tunnel_raw_fd(tunnel.as_ref());
-                        Ok((tunnel, fd))
-                    })
+                    .open(target, false, || proxy.open_smux_transport(router, source))
                     .await;
             }
             if let Some(mux) = proxy.mux() {

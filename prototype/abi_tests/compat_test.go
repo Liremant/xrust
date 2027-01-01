@@ -27,13 +27,11 @@ import (
 	"github.com/xtls/xray-core/app/dns/fakedns"
 	xlog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/policy"
+	routing "github.com/xtls/xray-core/app/router"
 	clog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	featpolicy "github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -231,11 +229,11 @@ func upstreamPolicy(c fixtureCase) outcome {
 	if err := json.Unmarshal(c.Input, &cfg); err != nil {
 		return outcome{err: decoded(err)}
 	}
-	var session featpolicy.Session
-	var system featpolicy.System
+	var session policy.Session
+	var system policy.System
 	if cfg == nil {
 		// No "policy" section: Xray registers features/policy.DefaultManager.
-		session = featpolicy.SessionDefault()
+		session = policy.SessionDefault()
 	} else {
 		built, err := cfg.Build()
 		if err != nil {
@@ -490,7 +488,7 @@ func upstreamRouting(c fixtureCase) outcome {
 		return outcome{err: err}
 	}
 	defer inst.Close()
-	router := inst.GetFeature(routing.RouterType()).(routing.Router)
+	router := inst.Router
 	var cfg struct {
 		Outbounds []struct {
 			Tag string `json:"tag"`
@@ -518,15 +516,13 @@ func upstreamRouting(c fixtureCase) outcome {
 		if req.Network == "udp" {
 			network = xnet.Network_UDP
 		}
-		ctx := &routingsession.Context{
-			Inbound:  &session.Inbound{Tag: req.InboundTag},
-			Outbound: &session.Outbound{Target: xnet.Destination{Network: network, Address: addr, Port: xnet.Port(req.Port)}},
-			Content:  &session.Content{Protocol: req.Protocol},
-		}
-		route, err := router.PickRoute(ctx)
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: req.InboundTag})
+		ctx = session.ContextWithOutbound(ctx, &session.Outbound{Target: xnet.Destination{Network: network, Address: addr, Port: xnet.Port(req.Port)}})
+		ctx = session.ContextWithContent(ctx, &session.Content{Protocol: req.Protocol})
+		route, err := router.PickRoute(routing.ContextFromSession(ctx))
 		tag := def // no rule matched: the dispatcher uses the default handler
 		if err == nil {
-			tag = route.GetOutboundTag()
+			tag = route.OutboundTag
 		}
 		out.routes = append(out.routes, tag)
 	}

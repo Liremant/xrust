@@ -138,7 +138,8 @@ impl Drop for Carrier {
     fn drop(&mut self) {
         match self {
             Carrier::Smux { session, .. } => session.closed.cancel(),
-            Carrier::H2Mux(h2) => h2.close(),
+            // Ordinary replacement drains active streams. Forced resets explicitly close.
+            Carrier::H2Mux(_) => {}
         }
     }
 }
@@ -186,9 +187,18 @@ fn brutal_request() -> Result<Vec<u8>> {
 }
 
 impl Client {
+    pub(crate) fn needs_socket(&self) -> bool {
+        self.brutal.is_some()
+    }
+
     pub(crate) fn reset_connections(&self) {
         let mut pool = self.pool.lock().unwrap();
         pool.reset.cancel();
+        for entry in &pool.entries {
+            if let Carrier::H2Mux(h2) = entry {
+                h2.close();
+            }
+        }
         *pool = Pool::default();
     }
 
@@ -199,7 +209,7 @@ impl Client {
         mut dial: impl FnMut() -> F,
     ) -> Result<Box<dyn Tunnel>>
     where
-        F: Future<Output = Result<(Box<dyn Tunnel>, Option<i32>)>>,
+        F: Future<Output = Result<(Box<dyn Tunnel>, Option<super::CarrierSocket>)>>,
     {
         ensure!(
             target.port != 0 && !wire::sentinel(target),
@@ -254,6 +264,7 @@ impl Client {
                         result = connect => result?,
                         _ = reset.cancelled() => bail!("SMUX pool reset"),
                     };
+                    let pending = h2.cancel_on_drop();
                     if let Some(brutal_cfg) = self.brutal {
                         let req = brutal_request()?;
                         let mut ctrl = h2.open_raw(&req).await?;
@@ -267,6 +278,7 @@ impl Client {
                     let mut pool = self.pool.lock().unwrap();
                     ensure!(!reset.is_cancelled(), "SMUX pool reset");
                     pool.entries.push(Carrier::H2Mux(h2));
+                    pending.disarm();
                     Ok(Box::new(stream) as Box<dyn Tunnel>)
                 }
                 Protocol::Smux => {
@@ -316,6 +328,7 @@ impl Client {
                                     if self.half_close == HalfCloseMode::Auto && neg == NEG_UNKNOWN
                                     {
                                         drop(tunnel);
+                                        drop(fd);
                                         let (mut fresh, fresh_fd) = dial().await?;
                                         fresh
                                             .write_all(&wire::hello_proto(

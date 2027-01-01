@@ -343,8 +343,24 @@ impl Portal {
         &self.tag
     }
 
+    // A native VLESS portal is admitted only by an authenticated Rvs request.
+    // It has no legacy magic destination, and its tag need not be a DNS name.
+    pub(crate) fn vless(tag: String) -> Arc<Self> {
+        Arc::new(Self {
+            tag,
+            domain: String::new(),
+            picker: Arc::new(StaticMuxPicker::new()),
+            drain_threshold: DEFAULT_DRAIN_THRESHOLD,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        })
+    }
+
+    pub(crate) fn is_vless(&self) -> bool {
+        self.domain.is_empty()
+    }
+
     pub fn is_bridge_target(&self, target: &Target) -> bool {
-        is_domain(target, &self.domain)
+        !self.is_vless() && is_domain(target, &self.domain)
     }
 
     /// Accepts an incoming connection from a Bridge worker targeting `portal.domain`.
@@ -834,6 +850,7 @@ impl ReverseUdpReceiver {
 pub struct Bridge {
     pub tag: String,
     pub domain: String,
+    vless_outbound: Option<String>,
     monitor_interval: Duration,
     inactivity_timeout: Duration,
 }
@@ -848,6 +865,7 @@ impl Bridge {
         Ok(Self {
             tag: config.tag,
             domain,
+            vless_outbound: None,
             monitor_interval: DEFAULT_MONITOR_INTERVAL,
             inactivity_timeout: DEFAULT_BRIDGE_INACTIVITY,
         })
@@ -863,6 +881,16 @@ impl Bridge {
         b.monitor_interval = monitor_interval;
         b.inactivity_timeout = inactivity_timeout;
         Ok(b)
+    }
+
+    pub(crate) fn vless(tag: String, outbound: String) -> Self {
+        Self {
+            tag,
+            domain: String::new(),
+            vless_outbound: Some(outbound),
+            monitor_interval: Duration::from_secs(2),
+            inactivity_timeout: DEFAULT_BRIDGE_INACTIVITY,
+        }
     }
 
     /// Runs the bridge monitor loop until `shutdown` fires.
@@ -916,7 +944,17 @@ impl Bridge {
                         let dialed = tokio::select! {
                             r = timeout(
                                 BRIDGE_DIAL_TIMEOUT,
-                                backend.open_tcp(flow, &target, &sniffing, &detected),
+                                async {
+                                    if let Some(tag) = &self.vless_outbound {
+                                        let Backend::Native(router) = backend.as_ref() else { bail!("reverse requires native routing") };
+                                        let egress = router.egress(tag).context("reverse outbound removed")?;
+                                        let crate::egress::Egress::Vless(proxy) = egress.as_ref() else { bail!("reverse outbound replaced") };
+                                        ensure!(proxy.reverse_tag.as_deref() == Some(&self.tag), "reverse tag changed");
+                                        proxy.open_tunnel(router, &target, 4, None).await
+                                    } else {
+                                        backend.open_tcp(flow, &target, &sniffing, &detected).await.map(|(io,_)| io)
+                                    }
+                                },
                             ) => match r {
                                 Ok(r) => r,
                                 Err(_) => Err(anyhow::anyhow!("dial timed out")),
@@ -929,7 +967,7 @@ impl Bridge {
                             }
                         };
                         match dialed {
-                            Ok((stream, _)) => {
+                            Ok(stream) => {
                                 let worker = BridgeWorker::spawn(
                                     stream,
                                     self.tag.clone(),
