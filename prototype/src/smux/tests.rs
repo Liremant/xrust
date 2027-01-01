@@ -828,7 +828,7 @@ async fn smux_and_h2mux_concurrent_tcp_udp_stalled_reader_and_forced_reset_retur
         let (sr, sw) = tokio::io::split(server_io);
         let mut ctx =
             crate::mux::tests::test_mux_context_addrs(vec![tcp_addr, flood_addr, udp_addr]);
-        ctx.peer = "198.51.100.77:41000".parse()?;
+        ctx.peer = "198.51.100.241:41000".parse()?;
         let traffic = ctx.traffic.clone();
         let email = ctx.user.email.clone();
         traffic.user_limiter.set_max_per_user(16);
