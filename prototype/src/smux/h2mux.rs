@@ -272,7 +272,9 @@ where
     let mut builder = h2::server::Builder::new();
     builder
         .max_frame_size(frame_size)
-        .max_concurrent_streams(MAX_CONCURRENT_STREAMS);
+        .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
+        .initial_window_size(64 * 1024)
+        .initial_connection_window_size(1 << 20);
 
     let mut conn = builder
         .handshake(io)
@@ -321,6 +323,8 @@ impl H2Carrier {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (send_request, mut conn) = h2::client::Builder::new()
+            .initial_window_size(64 * 1024)
+            .initial_connection_window_size(1 << 20)
             .handshake::<_, Bytes>(io)
             .await
             .context("h2mux client handshake")?;

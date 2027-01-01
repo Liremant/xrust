@@ -2015,4 +2015,156 @@ mod tests {
             Some(42)
         );
     }
+
+    #[test]
+    fn presence_multi_stream_single_carrier_no_eternal_online() {
+        let stats = Arc::new(Traffic::default());
+        stats.user_limiter.set_max_per_user(16);
+
+        let email = "carrier@test";
+        // Simulate a single carrier holding 1 carrier guard + 4 child streams on IP1
+        // (including IPv4-mapped IPv6) and 2 child streams on IP2.
+        let mut ip1_streams = vec![
+            session(&stats, email, "198.51.100.10"),
+            session(&stats, email, "198.51.100.10"),
+            session(&stats, email, "::ffff:198.51.100.10"),
+            session(&stats, email, "198.51.100.10"),
+            session(&stats, email, "198.51.100.10"),
+        ];
+        let mut ip2_streams = vec![
+            session(&stats, email, "2001:db8::10"),
+            session(&stats, email, "2001:db8::10"),
+        ];
+        let mut conn_guards: Vec<_> = (0..7)
+            .map(|_| stats.user_limiter.acquire(email).expect("within cap"))
+            .collect();
+        assert_eq!(stats.user_limiter.active_for(email), 7);
+
+        // Closing streams one by one keeps IP1 online until the last one drops.
+        while ip1_streams.len() > 1 {
+            ip1_streams.pop();
+            conn_guards.pop();
+            let ips = stats
+                .online_ips(email)
+                .expect("user must stay online while streams remain");
+            assert!(ips.contains_key("198.51.100.10"));
+            assert!(ips.contains_key("[2001:db8::10]"));
+        }
+
+        // Closing the last stream on IP1 removes IP1, leaving only IP2.
+        ip1_streams.pop();
+        conn_guards.pop();
+        let ips = stats
+            .online_ips(email)
+            .expect("user must stay online while IP2 has streams");
+        assert!(!ips.contains_key("198.51.100.10"));
+        assert!(ips.contains_key("[2001:db8::10]"));
+
+        // Closing one stream on IP2 keeps IP2 online; closing the last removes the user.
+        ip2_streams.pop();
+        conn_guards.pop();
+        assert!(
+            stats
+                .online_ips(email)
+                .expect("IP2 still has 1 stream")
+                .contains_key("[2001:db8::10]")
+        );
+        ip2_streams.pop();
+        conn_guards.pop();
+
+        // Post-cycle baseline assertions: no "eternal online" and zero active counts.
+        assert!(stats.online_ips(email).is_none());
+        assert!(stats.online_users().is_empty());
+        assert!(stats.online().is_empty());
+        assert_eq!(stats.user_limiter.active_for(email), 0);
+        stats.user_limiter.prune_idle();
+        assert!(stats.user_limiter.counts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn presence_rapid_id_email_reuse_and_revoke_do_not_clobber_new_owner() {
+        let stats = Arc::new(Traffic::default());
+        stats.user_limiter.set_max_per_user(8);
+        let email = "reused@test";
+        let shared_id = Uuid::new_v4();
+
+        for cycle in 0..32u32 {
+            let old_owner = User::new(email.into(), "").unwrap().with_id(shared_id);
+            let old_meter = Meter::new_with_id(
+                stats.clone(),
+                "in",
+                Some("out"),
+                email,
+                shared_id,
+                ip("198.51.100.1"),
+            );
+            let old_guard = stats.user_limiter.acquire(email).expect("old guard");
+            let old_session = old_owner.clone();
+            let old_task = tokio::spawn(async move {
+                let _m = old_meter;
+                let _g = old_guard;
+                old_session.revoked().await;
+            });
+            tokio::task::yield_now().await;
+
+            // Revoke/remove old owner and immediately reuse the same email + UUID
+            // (or a fresh UUID on odd cycles) for a new owner.
+            stats.remove_user(email);
+            old_owner.cancel();
+
+            let new_id = if cycle % 2 == 0 {
+                shared_id
+            } else {
+                Uuid::new_v4()
+            };
+            let new_owner = User::new(email.into(), "").unwrap().with_id(new_id);
+            let new_meter = Meter::new_with_id(
+                stats.clone(),
+                "in",
+                Some("out"),
+                email,
+                new_id,
+                ip("198.51.100.1"),
+            );
+            let new_meter_ip2 = Meter::new_with_id(
+                stats.clone(),
+                "in",
+                Some("out"),
+                email,
+                new_id,
+                ip("198.51.100.2"),
+            );
+            let new_guard = stats.user_limiter.acquire(email).expect("new guard");
+
+            // Wait for old owner's revoked session to drop its Meter + ConnGuard.
+            tokio::time::timeout(Duration::from_secs(1), old_task)
+                .await
+                .expect("old session exits on cancel")
+                .unwrap();
+
+            // Old owner teardown must NOT clobber new owner's online presence or active count.
+            let ips = stats
+                .online_ips(email)
+                .expect("new owner must remain online after old owner teardown");
+            assert!(ips.contains_key("198.51.100.1"));
+            assert!(ips.contains_key("198.51.100.2"));
+            assert_eq!(stats.user_limiter.active_for(email), 1);
+
+            // New owner's signal must remain unrevoked.
+            let mut armed = Box::pin(new_owner.revoked());
+            assert!(poll_once(armed.as_mut()).is_pending());
+
+            drop(new_meter);
+            drop(new_meter_ip2);
+            drop(new_guard);
+        }
+
+        // Post-cycle baseline assertions: online maps and active counters return to zero.
+        assert!(stats.online_ips(email).is_none());
+        assert!(stats.online_users().is_empty());
+        assert!(stats.online().is_empty());
+        assert_eq!(stats.user_limiter.active_for(email), 0);
+        stats.user_limiter.prune_idle();
+        assert!(stats.user_limiter.counts.lock().unwrap().is_empty());
+    }
 }

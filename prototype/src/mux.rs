@@ -2082,4 +2082,133 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(&buf2, b"alive-2");
     }
+
+    #[tokio::test]
+    async fn mux_repeated_connect_abort_reconnect_and_xudp_rebind_returns_to_baseline() {
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let udp_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_server.recv_from(&mut buf).await {
+                let _ = udp_server.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let shared_traffic = Arc::new(Traffic::default());
+        let client = MuxClient::new(MuxConfig::compile(true, 4, 4, "allow").unwrap().unwrap());
+        let server_tasks = Arc::new(AsyncMutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+
+        let dial = {
+            let shared_traffic = shared_traffic.clone();
+            let server_tasks = server_tasks.clone();
+            move || {
+                let shared_traffic = shared_traffic.clone();
+                let server_tasks = server_tasks.clone();
+                async move {
+                    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+                    let (sr, sw) = tokio::io::split(server_end);
+                    let mut ctx = test_mux_context_addrs(vec![tcp_addr, udp_addr]);
+                    ctx.traffic = shared_traffic;
+                    ctx.peer = "198.51.100.55:40000".parse().unwrap();
+                    let handle = tokio::spawn(async move {
+                        let _ = relay(sr, sw, ctx, None).await;
+                    });
+                    server_tasks.lock().await.push(handle);
+                    Ok(Box::new(client_end) as Box<dyn Tunnel>)
+                }
+            }
+        };
+
+        let tcp_target = Target::socket(tcp_addr);
+        let udp_target = Target::socket(udp_addr);
+
+        for cycle in 0..8u32 {
+            // 1. Connect TCP + XUDP and exchange traffic.
+            let mut tcp_s = client.open_tcp(&tcp_target, &dial).await.unwrap();
+            let payload = format!("tcp-cycle-{cycle}");
+            tcp_s.write_all(payload.as_bytes()).await.unwrap();
+            let mut reply = vec![0u8; payload.len()];
+            timeout(Duration::from_secs(2), tcp_s.read_exact(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply, payload.as_bytes());
+
+            let gid = xudp_global_id(&format!("udp:198.51.100.55:{}", 50_000 + cycle));
+            let (udp_tx, mut udp_rx) = client.open_udp(&udp_target, gid, &dial).await.unwrap();
+            let udp_payload = format!("udp-cycle-{cycle}");
+            udp_tx
+                .send(&udp_target, udp_payload.as_bytes())
+                .await
+                .unwrap();
+            let pkt = timeout(Duration::from_secs(2), udp_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pkt.data, udp_payload.as_bytes());
+
+            // 2. Abort an in-flight task holding both TCP and XUDP handles.
+            let aborted = tokio::spawn(async move {
+                let _t = tcp_s;
+                let _u = (udp_tx, udp_rx);
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            aborted.abort();
+            let _ = aborted.await;
+
+            // 3. Force reconnect / XUDP rebind on every cycle.
+            client.reset_connections();
+
+            let rebind_gid = xudp_global_id(&format!("udp:198.51.100.55:{}", 60_000 + cycle));
+            let (rebind_tx, mut rebind_rx) = client
+                .open_udp(&udp_target, rebind_gid, &dial)
+                .await
+                .unwrap();
+            rebind_tx.send(&udp_target, b"rebound").await.unwrap();
+            let pkt = timeout(Duration::from_secs(2), rebind_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pkt.data, b"rebound");
+            drop(rebind_tx);
+            drop(rebind_rx);
+        }
+
+        // Final reset and post-cycle baseline assertions.
+        client.reset_connections();
+        if let Some(pool) = &client.tcp_pool {
+            let workers = pool.workers.lock().await;
+            assert!(workers.is_empty(), "tcp_pool workers must be empty");
+        }
+        if let Some(pool) = &client.xudp_pool {
+            let workers = pool.workers.lock().await;
+            assert!(workers.is_empty(), "xudp_pool workers must be empty");
+        }
+
+        // Wait for all server relay tasks to exit and verify online presence returned to zero.
+        let handles: Vec<_> = server_tasks.lock().await.drain(..).collect();
+        for h in handles {
+            let _ = timeout(Duration::from_secs(2), h).await;
+        }
+        assert!(
+            shared_traffic.online().is_empty(),
+            "server online map must return to zero after mux cycles"
+        );
+    }
 }
