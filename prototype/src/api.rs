@@ -2801,26 +2801,27 @@ impl HandlerService for Api {
             if let Some(error) = shadowsocks_user_listing_error(&users, modern) {
                 return Err(error);
             }
-            let users = users
-                .read()
-                .unwrap()
-                .values()
-                .filter(|client| {
-                    request.email.is_empty()
-                        || client.user.email.eq_ignore_ascii_case(&request.email)
-                })
-                .map(|client| User {
-                    level: 0,
-                    email: client.user.email.clone(),
-                    account: Some({
-                        let (kind, value) = client.typed_account();
-                        TypedMessage {
-                            r#type: kind.into(),
-                            value,
-                        }
-                    }),
-                })
-                .collect();
+            let to_proto = |client: &crate::shadowsocks::Client| User {
+                level: 0,
+                email: client.user.email.clone(),
+                account: Some({
+                    let (kind, value) = client.typed_account();
+                    TypedMessage {
+                        r#type: kind.into(),
+                        value,
+                    }
+                }),
+            };
+            let users = users.read().unwrap();
+            let users = if request.email.is_empty() {
+                users.values().map(to_proto).collect()
+            } else {
+                users
+                    .keys_with_email(&request.email, true)
+                    .filter_map(|key| users.get(key))
+                    .map(to_proto)
+                    .collect()
+            };
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
         if !self.is_removed(&request.tag)
@@ -2832,59 +2833,63 @@ impl HandlerService for Api {
                 .get(&request.tag)
                 .cloned()
         {
-            let users = users
-                .read()
-                .unwrap()
-                .values()
-                .filter(|client| {
-                    request.email.is_empty()
-                        || client.user.email.eq_ignore_ascii_case(&request.email)
-                })
-                .map(|client| User {
-                    level: 0,
-                    email: client.user.email.clone(),
-                    account: Some(TypedMessage {
-                        r#type: crate::hysteria::ACCOUNT_TYPE.into(),
-                        value: crate::hysteria::Account {
-                            auth: client.auth.clone(),
-                        }
-                        .encode_to_vec(),
-                    }),
-                })
-                .collect();
+            let to_proto = |client: &crate::hysteria::Client| User {
+                level: 0,
+                email: client.user.email.clone(),
+                account: Some(TypedMessage {
+                    r#type: crate::hysteria::ACCOUNT_TYPE.into(),
+                    value: crate::hysteria::Account {
+                        auth: client.auth.clone(),
+                    }
+                    .encode_to_vec(),
+                }),
+            };
+            let users = users.read().unwrap();
+            let users = if request.email.is_empty() {
+                users.values().map(to_proto).collect()
+            } else {
+                users
+                    .keys_with_email(&request.email, true)
+                    .filter_map(|key| users.get(key))
+                    .map(to_proto)
+                    .collect()
+            };
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
         let inbound_arc = self.inbound(&request.tag)?;
         let inbound = inbound_arc.read().unwrap();
-        let users = inbound
-            .iter()
-            .filter(|(_, user)| {
-                request.email.is_empty() || user.email.eq_ignore_ascii_case(&request.email)
-            })
-            .map(|(_, user)| {
-                let account = Account {
-                    id: user.id.to_string(),
-                    reverse: user.reverse_tag.clone().map(|tag| handler::Reverse {
-                        tag,
-                        ..Default::default()
-                    }),
-                    flow: if user.vision {
-                        VISION.into()
-                    } else {
-                        String::new()
-                    },
+        let to_proto = |user: &Client| {
+            let account = Account {
+                id: user.id.to_string(),
+                reverse: user.reverse_tag.clone().map(|tag| handler::Reverse {
+                    tag,
                     ..Default::default()
-                };
-                User {
-                    level: 0,
-                    email: user.email.clone(),
-                    account: Some(TypedMessage {
-                        r#type: "xray.proxy.vless.Account".into(),
-                        value: account.encode_to_vec(),
-                    }),
-                }
-            })
-            .collect();
+                }),
+                flow: if user.vision {
+                    VISION.into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            };
+            User {
+                level: 0,
+                email: user.email.clone(),
+                account: Some(TypedMessage {
+                    r#type: "xray.proxy.vless.Account".into(),
+                    value: account.encode_to_vec(),
+                }),
+            }
+        };
+        let users = if request.email.is_empty() {
+            inbound.values().map(to_proto).collect()
+        } else {
+            inbound
+                .keys_with_email(&request.email, true)
+                .filter_map(|key| inbound.get(key))
+                .map(to_proto)
+                .collect()
+        };
         Ok(Response::new(GetInboundUserResponse { users }))
     }
 
@@ -3337,19 +3342,12 @@ impl StatsService for Api {
             );
         }
         if request.include_traffic {
-            let counters = &self.state.stats.counters;
-            for (email, user) in &mut users {
-                let traffic = user.traffic.get_or_insert_default();
-                let read =
-                    |direction| counters.read_traffic("user", email, direction, request.reset);
-                traffic.uplink = read("uplink").unwrap_or_default();
-                traffic.downlink = read("downlink").unwrap_or_default();
-            }
-            // Also include offline users who still have unread traffic so short-lived
-            // sessions are not lost between panel polls.
+            // Single 16-shard pass populates both online users and offline users
+            // who still have unread traffic so short-lived sessions are not lost
+            // between panel polls.
             let mut offline_traffic: std::collections::HashMap<String, (i64, i64)> =
                 std::collections::HashMap::new();
-            counters.for_each(|name, counter| {
+            self.state.stats.counters.for_each(|name, counter| {
                 let Some(rest) = name.strip_prefix("user>>>") else {
                     return;
                 };
@@ -3361,7 +3359,17 @@ impl StatsService for Api {
                     } else {
                         return;
                     };
-                if email.is_empty() || users.contains_key(email) {
+                if email.is_empty() {
+                    return;
+                }
+                if let Some(user) = users.get_mut(email) {
+                    let value = read_counter(counter, request.reset);
+                    let traffic = user.traffic.get_or_insert_default();
+                    if is_uplink {
+                        traffic.uplink = value;
+                    } else {
+                        traffic.downlink = value;
+                    }
                     return;
                 }
                 let value = read_counter(counter, request.reset);
@@ -3374,6 +3382,7 @@ impl StatsService for Api {
                     }
                 }
             });
+            users.reserve(offline_traffic.len());
             for (email, (uplink, downlink)) in offline_traffic {
                 users.insert(
                     email.clone(),
@@ -3446,11 +3455,29 @@ fn parse_proc_status(status: &str) -> (u64, u64, u32) {
 fn process_sys_stats() -> (u64, u64, u32) {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            return parse_proc_status(&status);
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        const SYS_STATS_CACHE_TTL: Duration = Duration::from_millis(500);
+        static CACHE: Mutex<Option<(Instant, (u64, u64, u32))>> = Mutex::new(None);
+
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some((captured_at, stats)) = *guard
+            && now.saturating_duration_since(captured_at) < SYS_STATS_CACHE_TTL
+        {
+            return stats;
         }
+        let stats = std::fs::read_to_string("/proc/self/status")
+            .map(|status| parse_proc_status(&status))
+            .unwrap_or((0, 0, 0));
+        *guard = Some((now, stats));
+        stats
     }
-    (0, 0, 0)
+    #[cfg(not(target_os = "linux"))]
+    {
+        (0, 0, 0)
+    }
 }
 
 #[cfg(test)]
@@ -6373,5 +6400,65 @@ Threads:\t16
         .unwrap()
         .into_inner();
         assert!(resp2.users.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_inbound_users_indexed_email_lookup_matches_case_insensitively() {
+        let mut users = HashMap::new();
+        let alice_id = uuid::Uuid::new_v4();
+        let bob_id = uuid::Uuid::new_v4();
+        users.insert(
+            user_key(alice_id),
+            Client::new("Alice@Example.com".into(), VISION)
+                .unwrap()
+                .with_id(alice_id),
+        );
+        users.insert(
+            user_key(bob_id),
+            Client::new("bob@example.com".into(), "")
+                .unwrap()
+                .with_id(bob_id),
+        );
+        let service = test_api(users);
+
+        // Case-insensitive indexed lookup hits only Alice.
+        let matched = HandlerService::get_inbound_users(
+            &service,
+            Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(matched.users.len(), 1);
+        assert_eq!(matched.users[0].email, "Alice@Example.com");
+
+        // Unknown email returns empty.
+        let missed = HandlerService::get_inbound_users(
+            &service,
+            Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: "nobody@example.com".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(missed.users.is_empty());
+
+        // Empty email returns all users.
+        let all = HandlerService::get_inbound_users(
+            &service,
+            Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: String::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(all.users.len(), 2);
     }
 }

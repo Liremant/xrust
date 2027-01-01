@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -6,11 +8,11 @@ use anyhow::{Context, Result, bail, ensure};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize, Serializer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 use crate::backend::Flow;
 use crate::go_router::connect_abstract;
@@ -40,7 +42,160 @@ impl WebhookConfig {
 
 const MAX_SEEN: usize = 4096;
 
-#[derive(Clone)]
+#[derive(Default)]
+struct DedupCache {
+    seen: HashMap<Arc<str>, Instant>,
+    order: VecDeque<(Instant, Arc<str>)>,
+}
+
+impl DedupCache {
+    /// Records `key` and reports whether it was already seen within `window`.
+    /// Expired entries and, if full, the oldest live entry are evicted in O(1)
+    /// amortized time without scanning the map or cloning keys.
+    fn check_and_insert(&mut self, key: &str, now: Instant, window: Duration) -> bool {
+        if self
+            .seen
+            .get(key)
+            .is_some_and(|last| now.saturating_duration_since(*last) < window)
+        {
+            return true;
+        }
+        while let Some((ts, _)) = self.order.front() {
+            if now.saturating_duration_since(*ts) < window {
+                break;
+            }
+            let (ts, old_key) = self.order.pop_front().expect("front exists");
+            if self.seen.get(&old_key).copied() == Some(ts) {
+                self.seen.remove(&old_key);
+            }
+        }
+        if !self.seen.contains_key(key) {
+            while self.seen.len() >= MAX_SEEN {
+                let Some((ts, old_key)) = self.order.pop_front() else {
+                    break;
+                };
+                if self.seen.get(&old_key).copied() == Some(ts) {
+                    self.seen.remove(&old_key);
+                }
+            }
+        }
+        let arc_key: Arc<str> = Arc::from(key);
+        self.seen.insert(Arc::clone(&arc_key), now);
+        self.order.push_back((now, arc_key));
+        false
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.seen.len()
+    }
+}
+
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn format(&mut self, args: std::fmt::Arguments<'_>) -> &str {
+        self.len = 0;
+        let _ = std::fmt::Write::write_fmt(self, args);
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        if bytes.len() > avail {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+#[inline]
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+struct NetworkAddr<'a> {
+    network: &'a str,
+    addr: SocketAddr,
+}
+
+impl Serialize for NetworkAddr<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}:{}", self.network, self.addr))
+    }
+}
+
+struct NetworkTarget<'a> {
+    network: &'a str,
+    target: &'a Target,
+}
+
+impl Serialize for NetworkTarget<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match &self.target.host {
+            crate::routing::Host::Ip(ip) => serializer.collect_str(&format_args!(
+                "{}:{}",
+                self.network,
+                SocketAddr::new(*ip, self.target.port)
+            )),
+            crate::routing::Host::Name(name) => serializer.collect_str(&format_args!(
+                "{}:{}:{}",
+                self.network, name, self.target.port
+            )),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebhookPayload<'a> {
+    email: &'a str,
+    level: u32,
+    protocol: &'a str,
+    network: &'a str,
+    source: NetworkAddr<'a>,
+    destination: NetworkTarget<'a>,
+    original_target: NetworkTarget<'a>,
+    route_target: NetworkTarget<'a>,
+    inbound_tag: &'a str,
+    inbound_name: &'a str,
+    inbound_local: NetworkAddr<'a>,
+    outbound_tag: &'a str,
+    ban_scope: &'static str,
+    ban_duration_sec: u64,
+    ts: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalBanPayload<'a> {
+    email: &'a str,
+    uuid: &'a str,
+    ip: &'a str,
+    ban_scope: &'static str,
+    ban_duration_sec: u64,
+    reason: &'static str,
+    ts: u64,
+}
+
 enum WebhookEndpoint {
     Abstract {
         address: String,
@@ -56,12 +211,11 @@ enum WebhookEndpoint {
 }
 
 pub struct Webhook {
-    endpoint: WebhookEndpoint,
-    headers: Vec<(String, String)>,
+    endpoint: Arc<WebhookEndpoint>,
+    headers: Arc<[(String, String)]>,
     dedup: Duration,
-    seen: Mutex<HashMap<String, Instant>>,
+    seen: Mutex<DedupCache>,
     slots: Arc<Semaphore>,
-    last_sweep: Mutex<Option<Instant>>,
 }
 
 impl Webhook {
@@ -105,47 +259,25 @@ impl Webhook {
             bail!("expected Remnanode webhook socket (@...) or http(s):// URL");
         };
         Ok(Self {
-            endpoint,
-            headers,
+            endpoint: Arc::new(endpoint),
+            headers: headers.into(),
             dedup: Duration::from_secs(config.deduplication),
-            seen: Mutex::new(HashMap::new()),
+            seen: Mutex::new(DedupCache::default()),
             slots: Arc::new(Semaphore::new(64)),
-            last_sweep: Mutex::new(None),
         })
     }
 
     /// Records `email` and reports whether it was already seen within the
-    /// deduplication window. The table is bounded; when full, expired entries
-    /// are swept (at most once per window) and then the oldest one is evicted.
+    /// deduplication window.
     fn is_duplicate(&self, email: &str, now: Instant) -> bool {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen
-            .get(email)
-            .is_some_and(|last| now.duration_since(*last) < self.dedup)
-        {
-            return true;
-        }
-        if seen.len() >= MAX_SEEN {
-            let mut last_sweep = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
-            if last_sweep.is_none_or(|prev| now.duration_since(prev) >= self.dedup) {
-                seen.retain(|_, last| now.duration_since(*last) < self.dedup);
-                *last_sweep = Some(now);
-            }
-            if seen.len() >= MAX_SEEN
-                && let Some(oldest) = seen
-                    .iter()
-                    .min_by_key(|(_, last)| **last)
-                    .map(|(k, _)| k.clone())
-            {
-                seen.remove(&oldest);
-            }
-        }
-        seen.insert(email.into(), now);
-        false
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_and_insert(email, now, self.dedup)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_payload(
+    fn build_payload_bytes(
         flow: Flow<'_>,
         level: u32,
         inbound_name: &str,
@@ -156,25 +288,47 @@ impl Webhook {
         tag: &str,
         ban_scope: BanScope,
         ban_duration_sec: u64,
-    ) -> serde_json::Value {
+    ) -> Vec<u8> {
         let inbound_name = if inbound_name.is_empty() {
             "vless"
         } else {
             inbound_name
         };
-        json!({
-            "email": flow.email, "level": level, "protocol": protocol, "network": network,
-            "source": format!("{network}:{}", flow.peer),
-            "destination": format!("{network}:{}", route.authority()),
-            "originalTarget": format!("{network}:{}", original.authority()),
-            "routeTarget": format!("{network}:{}", route.authority()),
-            "inboundTag": crate::state::display_tag(flow.inbound), "inboundName": inbound_name,
-            "inboundLocal": format!("{network}:{}", flow.listener),
-            "outboundTag": tag,
-            "banScope": ban_scope.as_str(),
-            "banDurationSec": ban_duration_sec,
-            "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-        })
+        let payload = WebhookPayload {
+            email: flow.email,
+            level,
+            protocol,
+            network,
+            source: NetworkAddr {
+                network,
+                addr: flow.peer,
+            },
+            destination: NetworkTarget {
+                network,
+                target: route,
+            },
+            original_target: NetworkTarget {
+                network,
+                target: original,
+            },
+            route_target: NetworkTarget {
+                network,
+                target: route,
+            },
+            inbound_tag: crate::state::display_tag(flow.inbound),
+            inbound_name,
+            inbound_local: NetworkAddr {
+                network,
+                addr: flow.listener,
+            },
+            outbound_tag: tag,
+            ban_scope: ban_scope.as_str(),
+            ban_duration_sec,
+            ts: unix_timestamp_secs(),
+        };
+        let mut body = Vec::with_capacity(384);
+        let _ = serde_json::to_writer(&mut body, &payload);
+        body
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,7 +356,7 @@ impl Webhook {
                 return;
             }
         }
-        let body = Self::build_payload(
+        let body = Self::build_payload_bytes(
             flow,
             level,
             inbound_name,
@@ -213,30 +367,31 @@ impl Webhook {
             tag,
             ban_scope,
             ban_duration_sec,
-        )
-        .to_string();
-        let endpoint = self.endpoint.clone();
-        let headers = self.headers.clone();
+        );
+        let endpoint = Arc::clone(&self.endpoint);
+        let headers = Arc::clone(&self.headers);
         tokio::spawn(async move {
             let _slot = slot;
             let send = async {
                 let mut response = [0; 12];
-                match endpoint {
+                match &*endpoint {
                     WebhookEndpoint::Abstract { address, path } => {
-                        let mut stream = connect_abstract(&address).await?;
-                        let mut req = format!(
+                        let mut stream = connect_abstract(address).await?;
+                        let mut req = Vec::with_capacity(256 + path.len() + body.len());
+                        let _ = write!(
+                            req,
                             "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
                             body.len()
                         );
-                        for (name, value) in &headers {
-                            req.push_str(name);
-                            req.push_str(": ");
-                            req.push_str(value);
-                            req.push_str("\r\n");
+                        for (name, value) in headers.iter() {
+                            req.extend_from_slice(name.as_bytes());
+                            req.extend_from_slice(b": ");
+                            req.extend_from_slice(value.as_bytes());
+                            req.extend_from_slice(b"\r\n");
                         }
-                        req.push_str("\r\n");
-                        stream.write_all(req.as_bytes()).await?;
-                        stream.write_all(body.as_bytes()).await?;
+                        req.extend_from_slice(b"\r\n");
+                        req.extend_from_slice(&body);
+                        stream.write_all(&req).await?;
                         stream.read_exact(&mut response).await?;
                     }
                     WebhookEndpoint::Http {
@@ -246,30 +401,33 @@ impl Webhook {
                         host_header,
                         path,
                     } => {
-                        let mut req = format!(
+                        let mut req =
+                            Vec::with_capacity(256 + path.len() + host_header.len() + body.len());
+                        let _ = write!(
+                            req,
                             "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
                             body.len()
                         );
-                        for (name, value) in &headers {
-                            req.push_str(name);
-                            req.push_str(": ");
-                            req.push_str(value);
-                            req.push_str("\r\n");
+                        for (name, value) in headers.iter() {
+                            req.extend_from_slice(name.as_bytes());
+                            req.extend_from_slice(b": ");
+                            req.extend_from_slice(value.as_bytes());
+                            req.extend_from_slice(b"\r\n");
                         }
-                        req.push_str("\r\n");
-                        req.push_str(&body);
-                        let tcp = TcpStream::connect((host.as_str(), port)).await?;
-                        if https {
+                        req.extend_from_slice(b"\r\n");
+                        req.extend_from_slice(&body);
+                        let tcp = TcpStream::connect((host.as_str(), *port)).await?;
+                        if *https {
                             let tls_cfg = global_ban_tls_config()?;
-                            let server_name = ServerName::try_from(host)
+                            let server_name = ServerName::try_from(host.clone())
                                 .map_err(|_| anyhow::anyhow!("invalid TLS server name"))?;
                             let mut tls = TlsStream::connect(tcp, tls_cfg, server_name).await?;
-                            tls.write_all(req.as_bytes()).await?;
+                            tls.write_all(&req).await?;
                             tls.flush().await?;
                             tls.read_exact(&mut response).await?;
                         } else {
                             let mut tcp = tcp;
-                            tcp.write_all(req.as_bytes()).await?;
+                            tcp.write_all(&req).await?;
                             tcp.flush().await?;
                             tcp.read_exact(&mut response).await?;
                         }
@@ -316,7 +474,7 @@ pub struct GlobalBanConfig {
     pub deduplication: Option<u64>,
 }
 
-pub struct GlobalBan {
+struct GlobalBanShared {
     https: bool,
     host: String,
     port: u16,
@@ -324,12 +482,80 @@ pub struct GlobalBan {
     path_template: String,
     method: String,
     token: Option<String>,
-    headers: Vec<(String, String)>,
+    headers: Arc<[(String, String)]>,
     body_template: Option<String>,
+}
+
+impl GlobalBanShared {
+    fn render_path(&self, email: &str, uuid: &str, ip: &str, duration_sec: u64) -> String {
+        if !self.path_template.contains('{') {
+            return self.path_template.clone();
+        }
+        let mut out = self.path_template.clone();
+        if out.contains("{email}") {
+            out = out.replace("{email}", &sanitize_url_param(email));
+        }
+        if out.contains("{uuid}") {
+            out = out.replace("{uuid}", &sanitize_url_param(uuid));
+        }
+        if out.contains("{ip}") {
+            out = out.replace("{ip}", &sanitize_url_param(ip));
+        }
+        if out.contains("{duration}") {
+            let mut dur_buf = StackBuf::<24>::new();
+            let dur_str = dur_buf.format(format_args!("{duration_sec}"));
+            out = out.replace("{duration}", dur_str);
+        }
+        out
+    }
+
+    fn render_body_bytes(
+        &self,
+        email: &str,
+        uuid: &str,
+        ip: &str,
+        duration_sec: u64,
+        ts: u64,
+    ) -> Vec<u8> {
+        if let Some(ref tmpl) = self.body_template {
+            let mut out = tmpl.clone();
+            if out.contains("{email}") {
+                out = out.replace("{email}", &escape_json_fragment(email));
+            }
+            if out.contains("{uuid}") {
+                out = out.replace("{uuid}", &escape_json_fragment(uuid));
+            }
+            if out.contains("{ip}") {
+                out = out.replace("{ip}", &escape_json_fragment(ip));
+            }
+            if out.contains("{duration}") {
+                let mut dur_buf = StackBuf::<24>::new();
+                let dur_str = dur_buf.format(format_args!("{duration_sec}"));
+                out = out.replace("{duration}", dur_str);
+            }
+            out.into_bytes()
+        } else {
+            let payload = GlobalBanPayload {
+                email,
+                uuid,
+                ip,
+                ban_scope: BanScope::Global.as_str(),
+                ban_duration_sec: duration_sec,
+                reason: "torrent",
+                ts,
+            };
+            let mut body = Vec::with_capacity(256);
+            let _ = serde_json::to_writer(&mut body, &payload);
+            body
+        }
+    }
+}
+
+pub struct GlobalBan {
+    shared: Arc<GlobalBanShared>,
     dedup: Duration,
-    seen: Mutex<HashMap<String, Instant>>,
+    seen: Mutex<DedupCache>,
     slots: Arc<Semaphore>,
-    last_sweep: Mutex<Option<Instant>>,
 }
 
 fn sanitize_url_param(value: &str) -> String {
@@ -455,79 +681,49 @@ impl GlobalBan {
             }
         }
         Ok(Self {
-            https,
-            host,
-            port,
-            host_header,
-            path_template,
-            method,
-            token: config.token,
-            headers,
-            body_template: config.body,
+            shared: Arc::new(GlobalBanShared {
+                https,
+                host,
+                port,
+                host_header,
+                path_template,
+                method,
+                token: config.token,
+                headers: headers.into(),
+                body_template: config.body,
+            }),
             dedup: Duration::from_secs(
                 config
                     .deduplication
                     .unwrap_or(DEFAULT_GLOBAL_BAN_DEDUP_SECS),
             ),
-            seen: Mutex::new(HashMap::new()),
+            seen: Mutex::new(DedupCache::default()),
             slots: Arc::new(Semaphore::new(64)),
-            last_sweep: Mutex::new(None),
         })
     }
 
     fn is_duplicate(&self, key: &str, now: Instant) -> bool {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen
-            .get(key)
-            .is_some_and(|last| now.duration_since(*last) < self.dedup)
-        {
-            return true;
-        }
-        if seen.len() >= MAX_SEEN {
-            let mut last_sweep = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
-            if last_sweep.is_none_or(|prev| now.duration_since(prev) >= self.dedup) {
-                seen.retain(|_, last| now.duration_since(*last) < self.dedup);
-                *last_sweep = Some(now);
-            }
-            if seen.len() >= MAX_SEEN
-                && let Some(oldest) = seen
-                    .iter()
-                    .min_by_key(|(_, last)| **last)
-                    .map(|(k, _)| k.clone())
-            {
-                seen.remove(&oldest);
-            }
-        }
-        seen.insert(key.into(), now);
-        false
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_and_insert(key, now, self.dedup)
     }
 
+    #[cfg(test)]
     fn render_path(&self, email: &str, uuid: &str, ip: &str, duration_sec: u64) -> String {
-        self.path_template
-            .replace("{email}", &sanitize_url_param(email))
-            .replace("{uuid}", &sanitize_url_param(uuid))
-            .replace("{ip}", &sanitize_url_param(ip))
-            .replace("{duration}", &duration_sec.to_string())
+        self.shared.render_path(email, uuid, ip, duration_sec)
     }
 
+    #[cfg(test)]
     fn render_body(&self, email: &str, uuid: &str, ip: &str, duration_sec: u64) -> String {
-        if let Some(ref tmpl) = self.body_template {
-            tmpl.replace("{email}", &escape_json_fragment(email))
-                .replace("{uuid}", &escape_json_fragment(uuid))
-                .replace("{ip}", &escape_json_fragment(ip))
-                .replace("{duration}", &duration_sec.to_string())
-        } else {
-            json!({
-                "email": email,
-                "uuid": uuid,
-                "ip": ip,
-                "banScope": BanScope::Global.as_str(),
-                "banDurationSec": duration_sec,
-                "reason": "torrent",
-                "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-            })
-            .to_string()
-        }
+        String::from_utf8(self.shared.render_body_bytes(
+            email,
+            uuid,
+            ip,
+            duration_sec,
+            unix_timestamp_secs(),
+        ))
+        .unwrap_or_default()
     }
 
     pub fn fire(&self, flow: Flow<'_>, ban_duration_sec: u64) {
@@ -538,65 +734,75 @@ impl GlobalBan {
             );
             return;
         };
-        let uuid_str = if flow.id.is_nil() {
-            String::new()
-        } else {
-            flow.id.to_string()
-        };
-        let ip_str = flow.peer.ip().to_canonical().to_string();
+        let ip = flow.peer.ip().to_canonical();
+        // Deduplicate on the caller thread before formatting strings or building JSON/HTTP payloads.
         if !self.dedup.is_zero() {
-            let dedup_key = if !flow.email.is_empty() {
+            let mut uuid_buf = Uuid::encode_buffer();
+            let mut ip_buf = StackBuf::<48>::new();
+            let dedup_key: &str = if !flow.email.is_empty() {
                 flow.email
-            } else if !uuid_str.is_empty() {
-                uuid_str.as_str()
+            } else if !flow.id.is_nil() {
+                flow.id.hyphenated().encode_lower(&mut uuid_buf)
             } else {
-                ip_str.as_str()
+                ip_buf.format(format_args!("{ip}"))
             };
             if self.is_duplicate(dedup_key, Instant::now()) {
                 return;
             }
         }
-        let path = self.render_path(flow.email, &uuid_str, &ip_str, ban_duration_sec);
-        let body = self.render_body(flow.email, &uuid_str, &ip_str, ban_duration_sec);
-        let mut req = format!(
-            "{} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-            self.method,
-            self.host_header,
-            body.len()
-        );
-        if let Some(ref token) = self.token {
-            req.push_str("Authorization: Bearer ");
-            req.push_str(token);
-            req.push_str("\r\n");
-        }
-        for (name, value) in &self.headers {
-            req.push_str(name);
-            req.push_str(": ");
-            req.push_str(value);
-            req.push_str("\r\n");
-        }
-        req.push_str("\r\n");
-        req.push_str(&body);
-
-        let https = self.https;
-        let host = self.host.clone();
-        let port = self.port;
+        let shared = Arc::clone(&self.shared);
+        let email = flow.email.to_owned();
+        let id = flow.id;
+        let ts = unix_timestamp_secs();
         tokio::spawn(async move {
             let _slot = slot;
             let send = async {
-                let tcp = TcpStream::connect((host.as_str(), port)).await?;
+                let mut uuid_buf = Uuid::encode_buffer();
+                let uuid_str: &str = if id.is_nil() {
+                    ""
+                } else {
+                    id.hyphenated().encode_lower(&mut uuid_buf)
+                };
+                let mut ip_buf = StackBuf::<48>::new();
+                let ip_str = ip_buf.format(format_args!("{ip}"));
+                let path = shared.render_path(&email, uuid_str, ip_str, ban_duration_sec);
+                let body = shared.render_body_bytes(&email, uuid_str, ip_str, ban_duration_sec, ts);
+                let mut req =
+                    Vec::with_capacity(256 + path.len() + shared.host_header.len() + body.len());
+                let _ = write!(
+                    req,
+                    "{} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                    shared.method,
+                    shared.host_header,
+                    body.len()
+                );
+                if let Some(ref token) = shared.token {
+                    req.extend_from_slice(b"Authorization: Bearer ");
+                    req.extend_from_slice(token.as_bytes());
+                    req.extend_from_slice(b"\r\n");
+                }
+                for (name, value) in shared.headers.iter() {
+                    req.extend_from_slice(name.as_bytes());
+                    req.extend_from_slice(b": ");
+                    req.extend_from_slice(value.as_bytes());
+                    req.extend_from_slice(b"\r\n");
+                }
+                req.extend_from_slice(b"\r\n");
+                req.extend_from_slice(&body);
+
+                let tcp = TcpStream::connect((shared.host.as_str(), shared.port)).await?;
                 let mut response = [0u8; 12];
-                if https {
+                if shared.https {
                     let tls_cfg = global_ban_tls_config()?;
-                    let server_name = ServerName::try_from(host.clone())
+                    let server_name = ServerName::try_from(shared.host.clone())
                         .map_err(|_| anyhow::anyhow!("invalid TLS server name"))?;
                     let mut tls = TlsStream::connect(tcp, tls_cfg, server_name).await?;
-                    tls.write_all(req.as_bytes()).await?;
+                    tls.write_all(&req).await?;
                     tls.flush().await?;
                     tls.read_exact(&mut response).await?;
                 } else {
                     let mut tcp = tcp;
-                    tcp.write_all(req.as_bytes()).await?;
+                    tcp.write_all(&req).await?;
                     tcp.flush().await?;
                     tcp.read_exact(&mut response).await?;
                 }
@@ -622,8 +828,7 @@ impl GlobalBan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use uuid::Uuid;
+    use std::net::{IpAddr, Ipv4Addr};
 
     fn webhook(dedup: u64) -> Webhook {
         Webhook::compile(WebhookConfig::new(
@@ -640,6 +845,10 @@ mod tests {
         assert!(!hook.is_duplicate("a@test", now));
         assert!(hook.is_duplicate("a@test", now));
         assert!(!hook.is_duplicate("b@test", now));
+        // After window elapses, same email is accepted again.
+        let later = now + Duration::from_secs(61);
+        assert!(!hook.is_duplicate("a@test", later));
+        assert!(hook.is_duplicate("a@test", later));
     }
 
     #[test]
@@ -654,6 +863,8 @@ mod tests {
             hook.is_duplicate("new@test", start),
             "new e-mail must be deduplicated"
         );
+        // Oldest entry ("u0@test") was evicted in FIFO order, while "u1@test" remains.
+        assert!(hook.is_duplicate("u1@test", start));
         assert_eq!(hook.seen.lock().unwrap().len(), MAX_SEEN);
     }
 
@@ -671,7 +882,7 @@ mod tests {
             host: crate::routing::Host::Name("tracker.example.com".into()),
             port: 6881,
         };
-        let payload = Webhook::build_payload(
+        let payload_bytes = Webhook::build_payload_bytes(
             flow,
             0,
             "vless",
@@ -683,14 +894,27 @@ mod tests {
             BanScope::Global,
             1800,
         );
+        let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
         assert_eq!(payload["banScope"], "global");
         assert_eq!(payload["banDurationSec"], 1800);
         assert_eq!(payload["email"], "alice@example.com");
+        assert_eq!(payload["level"], 0);
+        assert_eq!(payload["protocol"], "bittorrent");
+        assert_eq!(payload["network"], "tcp");
+        assert_eq!(payload["source"], "tcp:198.51.100.1:12345");
+        assert_eq!(payload["destination"], "tcp:tracker.example.com:6881");
+        assert_eq!(payload["originalTarget"], "tcp:tracker.example.com:6881");
+        assert_eq!(payload["routeTarget"], "tcp:tracker.example.com:6881");
+        assert_eq!(payload["inboundTag"], "vless-in");
+        assert_eq!(payload["inboundName"], "vless");
+        assert_eq!(payload["inboundLocal"], "tcp:127.0.0.1:443");
+        assert_eq!(payload["outboundTag"], "block");
+        assert!(payload["ts"].as_u64().is_some());
 
-        let local_payload = Webhook::build_payload(
+        let local_bytes = Webhook::build_payload_bytes(
             flow,
             0,
-            "vless",
+            "",
             "bittorrent",
             "tcp",
             &target,
@@ -699,8 +923,10 @@ mod tests {
             BanScope::Local,
             0,
         );
+        let local_payload: serde_json::Value = serde_json::from_slice(&local_bytes).unwrap();
         assert_eq!(local_payload["banScope"], "local");
         assert_eq!(local_payload["banDurationSec"], 0);
+        assert_eq!(local_payload["inboundName"], "vless");
     }
 
     #[test]
@@ -715,10 +941,10 @@ mod tests {
             deduplication: Some(120),
         })
         .unwrap();
-        assert!(gb.https);
-        assert_eq!(gb.host, "panel.example.com");
-        assert_eq!(gb.port, 443);
-        assert_eq!(gb.method, "PATCH");
+        assert!(gb.shared.https);
+        assert_eq!(gb.shared.host, "panel.example.com");
+        assert_eq!(gb.shared.port, 443);
+        assert_eq!(gb.shared.method, "PATCH");
         assert_eq!(gb.dedup, Duration::from_secs(120));
 
         // Valid HTTP URL with explicit port
@@ -731,9 +957,9 @@ mod tests {
             deduplication: None,
         })
         .unwrap();
-        assert!(!gb_http.https);
-        assert_eq!(gb_http.port, 8080);
-        assert_eq!(gb_http.method, "POST");
+        assert!(!gb_http.shared.https);
+        assert_eq!(gb_http.shared.port, 8080);
+        assert_eq!(gb_http.shared.method, "POST");
         assert_eq!(
             gb_http.dedup,
             Duration::from_secs(DEFAULT_GLOBAL_BAN_DEDUP_SECS)
@@ -976,5 +1202,53 @@ mod tests {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn global_ban_fire_delivers_http_and_deduplicates() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gb = GlobalBan::compile(GlobalBanConfig {
+            url: format!("http://{addr}/api/ban/{{uuid}}"),
+            token: Some("tok123".into()),
+            headers: Some(HashMap::from([("X-Node".into(), "edge-1".into())])),
+            method: Some("POST".into()),
+            body: None,
+            deduplication: Some(60),
+        })
+        .unwrap();
+        let id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let flow = Flow {
+            inbound: "vless-in",
+            email: "charlie@example.com",
+            id,
+            route: 0,
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)), 40000),
+            listener: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443),
+        };
+        gb.fire(flow, 1800);
+        // Immediate second fire must be deduplicated.
+        gb.fire(flow, 1800);
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("POST /api/ban/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1\r\n"));
+        assert!(req.contains("Authorization: Bearer tok123\r\n"));
+        assert!(req.contains("X-Node: edge-1\r\n"));
+        assert!(req.contains("\"email\":\"charlie@example.com\""));
+        assert!(req.contains("\"banScope\":\"global\""));
+        assert!(req.contains("\"banDurationSec\":1800"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(gb.seen.lock().unwrap().len(), 1);
     }
 }
