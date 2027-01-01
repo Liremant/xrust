@@ -61,8 +61,12 @@ impl IndexedAsset {
     }
 
     fn group_slice(&self, wanted: &str) -> Option<&[u8]> {
-        let key = wanted.to_ascii_lowercase();
-        let &(start, end) = self.groups.get(&key)?;
+        let &(start, end) = if !wanted.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.groups.get(wanted)?
+        } else {
+            let key = wanted.to_ascii_lowercase();
+            self.groups.get(&key)?
+        };
         Some(&self.raw[start..end])
     }
 }

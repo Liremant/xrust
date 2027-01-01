@@ -252,9 +252,10 @@ pub async fn read_target_allow_zero_port(reader: &mut (impl AsyncRead + Unpin)) 
         }
         2 => {
             let length = reader.read_u8().await?;
-            let mut name = vec![0; length.into()];
-            reader.read_exact(&mut name).await?;
-            let name = validate_domain(std::str::from_utf8(&name)?)?;
+            let mut buf = [0u8; 255];
+            let name = &mut buf[..usize::from(length)];
+            reader.read_exact(name).await?;
+            let name = validate_domain(std::str::from_utf8(name)?)?;
             Host::Name(name.to_ascii_lowercase())
         }
         3 => {

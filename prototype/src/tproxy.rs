@@ -236,14 +236,20 @@ impl NftablesRedirect {
             out.push_str("    set bypass_v4 {\n");
             out.push_str("        type ipv4_addr\n");
             out.push_str("        flags interval\n");
-            out.push_str(&format!("        elements = {{ {} }}\n", v4_cidrs.join(", ")));
+            out.push_str(&format!(
+                "        elements = {{ {} }}\n",
+                v4_cidrs.join(", ")
+            ));
             out.push_str("    }\n\n");
         }
         if cfg.enable_ipv6 && !v6_cidrs.is_empty() {
             out.push_str("    set bypass_v6 {\n");
             out.push_str("        type ipv6_addr\n");
             out.push_str("        flags interval\n");
-            out.push_str(&format!("        elements = {{ {} }}\n", v6_cidrs.join(", ")));
+            out.push_str(&format!(
+                "        elements = {{ {} }}\n",
+                v6_cidrs.join(", ")
+            ));
             out.push_str("    }\n\n");
         }
 
@@ -258,9 +264,14 @@ impl NftablesRedirect {
             RedirectMode::Tproxy => {
                 // Prerouting chain for TPROXY.
                 out.push_str("    chain prerouting {\n");
-                out.push_str("        type filter hook prerouting priority mangle; policy accept;\n");
+                out.push_str(
+                    "        type filter hook prerouting priority mangle; policy accept;\n",
+                );
                 if cfg.bypass_mark != 0 {
-                    out.push_str(&format!("        meta mark 0x{:x} return\n", cfg.bypass_mark));
+                    out.push_str(&format!(
+                        "        meta mark 0x{:x} return\n",
+                        cfg.bypass_mark
+                    ));
                 }
                 if let Some(dns_port) = cfg.dns_hijack_port {
                     out.push_str(&format!(
@@ -274,7 +285,11 @@ impl NftablesRedirect {
                 if cfg.enable_ipv6 && !v6_cidrs.is_empty() {
                     out.push_str("        ip6 daddr @bypass_v6 return\n");
                 }
-                let l4 = if cfg.enable_udp { "{ tcp, udp }" } else { "tcp" };
+                let l4 = if cfg.enable_udp {
+                    "{ tcp, udp }"
+                } else {
+                    "tcp"
+                };
                 out.push_str(&format!(
                     "        {iif_prefix}meta l4proto {l4} tproxy ip to :{} meta mark set 0x{:x} accept\n",
                     cfg.tproxy_port, cfg.fwmark
@@ -291,7 +306,10 @@ impl NftablesRedirect {
                 out.push_str("    chain output {\n");
                 out.push_str("        type route hook output priority mangle; policy accept;\n");
                 if cfg.bypass_mark != 0 {
-                    out.push_str(&format!("        meta mark 0x{:x} return\n", cfg.bypass_mark));
+                    out.push_str(&format!(
+                        "        meta mark 0x{:x} return\n",
+                        cfg.bypass_mark
+                    ));
                 }
                 for uid in &cfg.exclude_uids {
                     out.push_str(&format!("        meta skuid {uid} return\n"));
@@ -319,7 +337,10 @@ impl NftablesRedirect {
                 out.push_str("    chain prerouting {\n");
                 out.push_str("        type nat hook prerouting priority dstnat; policy accept;\n");
                 if cfg.bypass_mark != 0 {
-                    out.push_str(&format!("        meta mark 0x{:x} return\n", cfg.bypass_mark));
+                    out.push_str(&format!(
+                        "        meta mark 0x{:x} return\n",
+                        cfg.bypass_mark
+                    ));
                 }
                 if let Some(dns_port) = cfg.dns_hijack_port {
                     out.push_str(&format!(
@@ -341,7 +362,10 @@ impl NftablesRedirect {
                 out.push_str("    chain output {\n");
                 out.push_str("        type nat hook output priority -100; policy accept;\n");
                 if cfg.bypass_mark != 0 {
-                    out.push_str(&format!("        meta mark 0x{:x} return\n", cfg.bypass_mark));
+                    out.push_str(&format!(
+                        "        meta mark 0x{:x} return\n",
+                        cfg.bypass_mark
+                    ));
                 }
                 for uid in &cfg.exclude_uids {
                     out.push_str(&format!("        meta skuid {uid} return\n"));
@@ -828,7 +852,7 @@ pub async fn recv_from_with_orig_dst(
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-            msg.msg_controllen = cmsg_buf.len();
+            msg.msg_controllen = cmsg_buf.len() as _;
 
             let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
             if n < 0 {
@@ -847,7 +871,7 @@ pub async fn recv_from_with_orig_dst(
                     let ty = (*cmsg).cmsg_type;
                     let data_ptr = libc::CMSG_DATA(cmsg);
                     let hdr_len = libc::CMSG_LEN(0) as usize;
-                    let total_len = (*cmsg).cmsg_len;
+                    let total_len = (*cmsg).cmsg_len as usize;
                     if total_len >= hdr_len {
                         let data_len = total_len - hdr_len;
                         let data = std::slice::from_raw_parts(data_ptr, data_len);
@@ -970,7 +994,10 @@ mod tests {
         assert!(script.contains("th dport 53 tproxy to :1053 meta mark set 0x1 accept"));
         assert!(script.contains("iifname { \"eth0\" } meta l4proto { tcp, udp } tproxy ip to :12345 meta mark set 0x1 accept"));
         assert!(script.contains("tproxy ip6 to :12345 meta mark set 0x1 accept"));
-        assert_eq!(mgr.render_cleanup_ruleset(), "delete table inet xrust_tproxy\n");
+        assert_eq!(
+            mgr.render_cleanup_ruleset(),
+            "delete table inet xrust_tproxy\n"
+        );
 
         let ip_rules = mgr.render_ip_rules(false);
         assert_eq!(ip_rules.len(), 4);

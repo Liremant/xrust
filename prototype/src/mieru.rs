@@ -1112,12 +1112,10 @@ impl AsyncWrite for MieruStream {
                 _cx.waker().wake_by_ref();
                 Poll::Pending
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Mieru session closed",
-                )))
-            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Mieru session closed",
+            ))),
         }
     }
 
@@ -1193,8 +1191,12 @@ impl MieruInbound {
             current_win.saturating_add(1),
         ];
 
-        let mut matched: Option<(MieruUser, SegmentCipher, SegmentMetadata, [u8; METADATA_PLAIN_LEN])> =
-            None;
+        let mut matched: Option<(
+            MieruUser,
+            SegmentCipher,
+            SegmentMetadata,
+            [u8; METADATA_PLAIN_LEN],
+        )> = None;
 
         'outer: for user in &self.config.users {
             let cred_hash = user.credential_hash();

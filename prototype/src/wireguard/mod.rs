@@ -1177,11 +1177,7 @@ async fn handle_outbound_wire_packet(
                     let _ = socket.send_to(&keepalive, peer.endpoint).await;
                 } else {
                     while let Some(pkt) = peer.tx_queue.pop_front() {
-                        if peer
-                            .crypto
-                            .seal_transport_into(&pkt, now, seal_buf)
-                            .is_ok()
-                        {
+                        if peer.crypto.seal_transport_into(&pkt, now, seal_buf).is_ok() {
                             let _ = socket.send_to(seal_buf, peer.endpoint).await;
                         }
                         device.recycle(pkt);

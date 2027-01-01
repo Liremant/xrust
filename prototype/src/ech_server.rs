@@ -184,8 +184,8 @@ impl EchServerConfig {
     pub fn from_base64(ech_config_list_b64: &str, private_key_b64: &str) -> Result<Self> {
         let cfg_bytes = decode_base64_flexible(ech_config_list_b64)
             .context("invalid base64 in ECHConfigList")?;
-        let key_bytes = decode_base64_flexible(private_key_b64)
-            .context("invalid base64 in ECH private key")?;
+        let key_bytes =
+            decode_base64_flexible(private_key_b64).context("invalid base64 in ECH private key")?;
         Self::from_config_list_and_key(&cfg_bytes, &key_bytes)
     }
 
@@ -201,8 +201,7 @@ impl EchServerConfig {
             return Self::from_pem(trimmed);
         }
 
-        let raw = decode_base64_flexible(trimmed)
-            .context("invalid base64 in echServerKeys")?;
+        let raw = decode_base64_flexible(trimmed).context("invalid base64 in echServerKeys")?;
         Self::from_binary_key_bundle(&raw)
     }
 
@@ -333,8 +332,9 @@ impl EchServerConfig {
             handshake.len() >= 4 && handshake[0] == 0x01,
             "expected TLS ClientHello handshake message"
         );
-        let msg_len =
-            ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | (handshake[3] as usize);
+        let msg_len = ((handshake[1] as usize) << 16)
+            | ((handshake[2] as usize) << 8)
+            | (handshake[3] as usize);
         ensure!(
             handshake.len() >= 4 + msg_len,
             "truncated ClientHello handshake message"
@@ -373,10 +373,7 @@ impl EchServerConfig {
         };
 
         if !outer_ech.cipher_suite.is_supported()
-            || !entry
-                .config
-                .cipher_suites
-                .contains(&outer_ech.cipher_suite)
+            || !entry.config.cipher_suites.contains(&outer_ech.cipher_suite)
         {
             return Ok(EchDecryptOutcome::FallbackToOuter {
                 public_name: entry.config.public_name.clone(),
@@ -388,7 +385,8 @@ impl EchServerConfig {
         let aad = build_client_hello_outer_aad(ch_body, ech_ext.data_offset, ech_ext.data.len())?;
 
         // Build HPKE info: "tls ech\0" || raw_ech_config.
-        let mut info = Vec::with_capacity(ECH_INFO_PREFIX.len() + entry.config.raw_ech_config.len());
+        let mut info =
+            Vec::with_capacity(ECH_INFO_PREFIX.len() + entry.config.raw_ech_config.len());
         info.extend_from_slice(ECH_INFO_PREFIX);
         info.extend_from_slice(&entry.config.raw_ech_config);
 
@@ -733,7 +731,10 @@ fn extract_client_hello_handshake(input: &[u8]) -> Result<&[u8]> {
     } else if input[0] == 0x01 {
         Ok(input)
     } else {
-        bail!("expected TLS record (0x16) or ClientHello (0x01), got 0x{:02x}", input[0])
+        bail!(
+            "expected TLS record (0x16) or ClientHello (0x01), got 0x{:02x}",
+            input[0]
+        )
     }
 }
 
@@ -834,9 +835,12 @@ fn reconstruct_client_hello_inner(
         last.data_offset + last.data.len()
     } else {
         // 2 + 32 + 1 + 2 + cipher_suites + 1 + comp + 2 (ext len)
-        34 + 1 + inner.legacy_session_id.len()
-            + 2 + inner.cipher_suites.len()
-            + 1 + inner.legacy_compression_methods.len()
+        34 + 1
+            + inner.legacy_session_id.len()
+            + 2
+            + inner.cipher_suites.len()
+            + 1
+            + inner.legacy_compression_methods.len()
             + 2
     };
     if consumed_end < encoded_inner.len() {
@@ -863,8 +867,7 @@ fn reconstruct_client_hello_inner(
             while !types_bytes.is_empty() {
                 let ref_type = read_u16(&mut types_bytes)?;
                 ensure!(
-                    ref_type != EXT_ENCRYPTED_CLIENT_HELLO
-                        && ref_type != EXT_ECH_OUTER_EXTENSIONS,
+                    ref_type != EXT_ENCRYPTED_CLIENT_HELLO && ref_type != EXT_ECH_OUTER_EXTENSIONS,
                     "ech_outer_extensions cannot reference 0x{ref_type:04x}"
                 );
                 ensure!(
@@ -1106,7 +1109,8 @@ mod tests {
 
         let suite_id = kem_suite_id();
         let eae_prk = labeled_extract(&suite_id, b"", b"eae_prk", &dh);
-        let shared = labeled_expand(&suite_id, &eae_prk, b"shared_secret", &kem_context, 32).unwrap();
+        let shared =
+            labeled_expand(&suite_id, &eae_prk, b"shared_secret", &kem_context, 32).unwrap();
         let mut shared_arr = [0u8; 32];
         shared_arr.copy_from_slice(&shared);
 
@@ -1168,8 +1172,8 @@ mod tests {
         assert_eq!(server_cfg.ech_config_list_bytes(), list);
 
         // Base64 constructor round-trip
-        let b64_cfg = EchServerConfig::from_base64(&STANDARD.encode(&list), &STANDARD.encode(sk))
-            .unwrap();
+        let b64_cfg =
+            EchServerConfig::from_base64(&STANDARD.encode(&list), &STANDARD.encode(sk)).unwrap();
         assert_eq!(b64_cfg.public_name(), "public.example.com");
     }
 
@@ -1291,9 +1295,25 @@ mod tests {
                 assert_eq!(inner_tls_record[0], 0x16);
                 let parsed_inner = parse_client_hello_body(&inner_client_hello[4..]).unwrap();
                 assert_eq!(parsed_inner.legacy_session_id, &session_id);
-                assert!(parsed_inner.extensions.iter().any(|e| e.ext_type == 0x002b && e.data == supported_versions_data.as_slice()));
-                assert!(parsed_inner.extensions.iter().any(|e| e.ext_type == 0x0033 && e.data == key_share_data.as_slice()));
-                assert!(!parsed_inner.extensions.iter().any(|e| e.ext_type == EXT_ECH_OUTER_EXTENSIONS));
+                assert!(
+                    parsed_inner
+                        .extensions
+                        .iter()
+                        .any(|e| e.ext_type == 0x002b
+                            && e.data == supported_versions_data.as_slice())
+                );
+                assert!(
+                    parsed_inner
+                        .extensions
+                        .iter()
+                        .any(|e| e.ext_type == 0x0033 && e.data == key_share_data.as_slice())
+                );
+                assert!(
+                    !parsed_inner
+                        .extensions
+                        .iter()
+                        .any(|e| e.ext_type == EXT_ECH_OUTER_EXTENSIONS)
+                );
             }
             other => panic!("expected Decrypted, got {other:?}"),
         }
@@ -1317,8 +1337,10 @@ mod tests {
         grease_ext.extend_from_slice(&48u16.to_be_bytes());
         grease_ext.extend_from_slice(&[0x77; 48]);
 
-        let body1 = build_client_hello_body(&[1, 2, 3], &[(EXT_ENCRYPTED_CLIENT_HELLO, grease_ext)]);
-        let rec1 = wrap_tls_handshake_record(&wrap_handshake_client_hello(&body1).unwrap()).unwrap();
+        let body1 =
+            build_client_hello_body(&[1, 2, 3], &[(EXT_ENCRYPTED_CLIENT_HELLO, grease_ext)]);
+        let rec1 =
+            wrap_tls_handshake_record(&wrap_handshake_client_hello(&body1).unwrap()).unwrap();
         assert_eq!(
             server_cfg.process_client_hello(&rec1).unwrap(),
             EchDecryptOutcome::FallbackToOuter {
@@ -1338,8 +1360,10 @@ mod tests {
         grease_ext2.extend_from_slice(&48u16.to_be_bytes());
         grease_ext2.extend_from_slice(&[0x77; 48]);
 
-        let body2 = build_client_hello_body(&[1, 2, 3], &[(EXT_ENCRYPTED_CLIENT_HELLO, grease_ext2)]);
-        let rec2 = wrap_tls_handshake_record(&wrap_handshake_client_hello(&body2).unwrap()).unwrap();
+        let body2 =
+            build_client_hello_body(&[1, 2, 3], &[(EXT_ENCRYPTED_CLIENT_HELLO, grease_ext2)]);
+        let rec2 =
+            wrap_tls_handshake_record(&wrap_handshake_client_hello(&body2).unwrap()).unwrap();
         assert_eq!(
             server_cfg.process_client_hello(&rec2).unwrap(),
             EchDecryptOutcome::FallbackToOuter {
@@ -1356,7 +1380,10 @@ mod tests {
         let list = build_test_ech_config_list(&[raw_cfg]);
         let server_cfg = EchServerConfig::from_config_list_and_key(&list, &sk).unwrap();
 
-        let body = build_client_hello_body(&[], &[(EXT_SERVER_NAME, build_sni_ext("plain.example.com"))]);
+        let body = build_client_hello_body(
+            &[],
+            &[(EXT_SERVER_NAME, build_sni_ext("plain.example.com"))],
+        );
         let rec = wrap_tls_handshake_record(&wrap_handshake_client_hello(&body).unwrap()).unwrap();
         assert_eq!(
             server_cfg.process_client_hello(&rec).unwrap(),

@@ -189,8 +189,8 @@ pub fn parse_uri(uri: &str) -> Result<SubscriptionNode> {
     // Handle legacy `ss://<base64(method:password@host:port)>` where there is no `@`
     // in the raw authority.
     let (user_info, host_port) = if scheme == "ss" && !authority.contains('@') {
-        let decoded = try_decode_base64_utf8(authority)
-            .context("invalid legacy base64 shadowsocks URI")?;
+        let decoded =
+            try_decode_base64_utf8(authority).context("invalid legacy base64 shadowsocks URI")?;
         let (u, hp) = decoded
             .rsplit_once('@')
             .context("decoded shadowsocks URI missing '@'")?;
@@ -231,8 +231,9 @@ fn looks_like_plain_uri_list(s: &str) -> bool {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .any(|l| {
-            l.split_once("://")
-                .is_some_and(|(scheme, _)| SUPPORTED_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()))
+            l.split_once("://").is_some_and(|(scheme, _)| {
+                SUPPORTED_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str())
+            })
         })
 }
 
@@ -266,9 +267,7 @@ fn parse_host_port(hp: &str) -> Result<(String, u16)> {
         ensure!(!host.is_empty(), "empty IPv6 host in URI");
         Ok((host.to_owned(), port))
     } else {
-        let (host, port_part) = hp
-            .rsplit_once(':')
-            .context("missing ':port' in URI")?;
+        let (host, port_part) = hp.rsplit_once(':').context("missing ':port' in URI")?;
         let port: u16 = port_part.parse().context("invalid port in URI")?;
         ensure!(!host.is_empty(), "empty host in URI");
         Ok((host.to_owned(), port))
@@ -350,10 +349,8 @@ impl ProxyGroupManager {
             );
         }
 
-        let provider_map: HashMap<String, ProxyProviderConfig> = providers
-            .into_iter()
-            .map(|p| (p.name.clone(), p))
-            .collect();
+        let provider_map: HashMap<String, ProxyProviderConfig> =
+            providers.into_iter().map(|p| (p.name.clone(), p)).collect();
 
         Self {
             group_order,
@@ -481,7 +478,11 @@ impl ProxyGroupManager {
 
         match state.config.kind {
             ProxyGroupType::Select => {
-                let sel = state.selected.read().expect("selected lock poisoned").clone();
+                let sel = state
+                    .selected
+                    .read()
+                    .expect("selected lock poisoned")
+                    .clone();
                 match sel {
                     Some(ref s) if candidates.iter().any(|c| c == s) => Some(s.clone()),
                     _ => candidates.into_iter().next(),
@@ -499,7 +500,11 @@ impl ProxyGroupManager {
         }
         match state.config.kind {
             ProxyGroupType::Select => {
-                let sel = state.selected.read().expect("selected lock poisoned").clone();
+                let sel = state
+                    .selected
+                    .read()
+                    .expect("selected lock poisoned")
+                    .clone();
                 match sel {
                     Some(ref s) if candidates.iter().any(|c| c == s) => Some(s.clone()),
                     _ => candidates.first().cloned(),
@@ -649,7 +654,10 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
         assert_eq!(nodes[0].tag, "US VLESS");
         assert_eq!(nodes[0].server, "vless.example.com");
         assert_eq!(nodes[0].port, 443);
-        assert_eq!(nodes[0].params.get("security").map(String::as_str), Some("reality"));
+        assert_eq!(
+            nodes[0].params.get("security").map(String::as_str),
+            Some("reality")
+        );
 
         assert_eq!(nodes[1].scheme, "ss");
         assert_eq!(nodes[1].user_info, "aes-256-gcm:secretpass");
@@ -679,7 +687,8 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
 
     #[test]
     fn parse_base64_subscription() {
-        let plain = "vless://abc@node1.example.com:443#Node1\nanytls://tok@node2.example.com:443#Node2\n";
+        let plain =
+            "vless://abc@node1.example.com:443#Node1\nanytls://tok@node2.example.com:443#Node2\n";
         let encoded = STANDARD.encode(plain);
         let nodes = parse_subscription(&encoded).expect("base64 subscription should parse");
         assert_eq!(nodes.len(), 2);
@@ -690,7 +699,12 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
     #[test]
     fn select_group_and_live_switching() {
         let mgr = ProxyGroupManager::new(
-            vec![make_group("PROXY", ProxyGroupType::Select, &["us-1", "jp-1", "sg-1"], 0)],
+            vec![make_group(
+                "PROXY",
+                ProxyGroupType::Select,
+                &["us-1", "jp-1", "sg-1"],
+                0,
+            )],
             vec![],
         );
 
@@ -708,7 +722,12 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
     #[test]
     fn url_test_picks_lowest_latency_with_tolerance() {
         let mgr = ProxyGroupManager::new(
-            vec![make_group("AUTO", ProxyGroupType::UrlTest, &["n1", "n2", "n3"], 50)],
+            vec![make_group(
+                "AUTO",
+                ProxyGroupType::UrlTest,
+                &["n1", "n2", "n3"],
+                50,
+            )],
             vec![],
         );
 
@@ -732,7 +751,12 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
     #[test]
     fn fallback_picks_first_alive() {
         let mgr = ProxyGroupManager::new(
-            vec![make_group("FB", ProxyGroupType::Fallback, &["a", "b", "c"], 0)],
+            vec![make_group(
+                "FB",
+                ProxyGroupType::Fallback,
+                &["a", "b", "c"],
+                0,
+            )],
             vec![],
         );
 
@@ -750,7 +774,12 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
     #[test]
     fn load_balance_round_robins_alive_proxies() {
         let mgr = ProxyGroupManager::new(
-            vec![make_group("LB", ProxyGroupType::LoadBalance, &["a", "b", "c"], 0)],
+            vec![make_group(
+                "LB",
+                ProxyGroupType::LoadBalance,
+                &["a", "b", "c"],
+                0,
+            )],
             vec![],
         );
 
@@ -792,8 +821,10 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
         };
 
         let mgr = ProxyGroupManager::new(vec![group], vec![provider]);
-        let nodes = parse_subscription("vless://u@h1.example.com:443#Sub1\ntuic://u:p@h2.example.com:443#Sub2")
-            .unwrap();
+        let nodes = parse_subscription(
+            "vless://u@h1.example.com:443#Sub1\ntuic://u:p@h2.example.com:443#Sub2",
+        )
+        .unwrap();
         mgr.update_provider_nodes("my-sub", nodes).unwrap();
 
         mgr.select("SUB_SELECT", "Sub2").unwrap();

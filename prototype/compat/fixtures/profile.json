@@ -183,13 +183,11 @@
     {
       "id": "profile-observatory-and-burst",
       "kind": "profile",
-      "note": "Xray loads both; xrust refuses to run two observers.",
+      "note": "Both Xray and xrust load observatory and burstObservatory simultaneously.",
       "input": {"outbounds": [{"tag": "direct", "protocol": "freedom"}],
         "observatory": {"subjectSelector": ["direct"]},
         "burstObservatory": {"subjectSelector": ["direct"], "pingConfig": {"destination": "https://example.com/generate_204", "interval": "1m"}}},
-      "expect": "accept",
-      "divergence": "observatory-and-burst",
-      "rust": {"expect": "reject", "category": "value"}
+      "expect": "accept"
     }
   ]
 }

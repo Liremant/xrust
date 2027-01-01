@@ -21,6 +21,24 @@ static CLASH_API: RwLock<Option<Arc<ClashApiState>>> = RwLock::new(None);
 pub trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any> Tunnel for T {}
 
+#[cfg(unix)]
+pub(crate) fn tunnel_raw_fd(tunnel: &dyn Tunnel) -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    let any = tunnel as &dyn std::any::Any;
+    if let Some(relay) = any.downcast_ref::<RelayTcp<tokio::net::TcpStream>>() {
+        return Some(relay.stream.as_raw_fd());
+    }
+    if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
+        return Some(tcp.as_raw_fd());
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub(crate) fn tunnel_raw_fd(_tunnel: &dyn Tunnel) -> Option<i32> {
+    None
+}
+
 pub enum Backend {
     Native(Router),
     Go(GoRouter),
@@ -269,9 +287,7 @@ fn wrap_clash_tracked(
         host,
         dns_mode: "normal".to_owned(),
     };
-    let chains = outbound_tag
-        .map(|t| vec![t.to_owned()])
-        .unwrap_or_default();
+    let chains = outbound_tag.map(|t| vec![t.to_owned()]).unwrap_or_default();
     let (conn_id, cancel) = clash.track_connection(metadata, chains, "MATCH", "");
     Box::new(ClashTrackedTunnel {
         inner,
@@ -411,7 +427,9 @@ pub async fn dial_with_source(
             if let Some(client) = &proxy.smux {
                 return client
                     .open(target, false, || async {
-                        Ok((proxy.open_smux_transport(router, source).await?, None))
+                        let tunnel = proxy.open_smux_transport(router, source).await?;
+                        let fd = tunnel_raw_fd(tunnel.as_ref());
+                        Ok((tunnel, fd))
                     })
                     .await;
             }
