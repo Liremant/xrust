@@ -384,6 +384,14 @@ fn encode_codec(codec: &mut Codec, data: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
+fn decode_codec(codec: &mut Codec, wire: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    match codec {
+        Codec::Sudoku(s) => s.decode_read(wire, out),
+        Codec::Realm(r) => r.decode_read(wire, out),
+        Codec::Xmc(x) => x.decode_read(wire, out),
+    }
+}
+
 #[derive(Debug)]
 enum Codec {
     Sudoku(SudokuTcpState),
@@ -613,13 +621,14 @@ impl TcpSession {
             !self.handshake_pending(),
             "header-custom handshake is not finished"
         );
-        let mut data = buf.to_vec();
+        let mut data: Option<Vec<u8>> = None;
         for layer in &mut self.layers {
             if let Layer::Codec(codec) = layer {
-                data = encode_codec(codec, &data)?;
+                let input = data.as_deref().unwrap_or(buf);
+                data = Some(encode_codec(codec, input)?);
             }
         }
-        Ok(data)
+        Ok(data.unwrap_or_else(|| buf.to_vec()))
     }
 
     /// Decodes bytes read from the peer, appending payload to `out`. While a
@@ -638,26 +647,47 @@ impl TcpSession {
         if wire.is_empty() {
             return Ok(());
         }
-        let mut cur = wire.to_vec();
-        for idx in (0..self.layers.len()).rev() {
-            cur = match &mut self.layers[idx] {
-                Layer::Codec(codec) => {
-                    let mut next = Vec::with_capacity(cur.len());
-                    match codec {
-                        Codec::Sudoku(s) => s.decode_read(&cur, &mut next)?,
-                        Codec::Realm(r) => r.decode_read(&cur, &mut next)?,
-                        Codec::Xmc(x) => x.decode_read(&cur, &mut next)?,
-                    }
-                    next
-                }
-                Layer::Header(h) if h.done => cur,
-                Layer::Header(_) => self.feed_header(idx, &cur)?,
-            };
-            if cur.is_empty() {
-                return Ok(());
+        // Fast path: 0 active layers copies directly to `out`; 1 active codec
+        // layer decodes `wire` directly into `out` with zero intermediate `Vec`s.
+        let mut active_count = 0usize;
+        let mut single_idx = 0usize;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if !matches!(layer, Layer::Header(h) if h.done) {
+                active_count += 1;
+                single_idx = i;
             }
         }
-        out.extend_from_slice(&cur);
+        if active_count == 0 {
+            out.extend_from_slice(wire);
+            return Ok(());
+        }
+        if active_count == 1 {
+            if let Layer::Codec(codec) = &mut self.layers[single_idx] {
+                return decode_codec(codec, wire, out);
+            }
+        }
+
+        let mut cur: Option<Vec<u8>> = None;
+        for idx in (0..self.layers.len()).rev() {
+            let next = match &mut self.layers[idx] {
+                Layer::Codec(codec) => {
+                    let input = cur.as_deref().unwrap_or(wire);
+                    let mut buf = Vec::with_capacity(input.len());
+                    decode_codec(codec, input, &mut buf)?;
+                    buf
+                }
+                Layer::Header(h) if h.done => continue,
+                Layer::Header(_) => {
+                    let input = cur.as_deref().unwrap_or(wire);
+                    self.feed_header(idx, input)?
+                }
+            };
+            if next.is_empty() {
+                return Ok(());
+            }
+            cur = Some(next);
+        }
+        out.extend_from_slice(cur.as_deref().unwrap_or(wire));
         Ok(())
     }
 

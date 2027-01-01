@@ -11,6 +11,9 @@
 //!   + Login Success (0x02), followed by AES-128-CFB8 encrypted VarInt-framed data packets.
 //! - UDP packet mode: per-datagram `[16-byte random IV][AES-128-CFB8(key=SHA256(password)[:16], VarInt_frame(0x00, payload))]`.
 
+use std::ops::Range as StdRange;
+use std::sync::Arc;
+
 use serde::Deserialize;
 
 use super::{parse_uuid, BlockCipher, CryptoRef, Error, Result};
@@ -51,13 +54,24 @@ pub struct XmcProfile {
     pub textures_signature: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct XmcConfig {
     pub hostname: String,
     pub password: String,
     pub profiles: Vec<XmcProfile>,
     pub udp_key: [u8; 16],
+    udp_cipher: Arc<dyn BlockCipher>,
     crypto: CryptoRef,
+}
+
+impl std::fmt::Debug for XmcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XmcConfig")
+            .field("hostname", &self.hostname)
+            .field("profiles", &self.profiles)
+            .field("crypto", &self.crypto)
+            .finish()
+    }
 }
 
 fn valid_mc_username(name: &str) -> bool {
@@ -106,12 +120,14 @@ impl XmcConfig {
         let h = c.sha256(&[settings.password.as_bytes()]);
         let mut udp_key = [0u8; 16];
         udp_key.copy_from_slice(&h[..16]);
+        let udp_cipher: Arc<dyn BlockCipher> = Arc::from(c.aes128(&udp_key));
 
         Ok(Self {
             hostname: settings.hostname,
             password: settings.password,
             profiles,
             udp_key,
+            udp_cipher,
             crypto: c,
         })
     }
@@ -127,30 +143,77 @@ impl XmcConfig {
 
     /// Encodes one UDP datagram using AES-128-CFB8 + Minecraft VarInt packet framing.
     pub fn encode_udp(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(16 + payload.len() + 10);
+        self.encode_udp_into(payload, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes one UDP datagram into `out`, clearing it first and reusing its allocation.
+    pub fn encode_udp_into(&self, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let mut iv = [0u8; 16];
         self.crypto.fill(&mut iv);
-        let mut plain = Vec::with_capacity(payload.len() + 10);
-        write_mc_packet(&mut plain, 0x00, payload);
-        let mut cfb = Aes128Cfb8::new_encrypt(self.crypto, &self.udp_key, &iv);
-        cfb.apply(&mut plain);
-        let mut out = Vec::with_capacity(16 + plain.len());
+        out.clear();
+        out.reserve(16 + payload.len() + 10);
         out.extend_from_slice(&iv);
-        out.extend_from_slice(&plain);
-        Ok(out)
+        write_mc_packet(out, 0x00, payload);
+        self.udp_cipher.cfb8_apply(&mut iv, &mut out[16..], true);
+        Ok(())
+    }
+
+    /// Encodes one UDP datagram in place in `buf`.
+    pub(crate) fn encode_udp_in_place(&self, buf: &mut Vec<u8>) -> Result<()> {
+        let payload_len = buf.len();
+        let mut header = [0u8; 26];
+        let mut iv = [0u8; 16];
+        self.crypto.fill(&mut iv);
+        header[..16].copy_from_slice(&iv);
+        let mut hlen = 16usize;
+        // Packet ID is 0x00 (1 byte VarInt).
+        let body_len = 1 + payload_len;
+        let mut v = body_len as u32;
+        loop {
+            let mut cur = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                cur |= 0x80;
+            }
+            header[hlen] = cur;
+            hlen += 1;
+            if v == 0 {
+                break;
+            }
+        }
+        header[hlen] = 0x00;
+        hlen += 1;
+
+        buf.resize(payload_len + hlen, 0);
+        buf.copy_within(0..payload_len, hlen);
+        buf[..hlen].copy_from_slice(&header[..hlen]);
+        self.udp_cipher.cfb8_apply(&mut iv, &mut buf[16..], true);
+        Ok(())
     }
 
     /// Decodes one UDP datagram encoded by `encode_udp`.
     pub fn decode_udp(&self, wire: &[u8]) -> Result<Vec<u8>> {
-        ensure!(wire.len() > 16, "xmc udp packet too short");
-        let iv: [u8; 16] = wire[..16].try_into().unwrap();
-        let mut buf = wire[16..].to_vec();
-        let mut cfb = Aes128Cfb8::new_decrypt(self.crypto, &self.udp_key, &iv);
-        cfb.apply(&mut buf);
-        let (pkt, consumed) =
-            try_read_mc_packet(&buf)?.ok_or_else(|| Error::new("xmc udp packet truncated"))?;
-        ensure!(consumed == buf.len(), "xmc udp trailing bytes");
-        ensure!(pkt.packet_id == 0x00, "xmc udp unexpected packet id");
-        Ok(pkt.data)
+        let mut buf = wire.to_vec();
+        self.decode_udp_in_place(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Decodes one UDP datagram in place in `buf`.
+    pub(crate) fn decode_udp_in_place(&self, buf: &mut Vec<u8>) -> Result<()> {
+        ensure!(buf.len() > 16, "xmc udp packet too short");
+        let mut iv: [u8; 16] = buf[..16].try_into().unwrap();
+        self.udp_cipher.cfb8_apply(&mut iv, &mut buf[16..], false);
+        let (packet_id, data_range, consumed) = try_read_mc_packet_ref(&buf[16..])?
+            .ok_or_else(|| Error::new("xmc udp packet truncated"))?;
+        ensure!(consumed == buf.len() - 16, "xmc udp trailing bytes");
+        ensure!(packet_id == 0x00, "xmc udp unexpected packet id");
+        let start = 16 + data_range.start;
+        let end = 16 + data_range.end;
+        buf.copy_within(start..end, 0);
+        buf.truncate(end - start);
+        Ok(())
     }
 }
 
@@ -187,19 +250,7 @@ impl Aes128Cfb8 {
     }
 
     pub fn apply(&mut self, data: &mut [u8]) {
-        for b in data.iter_mut() {
-            let mut block = self.iv;
-            self.aes.encrypt_block(&mut block);
-            let input_byte = *b;
-            let output_byte = input_byte ^ block[0];
-            *b = output_byte;
-            self.iv.copy_within(1..16, 0);
-            self.iv[15] = if self.decrypt {
-                input_byte
-            } else {
-                output_byte
-            };
-        }
+        self.aes.cfb8_apply(&mut self.iv, data, !self.decrypt);
     }
 }
 
@@ -260,15 +311,30 @@ pub struct McPacket {
 }
 
 pub fn write_mc_packet(out: &mut Vec<u8>, packet_id: i32, payload: &[u8]) {
-    let mut id_bytes = Vec::with_capacity(5);
-    write_varint(&mut id_bytes, packet_id);
-    let body_len = id_bytes.len() + payload.len();
+    let mut id_bytes = [0u8; 5];
+    let mut id_len = 0usize;
+    let mut v = packet_id as u32;
+    loop {
+        let mut cur = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            cur |= 0x80;
+        }
+        id_bytes[id_len] = cur;
+        id_len += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    let body_len = id_len + payload.len();
     write_varint(out, body_len as i32);
-    out.extend_from_slice(&id_bytes);
+    out.extend_from_slice(&id_bytes[..id_len]);
     out.extend_from_slice(payload);
 }
 
-pub fn try_read_mc_packet(buf: &[u8]) -> Result<Option<(McPacket, usize)>> {
+/// Parses a Minecraft framed packet without allocating, returning
+/// `(packet_id, payload_range_in_buf, total_bytes_consumed)`.
+fn try_read_mc_packet_ref(buf: &[u8]) -> Result<Option<(i32, StdRange<usize>, usize)>> {
     let Some((frame_len, prefix_len)) = try_read_varint(buf)? else {
         return Ok(None);
     };
@@ -283,12 +349,25 @@ pub fn try_read_mc_packet(buf: &[u8]) -> Result<Option<(McPacket, usize)>> {
     let body = &buf[prefix_len..total];
     let (packet_id, id_len) =
         try_read_varint(body)?.ok_or_else(|| Error::new("read mc packet id: truncated"))?;
-    let data = body[id_len..].to_vec();
+    let data_start = prefix_len + id_len;
     ensure!(
-        data.len() <= MAX_PACKET_DATA_LEN,
+        total - data_start <= MAX_PACKET_DATA_LEN,
         "read mc packet: data too long"
     );
-    Ok(Some((McPacket { packet_id, data }, total)))
+    Ok(Some((packet_id, data_start..total, total)))
+}
+
+pub fn try_read_mc_packet(buf: &[u8]) -> Result<Option<(McPacket, usize)>> {
+    let Some((packet_id, data_range, total)) = try_read_mc_packet_ref(buf)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        McPacket {
+            packet_id,
+            data: buf[data_range].to_vec(),
+        },
+        total,
+    )))
 }
 
 /// Per-connection bidirectional TCP XMC state.
@@ -308,6 +387,7 @@ pub struct XmcTcpState {
     selected_profile: XmcProfile,
     read_raw_buf: Vec<u8>,
     dec_frame_buf: Vec<u8>,
+    dec_frame_pos: usize,
 }
 
 impl XmcTcpState {
@@ -336,6 +416,7 @@ impl XmcTcpState {
             selected_profile,
             read_raw_buf: Vec::new(),
             dec_frame_buf: Vec::new(),
+            dec_frame_pos: 0,
         })
     }
 
@@ -382,16 +463,15 @@ impl XmcTcpState {
     }
 
     pub fn encode_write(&mut self, plaintext: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(plaintext.len() + 16);
         if let Some(pre) = self.take_outgoing_preamble() {
             out.extend_from_slice(&pre);
         }
         let cipher = self.enc_cipher.as_mut().expect("xmc enc_cipher");
         for chunk in plaintext.chunks(MAX_PACKET_DATA_LEN) {
-            let mut framed = Vec::with_capacity(chunk.len() + 10);
-            write_mc_packet(&mut framed, 0x00, chunk);
-            cipher.apply(&mut framed);
-            out.extend_from_slice(&framed);
+            let frame_start = out.len();
+            write_mc_packet(&mut out, 0x00, chunk);
+            cipher.apply(&mut out[frame_start..]);
         }
         out
     }
@@ -465,17 +545,28 @@ impl XmcTcpState {
         if wire.is_empty() {
             return Ok(());
         }
-        let mut decrypted = wire.to_vec();
         let Some(cipher) = self.dec_cipher.as_mut() else {
             return Err(Error::new("xmc: data before handshake"));
         };
-        cipher.apply(&mut decrypted);
-        self.dec_frame_buf.extend_from_slice(&decrypted);
-        while let Some((pkt, consumed)) = try_read_mc_packet(&self.dec_frame_buf)? {
-            self.dec_frame_buf.drain(..consumed);
-            if pkt.packet_id == 0x00 {
-                out.extend_from_slice(&pkt.data);
+        let start = self.dec_frame_buf.len();
+        self.dec_frame_buf.extend_from_slice(wire);
+        cipher.apply(&mut self.dec_frame_buf[start..]);
+        while let Some((packet_id, data_range, consumed)) =
+            try_read_mc_packet_ref(&self.dec_frame_buf[self.dec_frame_pos..])?
+        {
+            let abs_start = self.dec_frame_pos + data_range.start;
+            let abs_end = self.dec_frame_pos + data_range.end;
+            if packet_id == 0x00 {
+                out.extend_from_slice(&self.dec_frame_buf[abs_start..abs_end]);
             }
+            self.dec_frame_pos += consumed;
+        }
+        if self.dec_frame_pos == self.dec_frame_buf.len() {
+            self.dec_frame_buf.clear();
+            self.dec_frame_pos = 0;
+        } else if self.dec_frame_pos >= 4096 && self.dec_frame_pos * 2 >= self.dec_frame_buf.len() {
+            self.dec_frame_buf.drain(..self.dec_frame_pos);
+            self.dec_frame_pos = 0;
         }
         Ok(())
     }
@@ -484,6 +575,7 @@ impl XmcTcpState {
 #[cfg(test)]
 mod tests {
     use super::super::test_crypto::CRYPTO;
+    use super::super::Crypto;
     use super::*;
 
     fn config() -> XmcConfig {
@@ -520,5 +612,72 @@ mod tests {
         let (b, rb) = connection(b"GET / HTTP/1.1 same first record");
         assert_ne!(a, b);
         assert_ne!(ra, rb);
+    }
+
+    #[test]
+    fn cfb8_default_sliding_window_matches_reference_loop() {
+        let key = [0x33u8; 16];
+        let init_iv: [u8; 16] = std::array::from_fn(|i| (i as u8).wrapping_mul(19) ^ 0x7c);
+        let cipher = CRYPTO.aes128(&key);
+        let plain: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(11) ^ 0x2a).collect();
+
+        // Reference byte-by-byte CFB8 encryption using encrypt_block directly.
+        let mut ref_iv = init_iv;
+        let mut expected = plain.clone();
+        for b in &mut expected {
+            let mut block = ref_iv;
+            cipher.encrypt_block(&mut block);
+            let out = *b ^ block[0];
+            *b = out;
+            ref_iv.copy_within(1..16, 0);
+            ref_iv[15] = out;
+        }
+
+        // Chunked sliding-window encrypt & decrypt across 16-byte boundaries.
+        let mut enc = plain.clone();
+        let mut enc_iv = init_iv;
+        let mut off = 0;
+        for sz in [0, 1, 15, 16, 17, 32, 19] {
+            cipher.cfb8_apply(&mut enc_iv, &mut enc[off..off + sz], true);
+            off += sz;
+        }
+        assert_eq!(off, plain.len());
+        assert_eq!(enc, expected);
+        assert_eq!(enc_iv, ref_iv);
+
+        let mut dec = enc;
+        let mut dec_iv = init_iv;
+        let mut off = 0;
+        for sz in [3, 13, 16, 31, 37] {
+            cipher.cfb8_apply(&mut dec_iv, &mut dec[off..off + sz], false);
+            off += sz;
+        }
+        assert_eq!(dec, plain);
+        assert_eq!(dec_iv, ref_iv);
+    }
+
+    #[test]
+    fn tcp_cursor_compaction_across_multiple_frames_and_partial_chunks() {
+        let (mut client, mut server) = (
+            XmcTcpState::new(config(), false).unwrap(),
+            XmcTcpState::new(config(), true).unwrap(),
+        );
+        // Send many small frames totaling > 8 KB so `dec_frame_pos` advances
+        // past 4096 while a trailing partial frame remains buffered.
+        let mut wire = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..40usize {
+            let msg = vec![(i as u8).wrapping_mul(13); 250];
+            expected.extend_from_slice(&msg);
+            wire.extend_from_slice(&client.encode_write(&msg));
+        }
+        let mut got = Vec::new();
+        // Feed in odd-sized slices so partial frames straddle reads.
+        for chunk in wire.chunks(333) {
+            server.decode_read(chunk, &mut got).unwrap();
+        }
+        assert_eq!(got, expected);
+        assert_eq!(server.dec_frame_pos, 0);
+        assert!(server.dec_frame_buf.is_empty());
     }
 }
