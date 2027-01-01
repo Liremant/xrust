@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
-/// Per-(inbound, transport) lock-free connection counters.
+/// Per-(inbound, transport) lock-free connection counters on a dedicated cache line.
+#[repr(align(128))]
 #[derive(Default)]
 pub struct InboundCounters {
     active: AtomicI64,
@@ -31,37 +32,76 @@ impl InboundCounters {
 pub struct ActiveConnGuard {
     inbound: Arc<InboundCounters>,
     registry: Arc<MetricsRegistry>,
+    shard: u8,
 }
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.inbound.active.fetch_sub(1, Ordering::AcqRel);
-        let prev = self.registry.total_active.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            self.registry.zero_active.notify_waiters();
+        self.inbound.active.fetch_sub(1, Ordering::Relaxed);
+        self.registry.active_shards[self.shard as usize]
+            .0
+            .fetch_sub(1, Ordering::Relaxed);
+        if self.registry.draining.0.load(Ordering::Relaxed) != 0 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.registry.sum_active_shards(Ordering::SeqCst) == 0 {
+                self.registry.zero_active.0.notify_waiters();
+            }
         }
     }
 }
 
-/// Stripes of the byte totals: every session adds to one, picked by its meter,
-/// so concurrent connections do not bounce a single cache line.
-pub const BYTE_SHARDS: usize = 8;
+/// Stripes of the hot byte and active-connection counters: every worker thread
+/// gets its own stripe so concurrent cores do not bounce a shared cache line.
+pub const BYTE_SHARDS: usize = 32;
 
-/// `[uplink, downlink]` on a cache line of its own.
-#[repr(align(64))]
+const _: () = assert!(BYTE_SHARDS.is_power_of_two());
+const _: () = assert!(BYTE_SHARDS <= u8::MAX as usize + 1);
+
+static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_SHARD: usize = NEXT_THREAD_SHARD.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns this OS thread's stripe index for sharded hot-path counters.
+#[inline]
+pub fn current_shard() -> usize {
+    THREAD_SHARD.with(|&s| s)
+}
+
+/// `[uplink, downlink]` padded to avoid adjacent-line prefetcher false sharing.
+#[repr(align(128))]
 #[derive(Default)]
 struct ByteShard([AtomicU64; 2]);
 
+#[repr(align(128))]
+#[derive(Default)]
+struct PaddedI64(AtomicI64);
+
+#[repr(align(128))]
+#[derive(Default)]
+struct PaddedU64(AtomicU64);
+
+#[repr(align(128))]
+#[derive(Default)]
+struct PaddedUsize(AtomicUsize);
+
+#[repr(align(128))]
+struct PaddedNotify(Notify);
+
 /// Lock-free Prometheus metrics registry for `xrust`.
 pub struct MetricsRegistry {
-    inbounds: RwLock<BTreeMap<(String, &'static str), Arc<InboundCounters>>>,
-    total_active: AtomicI64,
-    zero_active: Notify,
+    // Read-mostly hot-path pointers and cold metadata.
     bytes: Box<[ByteShard; BYTE_SHARDS]>,
-    reality_ok: AtomicU64,
-    reality_fallback: AtomicU64,
-    reality_error: AtomicU64,
+    active_shards: Box<[PaddedI64; BYTE_SHARDS]>,
+    inbounds: RwLock<BTreeMap<(String, &'static str), Arc<InboundCounters>>>,
     started: Instant,
+    // Write-heavy / shutdown-coordination fields on isolated 128-byte lines so
+    // accept/close and REALITY handshakes never invalidate the read-mostly line.
+    draining: PaddedUsize,
+    zero_active: PaddedNotify,
+    reality_ok: PaddedU64,
+    reality_fallback: PaddedU64,
+    reality_error: PaddedU64,
 }
 
 impl Default for MetricsRegistry {
@@ -73,14 +113,15 @@ impl Default for MetricsRegistry {
 impl MetricsRegistry {
     pub fn new() -> Self {
         Self {
-            inbounds: RwLock::new(BTreeMap::new()),
-            total_active: AtomicI64::new(0),
-            zero_active: Notify::new(),
             bytes: Box::new(std::array::from_fn(|_| ByteShard::default())),
-            reality_ok: AtomicU64::new(0),
-            reality_fallback: AtomicU64::new(0),
-            reality_error: AtomicU64::new(0),
+            active_shards: Box::new(std::array::from_fn(|_| PaddedI64::default())),
+            inbounds: RwLock::new(BTreeMap::new()),
             started: Instant::now(),
+            draining: PaddedUsize::default(),
+            zero_active: PaddedNotify(Notify::new()),
+            reality_ok: PaddedU64::default(),
+            reality_fallback: PaddedU64::default(),
+            reality_error: PaddedU64::default(),
         }
     }
 
@@ -128,23 +169,26 @@ impl MetricsRegistry {
     pub fn track_connection(self: &Arc<Self>, counters: &Arc<InboundCounters>) -> ActiveConnGuard {
         counters.active.fetch_add(1, Ordering::Relaxed);
         counters.total.fetch_add(1, Ordering::Relaxed);
-        self.total_active.fetch_add(1, Ordering::AcqRel);
+        let shard = current_shard() & (BYTE_SHARDS - 1);
+        self.active_shards[shard].0.fetch_add(1, Ordering::Relaxed);
         ActiveConnGuard {
             inbound: counters.clone(),
             registry: self.clone(),
+            shard: shard as u8,
         }
     }
 
-    /// Records transferred bytes on the hot path with a single lock-free atomic add.
-    #[cfg(test)]
+    /// Records transferred bytes on the hot path on this thread's stripe.
+    #[inline]
     pub fn add_bytes(&self, bytes: u64, uplink: bool) {
-        self.add_bytes_sharded(0, bytes, uplink);
+        self.add_bytes_sharded(current_shard(), bytes, uplink);
     }
 
     /// Like [`Self::add_bytes`], on stripe `shard` (any value; reduced modulo the stripes).
     #[inline]
     pub fn add_bytes_sharded(&self, shard: usize, bytes: u64, uplink: bool) {
-        self.bytes[shard % BYTE_SHARDS].0[usize::from(!uplink)].fetch_add(bytes, Ordering::Relaxed);
+        self.bytes[shard & (BYTE_SHARDS - 1)].0[usize::from(!uplink)]
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     fn bytes_in(&self, uplink: bool) -> u64 {
@@ -154,41 +198,71 @@ impl MetricsRegistry {
             .fold(0, u64::wrapping_add)
     }
 
+    /// Total uplink bytes tracked by this registry.
+    #[inline]
+    pub fn bytes_uplink(&self) -> u64 {
+        self.bytes_in(true)
+    }
+
+    /// Total downlink bytes tracked by this registry.
+    #[inline]
+    pub fn bytes_downlink(&self) -> u64 {
+        self.bytes_in(false)
+    }
+
     #[inline]
     pub fn inc_reality_ok(&self) {
-        self.reality_ok.fetch_add(1, Ordering::Relaxed);
+        self.reality_ok.0.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_reality_fallback(&self) {
-        self.reality_fallback.fetch_add(1, Ordering::Relaxed);
+        self.reality_fallback.0.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_reality_error(&self) {
-        self.reality_error.fetch_add(1, Ordering::Relaxed);
+        self.reality_error.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn sum_active_shards(&self, order: Ordering) -> i64 {
+        self.active_shards
+            .iter()
+            .map(|shard| shard.0.load(order))
+            .fold(0_i64, i64::wrapping_add)
+            .max(0)
     }
 
     pub fn total_active_connections(&self) -> i64 {
-        self.total_active.load(Ordering::Acquire).max(0)
+        self.sum_active_shards(Ordering::Relaxed)
     }
 
     /// Total transferred bytes (uplink + downlink) tracked by this registry.
     #[inline]
     pub fn total_bytes(&self) -> u64 {
-        self.bytes_in(true).saturating_add(self.bytes_in(false))
+        self.bytes_uplink().saturating_add(self.bytes_downlink())
     }
 
     /// Waits up to `timeout` for all active connections to finish during graceful drain.
     /// Returns `true` if all connections drained to 0, `false` if the timeout elapsed.
     pub async fn drain(&self, timeout: Duration) -> bool {
+        struct DrainGuard<'a>(&'a MetricsRegistry);
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                self.0.draining.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.draining.0.fetch_add(1, Ordering::SeqCst);
+        let _guard = DrainGuard(self);
         let wait = async {
             loop {
-                let notified = self.zero_active.notified();
-                if self.total_active_connections() == 0 {
+                let notified = self.zero_active.0.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.sum_active_shards(Ordering::SeqCst) == 0 {
                     return;
                 }
-                notified.await;
+                let _ = tokio::time::timeout(Duration::from_millis(5), notified).await;
             }
         };
         tokio::time::timeout(timeout, wait).await.is_ok()
@@ -254,17 +328,17 @@ impl MetricsRegistry {
         let _ = writeln!(
             out,
             "xrust_reality_handshakes_total{{result=\"ok\"}} {}",
-            self.reality_ok.load(Ordering::Relaxed)
+            self.reality_ok.0.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
             "xrust_reality_handshakes_total{{result=\"fallback\"}} {}",
-            self.reality_fallback.load(Ordering::Relaxed)
+            self.reality_fallback.0.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
             "xrust_reality_handshakes_total{{result=\"error\"}} {}",
-            self.reality_error.load(Ordering::Relaxed)
+            self.reality_error.0.load(Ordering::Relaxed)
         );
 
         out.push_str("# HELP xrust_process_resident_memory_bytes Resident memory size in bytes.\n");
@@ -300,25 +374,56 @@ fn escape_label(value: &str) -> String {
     out
 }
 
-/// Reads process RSS in bytes from `/proc/self/statm` on Linux.
+#[cfg(target_os = "linux")]
+fn read_proc_statm_rss() -> u64 {
+    use std::sync::OnceLock;
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    let Ok(content) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let Some(resident_pages) = content
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return 0;
+    };
+    let page_size = *PAGE_SIZE.get_or_init(|| {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 { size as u64 } else { 4096 }
+    });
+    resident_pages.saturating_mul(page_size)
+}
+
+/// Reads process RSS in bytes from `/proc/self/statm` on Linux, cached for 500 ms
+/// so scrapes and Clash `/memory` polls avoid repeated `/proc` reads on async workers.
 pub fn resident_memory_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        let Ok(content) = std::fs::read_to_string("/proc/self/statm") else {
-            return 0;
-        };
-        let Some(resident_pages) = content
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u64>().ok())
-        else {
-            return 0;
-        };
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size > 0 {
-            resident_pages.saturating_mul(page_size as u64)
+        use std::sync::OnceLock;
+        const CACHE_TTL_MS: u64 = 500;
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        // Milliseconds since EPOCH + 1 (0 means uninitialized).
+        static LAST_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
+        static CACHED_RSS: AtomicU64 = AtomicU64::new(0);
+
+        let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+        let last = LAST_REFRESH_MS.load(Ordering::Acquire);
+        if last != 0 && now_ms.saturating_sub(last) < CACHE_TTL_MS {
+            return CACHED_RSS.load(Ordering::Relaxed);
+        }
+        if LAST_REFRESH_MS
+            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let rss = read_proc_statm_rss();
+            CACHED_RSS.store(rss, Ordering::Release);
+            return rss;
+        }
+        if last != 0 {
+            CACHED_RSS.load(Ordering::Acquire)
         } else {
-            resident_pages.saturating_mul(4096)
+            read_proc_statm_rss()
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -591,5 +696,48 @@ mod tests {
         let rendered2 = reg.render();
         assert!(!rendered2.contains("inbound=\"in-a\""));
         assert!(rendered2.contains("inbound=\"in-c\""));
+    }
+
+    #[test]
+    fn bytes_uplink_and_downlink_match_thread_local_add_bytes() {
+        let reg = MetricsRegistry::new();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let reg = &reg;
+                scope.spawn(move || {
+                    for _ in 0..250 {
+                        reg.add_bytes(11, true);
+                        reg.add_bytes(13, false);
+                    }
+                });
+            }
+        });
+        assert_eq!(reg.bytes_uplink(), 8 * 250 * 11);
+        assert_eq!(reg.bytes_downlink(), 8 * 250 * 13);
+        assert_eq!(reg.total_bytes(), 8 * 250 * 24);
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_across_multiple_sharded_connections() {
+        let reg = Arc::new(MetricsRegistry::new());
+        let counters = reg.inbound_counters("vless-in", "reality");
+        let mut guards = Vec::new();
+        for _ in 0..16 {
+            guards.push(reg.track_connection(&counters));
+        }
+        assert_eq!(reg.total_active_connections(), 16);
+
+        let drain_reg = reg.clone();
+        let drain_task = tokio::spawn(async move { drain_reg.drain(Duration::from_secs(2)).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!drain_task.is_finished());
+
+        for guard in guards {
+            drop(guard);
+        }
+        assert!(drain_task.await.unwrap());
+        assert_eq!(reg.total_active_connections(), 0);
+        // Repeated drain returns immediately once drained.
+        assert!(reg.drain(Duration::from_millis(100)).await);
     }
 }

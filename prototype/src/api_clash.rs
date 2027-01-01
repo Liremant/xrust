@@ -3,22 +3,22 @@
 //! Switchable via a single config string (`ApiMode`), defaulting to Xray gRPC
 //! (`ApiMode::XrayGrpc`) so existing Xray/Remnawave deployments remain unchanged.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
 use bytes::Bytes;
-use futures_util::SinkExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
 use http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     AUTHORIZATION, CONNECTION, CONTENT_TYPE, HeaderName, HeaderValue, ORIGIN, SEC_WEBSOCKET_ACCEPT,
@@ -35,18 +35,44 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::metrics::{MetricsRegistry, resident_memory_bytes};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const LOG_CHANNEL_CAPACITY: usize = 256;
+const MAX_CLASH_CONNECTIONS: usize = 128;
+const CLASH_BYTE_SHARDS: usize = 32;
+const CONNECTION_SHARDS: usize = 16;
+const MEMORY_CACHE_TTL_MS: u64 = 500;
+
+/// Per-thread striped `[upload, download]` byte counters isolated on 128-byte boundaries
+/// to prevent cache-line bouncing and adjacent-line prefetcher false sharing.
+#[repr(align(128))]
+#[derive(Default)]
+struct ClashByteShard([AtomicU64; 2]);
+
+static NEXT_CLASH_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CLASH_SHARD: usize =
+        NEXT_CLASH_SHARD.fetch_add(1, Ordering::Relaxed) & (CLASH_BYTE_SHARDS - 1);
+}
+
+#[inline]
+fn current_clash_shard() -> usize {
+    CLASH_SHARD.with(|&s| s)
+}
+
+#[inline]
+fn connection_shard(id: u64) -> usize {
+    (id as usize) & (CONNECTION_SHARDS - 1)
+}
 
 /// Selects which management API server(s) `xrust` exposes.
 ///
@@ -276,9 +302,128 @@ pub struct ConnectionInfo {
     pub rule_payload: String,
 }
 
+enum StoredMetadata {
+    Raw {
+        network: &'static str,
+        kind: Arc<str>,
+        source: SocketAddr,
+        dest_ip: Option<IpAddr>,
+        dest_port: u16,
+        host: Arc<str>,
+        dns_mode: &'static str,
+    },
+    Owned(ConnectionMetadata),
+}
+
+impl StoredMetadata {
+    fn to_connection_metadata(&self) -> ConnectionMetadata {
+        match self {
+            Self::Raw {
+                network,
+                kind,
+                source,
+                dest_ip,
+                dest_port,
+                host,
+                dns_mode,
+            } => ConnectionMetadata {
+                network: (*network).to_owned(),
+                kind: kind.to_string(),
+                source_ip: source.ip().to_string(),
+                destination_ip: dest_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                source_port: source.port().to_string(),
+                destination_port: dest_port.to_string(),
+                host: host.to_string(),
+                dns_mode: (*dns_mode).to_owned(),
+            },
+            Self::Owned(meta) => meta.clone(),
+        }
+    }
+}
+
 struct TrackedConnection {
-    info: ConnectionInfo,
+    meta: StoredMetadata,
+    traffic: Option<Arc<[AtomicU64; 2]>>,
+    start_unix_secs: u64,
+    chains: Vec<Arc<str>>,
+    rule: Cow<'static, str>,
+    rule_payload: Arc<str>,
     cancel: CancellationToken,
+}
+
+impl TrackedConnection {
+    fn to_connection_info(&self, id: u64) -> ConnectionInfo {
+        let (upload, download) = match &self.traffic {
+            Some(counters) => (
+                counters[0].load(Ordering::Relaxed),
+                counters[1].load(Ordering::Relaxed),
+            ),
+            None => (0, 0),
+        };
+        ConnectionInfo {
+            id: id.to_string(),
+            metadata: self.meta.to_connection_metadata(),
+            upload,
+            download,
+            start: self.start_unix_secs.to_string(),
+            chains: self.chains.iter().map(|c| c.to_string()).collect(),
+            rule: self.rule.to_string(),
+            rule_payload: self.rule_payload.to_string(),
+        }
+    }
+}
+
+/// RAII handle for a tracked Clash connection attached to `state::Meter`, avoiding
+/// tunnel wrapper boxing that would break `TcpStream` downcasts and `splice(2)`.
+pub struct ClashConnectionHandle {
+    clash: Arc<ClashApiState>,
+    id: u64,
+    cancel: CancellationToken,
+    traffic: Arc<[AtomicU64; 2]>,
+}
+
+impl fmt::Debug for ClashConnectionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClashConnectionHandle")
+            .field("id", &self.id)
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish()
+    }
+}
+
+impl ClashConnectionHandle {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    #[inline]
+    pub fn record_traffic(&self, upload_bytes: u64, download_bytes: u64) {
+        if upload_bytes == 0 && download_bytes == 0 {
+            return;
+        }
+        self.clash.record_traffic(upload_bytes, download_bytes);
+        if upload_bytes > 0 {
+            self.traffic[0].fetch_add(upload_bytes, Ordering::Relaxed);
+        }
+        if download_bytes > 0 {
+            self.traffic[1].fetch_add(download_bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for ClashConnectionHandle {
+    fn drop(&mut self) {
+        self.clash.untrack_connection_id(self.id);
+    }
 }
 
 /// Log line streamed by `GET /logs`.
@@ -295,10 +440,10 @@ pub struct ClashApiState {
     runtime_config: RwLock<ClashRuntimeConfig>,
     proxies: RwLock<BTreeMap<String, ProxyNode>>,
     rules: RwLock<Vec<ClashRule>>,
-    connections: RwLock<BTreeMap<String, TrackedConnection>>,
+    next_conn_id: AtomicU64,
+    connections: [RwLock<HashMap<u64, TrackedConnection>>; CONNECTION_SHARDS],
     metrics: Option<Arc<MetricsRegistry>>,
-    upload_total: AtomicU64,
-    download_total: AtomicU64,
+    bytes: Box<[ClashByteShard; CLASH_BYTE_SHARDS]>,
     log_tx: broadcast::Sender<LogEntry>,
     fakeip_flush_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -326,10 +471,10 @@ impl ClashApiState {
             runtime_config: RwLock::new(ClashRuntimeConfig::default()),
             proxies: RwLock::new(proxies),
             rules: RwLock::new(Vec::new()),
-            connections: RwLock::new(BTreeMap::new()),
+            next_conn_id: AtomicU64::new(1),
+            connections: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             metrics,
-            upload_total: AtomicU64::new(0),
-            download_total: AtomicU64::new(0),
+            bytes: Box::new(std::array::from_fn(|_| ClashByteShard::default())),
             log_tx,
             fakeip_flush_hook: RwLock::new(None),
         }
@@ -410,6 +555,53 @@ impl ClashApiState {
         self.set_rules(rule_summaries);
     }
 
+    /// Registers an active connection with raw, unformatted metadata and returns an RAII
+    /// [`ClashConnectionHandle`] that untracks the connection on drop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_connection_handle(
+        self: &Arc<Self>,
+        network: &'static str,
+        kind: impl Into<Arc<str>>,
+        source: SocketAddr,
+        dest_ip: Option<IpAddr>,
+        dest_port: u16,
+        host: impl Into<Arc<str>>,
+        chains: Vec<Arc<str>>,
+        rule: &'static str,
+        rule_payload: impl Into<Arc<str>>,
+    ) -> ClashConnectionHandle {
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let traffic = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let tracked = TrackedConnection {
+            meta: StoredMetadata::Raw {
+                network,
+                kind: kind.into(),
+                source,
+                dest_ip,
+                dest_port,
+                host: host.into(),
+                dns_mode: "normal",
+            },
+            traffic: Some(traffic.clone()),
+            start_unix_secs: now_unix_secs(),
+            chains,
+            rule: Cow::Borrowed(rule),
+            rule_payload: rule_payload.into(),
+            cancel: cancel.clone(),
+        };
+        self.connections[connection_shard(id)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tracked);
+        ClashConnectionHandle {
+            clash: self.clone(),
+            id,
+            cancel,
+            traffic,
+        }
+    }
+
     /// Registers an active connection and returns `(id, cancellation_token)`.
     /// Calling `DELETE /connections` or `DELETE /connections/:id` cancels the token.
     pub fn track_connection(
@@ -419,44 +611,45 @@ impl ClashApiState {
         rule: impl Into<String>,
         rule_payload: impl Into<String>,
     ) -> (String, CancellationToken) {
-        let id = Uuid::new_v4().to_string();
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
-        let info = ConnectionInfo {
-            id: id.clone(),
-            metadata,
-            upload: 0,
-            download: 0,
-            start: unix_timestamp_rfc3339(),
-            chains,
-            rule: rule.into(),
-            rule_payload: rule_payload.into(),
+        let tracked = TrackedConnection {
+            meta: StoredMetadata::Owned(metadata),
+            traffic: None,
+            start_unix_secs: now_unix_secs(),
+            chains: chains.into_iter().map(Arc::<str>::from).collect(),
+            rule: Cow::Owned(rule.into()),
+            rule_payload: Arc::<str>::from(rule_payload.into()),
+            cancel: cancel.clone(),
         };
-        self.connections
+        self.connections[connection_shard(id)]
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id.clone(),
-                TrackedConnection {
-                    info,
-                    cancel: cancel.clone(),
-                },
-            );
-        (id, cancel)
+            .insert(id, tracked);
+        (id.to_string(), cancel)
+    }
+
+    pub fn untrack_connection_id(&self, id: u64) {
+        self.connections[connection_shard(id)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     pub fn untrack_connection(&self, id: &str) {
-        self.connections
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        if let Ok(parsed) = id.parse::<u64>() {
+            self.untrack_connection_id(parsed);
+        }
     }
 
     pub fn close_connection(&self, id: &str) -> bool {
-        let removed = self
-            .connections
+        let Ok(parsed) = id.parse::<u64>() else {
+            return false;
+        };
+        let removed = self.connections[connection_shard(parsed)]
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+            .remove(&parsed);
         if let Some(conn) = removed {
             conn.cancel.cancel();
             true
@@ -466,32 +659,53 @@ impl ClashApiState {
     }
 
     pub fn close_all_connections(&self) -> usize {
-        let drained: Vec<TrackedConnection> = {
-            let mut map = self.connections.write().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<String> = map.keys().cloned().collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
-        };
-        let count = drained.len();
-        for conn in drained {
-            conn.cancel.cancel();
+        let mut count = 0usize;
+        for shard in &self.connections {
+            let drained: Vec<TrackedConnection> = {
+                let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+                map.drain().map(|(_, conn)| conn).collect()
+            };
+            count += drained.len();
+            for conn in drained {
+                conn.cancel.cancel();
+            }
         }
         count
     }
 
+    pub fn active_connection_count(&self) -> usize {
+        self.connections
+            .iter()
+            .map(|shard| shard.read().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    #[inline]
     pub fn record_traffic(&self, upload_bytes: u64, download_bytes: u64) {
-        self.upload_total.fetch_add(upload_bytes, Ordering::Relaxed);
-        self.download_total
-            .fetch_add(download_bytes, Ordering::Relaxed);
+        if upload_bytes == 0 && download_bytes == 0 {
+            return;
+        }
+        let shard = &self.bytes[current_clash_shard()];
+        if upload_bytes > 0 {
+            shard.0[0].fetch_add(upload_bytes, Ordering::Relaxed);
+        }
+        if download_bytes > 0 {
+            shard.0[1].fetch_add(download_bytes, Ordering::Relaxed);
+        }
     }
 
     pub fn traffic_totals(&self) -> (u64, u64) {
-        let up = self.upload_total.load(Ordering::Relaxed);
-        let down = self.download_total.load(Ordering::Relaxed);
+        let mut up = 0u64;
+        let mut down = 0u64;
+        for shard in self.bytes.iter() {
+            up = up.wrapping_add(shard.0[0].load(Ordering::Relaxed));
+            down = down.wrapping_add(shard.0[1].load(Ordering::Relaxed));
+        }
         if up == 0
             && down == 0
             && let Some(metrics) = &self.metrics
         {
-            // MetricsRegistry exposes combined total_bytes(); split evenly only if
+            // MetricsRegistry exposes combined total_bytes(); fall back only if
             // per-direction counters haven't been pushed directly.
             let total = metrics.total_bytes();
             return (0, total);
@@ -500,6 +714,9 @@ impl ClashApiState {
     }
 
     pub fn push_log(&self, level: impl Into<String>, payload: impl Into<String>) {
+        if self.log_tx.receiver_count() == 0 {
+            return;
+        }
         let _ = self.log_tx.send(LogEntry {
             level: level.into(),
             payload: payload.into(),
@@ -549,6 +766,7 @@ pub async fn serve_listener(
     );
 
     let config = Arc::new(config);
+    let slots = Arc::new(Semaphore::new(MAX_CLASH_CONNECTIONS));
     loop {
         let (stream, _) = tokio::select! {
             _ = shutdown.changed() => {
@@ -568,10 +786,15 @@ pub async fn serve_listener(
                 }
             }
         };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let config = config.clone();
         let state = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let io = TokioIo::new(stream);
             let service = service_fn(move |req| {
                 let config = config.clone();
@@ -1003,19 +1226,55 @@ async fn handle_dns_query(query: &str) -> Response<ApiBody> {
     )
 }
 
+fn cached_resident_memory_bytes() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    let now_ms = EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128 - 1) as u64
+        + 1;
+    let last = LAST_MS.load(Ordering::Acquire);
+    if last != 0 && now_ms.saturating_sub(last) < MEMORY_CACHE_TTL_MS {
+        return CACHED_BYTES.load(Ordering::Relaxed);
+    }
+    let bytes = resident_memory_bytes();
+    CACHED_BYTES.store(bytes, Ordering::Relaxed);
+    LAST_MS.store(now_ms, Ordering::Release);
+    bytes
+}
+
 fn handle_memory(req: Request<Incoming>) -> Response<ApiBody> {
     if is_websocket_upgrade(&req) {
         return upgrade_websocket(req, move |mut ws| async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
-                ticker.tick().await;
-                let line = serde_json::json!({
-                    "inuse": resident_memory_bytes(),
-                    "oslimit": 0,
-                })
-                .to_string();
-                if ws.send(Message::Text(line.into())).await.is_err() {
-                    break;
+                tokio::select! {
+                    biased;
+                    incoming = ws.next() => {
+                        match incoming {
+                            None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                            Some(Ok(Message::Ping(payload))) => {
+                                if ws.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let line = serde_json::json!({
+                            "inuse": cached_resident_memory_bytes(),
+                            "oslimit": 0,
+                        })
+                        .to_string();
+                        if ws.send(Message::Text(line.into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -1024,7 +1283,7 @@ fn handle_memory(req: Request<Incoming>) -> Response<ApiBody> {
     json_response(
         StatusCode::OK,
         &serde_json::json!({
-            "inuse": resident_memory_bytes(),
+            "inuse": cached_resident_memory_bytes(),
             "oslimit": 0,
         }),
     )
@@ -1032,13 +1291,16 @@ fn handle_memory(req: Request<Incoming>) -> Response<ApiBody> {
 
 fn handle_get_connections(state: &ClashApiState) -> Response<ApiBody> {
     let (upload_total, download_total) = state.traffic_totals();
-    let connections: Vec<ConnectionInfo> = state
-        .connections
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .map(|c| c.info.clone())
-        .collect();
+    let mut entries: Vec<(u64, ConnectionInfo)> = Vec::new();
+    for shard in &state.connections {
+        let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+        entries.reserve(guard.len());
+        for (&id, conn) in guard.iter() {
+            entries.push((id, conn.to_connection_info(id)));
+        }
+    }
+    entries.sort_unstable_by_key(|(id, _)| *id);
+    let connections: Vec<ConnectionInfo> = entries.into_iter().map(|(_, info)| info).collect();
     json_response(
         StatusCode::OK,
         &serde_json::json!({
@@ -1057,14 +1319,29 @@ fn handle_traffic(req: Request<Incoming>, state: &Arc<ClashApiState>) -> Respons
                 let mut prev = state.traffic_totals();
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 loop {
-                    ticker.tick().await;
-                    let cur = state.traffic_totals();
-                    let up = cur.0.saturating_sub(prev.0);
-                    let down = cur.1.saturating_sub(prev.1);
-                    prev = cur;
-                    let line = serde_json::json!({ "up": up, "down": down }).to_string();
-                    if ws.send(Message::Text(line.into())).await.is_err() {
-                        break;
+                    tokio::select! {
+                        biased;
+                        incoming = ws.next() => {
+                            match incoming {
+                                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                                Some(Ok(Message::Ping(payload))) => {
+                                    if ws.send(Message::Pong(payload)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(_)) => {}
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            let cur = state.traffic_totals();
+                            let up = cur.0.saturating_sub(prev.0);
+                            let down = cur.1.saturating_sub(prev.1);
+                            prev = cur;
+                            let line = serde_json::json!({ "up": up, "down": down }).to_string();
+                            if ws.send(Message::Text(line.into())).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1077,14 +1354,19 @@ fn handle_traffic(req: Request<Incoming>, state: &Arc<ClashApiState>) -> Respons
         let mut prev = state.traffic_totals();
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
-            ticker.tick().await;
-            let cur = state.traffic_totals();
-            let up = cur.0.saturating_sub(prev.0);
-            let down = cur.1.saturating_sub(prev.1);
-            prev = cur;
-            let line = format!("{}\n", serde_json::json!({ "up": up, "down": down }));
-            if tx.send(Bytes::from(line)).await.is_err() {
-                break;
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                _ = ticker.tick() => {
+                    let cur = state.traffic_totals();
+                    let up = cur.0.saturating_sub(prev.0);
+                    let down = cur.1.saturating_sub(prev.1);
+                    prev = cur;
+                    let line = format!("{}\n", serde_json::json!({ "up": up, "down": down }));
+                    if tx.send(Bytes::from(line)).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -1096,6 +1378,37 @@ fn handle_traffic(req: Request<Incoming>, state: &Arc<ClashApiState>) -> Respons
         .unwrap()
 }
 
+fn spawn_http_log_stream(state: &ClashApiState, min_level: u8) -> mpsc::Receiver<Bytes> {
+    let mut rx_logs = state.log_tx.subscribe();
+    let (tx, rx) = mpsc::channel(32);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                recv = rx_logs.recv() => {
+                    match recv {
+                        Ok(entry) => {
+                            if log_level_rank(&entry.level) < min_level {
+                                continue;
+                            }
+                            if let Ok(mut line) = serde_json::to_string(&entry) {
+                                line.push('\n');
+                                if tx.send(Bytes::from(line)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
 fn handle_logs(
     req: Request<Incoming>,
     state: &Arc<ClashApiState>,
@@ -1104,50 +1417,46 @@ fn handle_logs(
     let min_level = query_param(query, "level")
         .map(|l| log_level_rank(&l))
         .unwrap_or(0);
-    let mut rx_logs = state.log_tx.subscribe();
 
     if is_websocket_upgrade(&req) {
+        let mut rx_logs = state.log_tx.subscribe();
         return upgrade_websocket(req, move |mut ws| async move {
             loop {
-                match rx_logs.recv().await {
-                    Ok(entry) => {
-                        if log_level_rank(&entry.level) < min_level {
-                            continue;
-                        }
-                        if let Ok(line) = serde_json::to_string(&entry)
-                            && ws.send(Message::Text(line.into())).await.is_err()
-                        {
-                            break;
+                tokio::select! {
+                    biased;
+                    incoming = ws.next() => {
+                        match incoming {
+                            None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                            Some(Ok(Message::Ping(payload))) => {
+                                if ws.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(_)) => {}
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    recv = rx_logs.recv() => {
+                        match recv {
+                            Ok(entry) => {
+                                if log_level_rank(&entry.level) < min_level {
+                                    continue;
+                                }
+                                if let Ok(line) = serde_json::to_string(&entry)
+                                    && ws.send(Message::Text(line.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
                 }
             }
         });
     }
 
-    let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
-        loop {
-            match rx_logs.recv().await {
-                Ok(entry) => {
-                    if log_level_rank(&entry.level) < min_level {
-                        continue;
-                    }
-                    if let Ok(mut line) = serde_json::to_string(&entry) {
-                        line.push('\n');
-                        if tx.send(Bytes::from(line)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-
+    let rx = spawn_http_log_stream(state, min_level);
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
@@ -1318,12 +1627,15 @@ fn log_level_rank(level: &str) -> u8 {
     }
 }
 
-fn unix_timestamp_rfc3339() -> String {
-    let secs = SystemTime::now()
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    format!("{secs}")
+        .as_secs()
+}
+
+fn unix_timestamp_rfc3339() -> String {
+    now_unix_secs().to_string()
 }
 
 #[cfg(test)]
@@ -1628,12 +1940,172 @@ mod tests {
         );
 
         assert!(!cancel.is_cancelled());
-        assert_eq!(state.connections.read().unwrap().len(), 1);
+        assert_eq!(state.active_connection_count(), 1);
 
         assert!(state.close_connection(&id));
         assert!(cancel.is_cancelled());
-        assert_eq!(state.connections.read().unwrap().len(), 0);
+        assert_eq!(state.active_connection_count(), 0);
         assert!(!state.close_connection(&id));
+    }
+
+    #[tokio::test]
+    async fn track_connection_handle_lazy_formats_tracks_traffic_and_untracks_on_drop() {
+        let state = Arc::new(ClashApiState::new(None));
+        let source: SocketAddr = "198.51.100.10:54321".parse().unwrap();
+        let dest_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let handle = state.track_connection_handle(
+            "tcp",
+            "vless-in",
+            source,
+            Some(dest_ip),
+            443,
+            "example.com",
+            vec![Arc::from("direct")],
+            "MATCH",
+            "",
+        );
+        let id = handle.id();
+        assert!(!handle.is_cancelled());
+        assert_eq!(state.active_connection_count(), 1);
+
+        handle.record_traffic(0, 0);
+        handle.record_traffic(256, 0);
+        handle.record_traffic(0, 1024);
+        assert_eq!(state.traffic_totals(), (256, 1024));
+
+        let (addr, stop_tx, server) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /connections HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snap["uploadTotal"], 256);
+        assert_eq!(snap["downloadTotal"], 1024);
+        let conns = snap["connections"].as_array().unwrap();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0]["id"], id.to_string());
+        assert_eq!(conns[0]["upload"], 256);
+        assert_eq!(conns[0]["download"], 1024);
+        assert_eq!(conns[0]["metadata"]["network"], "tcp");
+        assert_eq!(conns[0]["metadata"]["type"], "vless-in");
+        assert_eq!(conns[0]["metadata"]["sourceIp"], "198.51.100.10");
+        assert_eq!(conns[0]["metadata"]["sourcePort"], "54321");
+        assert_eq!(conns[0]["metadata"]["destinationIp"], "93.184.216.34");
+        assert_eq!(conns[0]["metadata"]["destinationPort"], "443");
+        assert_eq!(conns[0]["metadata"]["host"], "example.com");
+        assert_eq!(conns[0]["metadata"]["dnsMode"], "normal");
+        assert_eq!(conns[0]["chains"], serde_json::json!(["direct"]));
+        assert_eq!(conns[0]["rule"], "MATCH");
+        assert_eq!(conns[0]["rulePayload"], "");
+
+        // Drop automatically untracks without cancelling.
+        drop(handle);
+        assert_eq!(state.active_connection_count(), 0);
+
+        // New handle cancelled via DELETE /connections/:id.
+        let handle2 = state.track_connection_handle(
+            "tcp",
+            "vless-in",
+            source,
+            None,
+            80,
+            "example.org",
+            vec![Arc::from("proxy")],
+            "MATCH",
+            "",
+        );
+        assert!(state.close_connection(&handle2.id().to_string()));
+        assert!(handle2.is_cancelled());
+        assert!(handle2.cancel_token().is_cancelled());
+        drop(handle2);
+        assert_eq!(state.active_connection_count(), 0);
+
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn sharded_traffic_totals_aggregate_across_threads() {
+        let state = ClashApiState::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let state = &state;
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        state.record_traffic(3, 0);
+                        state.record_traffic(0, 5);
+                        state.record_traffic(0, 0);
+                    }
+                });
+            }
+        });
+        assert_eq!(state.traffic_totals(), (8 * 500 * 3, 8 * 500 * 5));
+    }
+
+    #[tokio::test]
+    async fn logs_disconnect_drops_broadcast_receiver() {
+        let state = Arc::new(ClashApiState::new(None));
+        // push_log with zero subscribers is a no-op.
+        state.push_log("info", "dropped");
+        assert_eq!(state.log_tx.receiver_count(), 0);
+
+        // 1. HTTP /logs stream drops broadcast receiver immediately when response body drops.
+        let rx = spawn_http_log_stream(&state, 0);
+        assert_eq!(state.log_tx.receiver_count(), 1);
+        drop(rx);
+        for _ in 0..50 {
+            if state.log_tx.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            state.log_tx.receiver_count(),
+            0,
+            "HTTP /logs streaming task must exit on body drop without waiting for a new log"
+        );
+
+        // 2. WebSocket /logs drops broadcast receiver immediately when client disconnects.
+        let (addr, stop_tx, server) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /logs HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = [0u8; 512];
+        let n = client.read(&mut head).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols"
+        );
+        assert_eq!(state.log_tx.receiver_count(), 1);
+
+        drop(client);
+        for _ in 0..50 {
+            if state.log_tx.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.log_tx.receiver_count(),
+            0,
+            "WS /logs task must exit immediately on client disconnect"
+        );
+
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
