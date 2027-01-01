@@ -5760,4 +5760,87 @@ mod sockopt_null_tests {
             "unexpected error: {msg}"
         );
     }
+
+    #[tokio::test]
+    async fn outbound_tls_rejects_disable_system_root() {
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "local",
+                "listen": "127.0.0.1",
+                "port": 1080,
+                "protocol": "socks",
+                "settings": {}
+            }],
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "example.com",
+                        "port": 443,
+                        "users": [{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "example.com",
+                        "disableSystemRoot": true
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let err = match load_json(&cfg).await {
+            Ok(_) => panic!("disableSystemRoot: true should be rejected"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("disableSystemRoot"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_tls_and_sockopt_unsupported_fields_are_accepted_with_warnings() {
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "local",
+                "listen": "127.0.0.1",
+                "port": 1080,
+                "protocol": "socks",
+                "settings": {}
+            }],
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "example.com",
+                        "port": 443,
+                        "users": [{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "example.com",
+                        "verifyPeerCertByName": "example.com",
+                        "certificates": [{"usage": "verify"}],
+                        "cipherSuites": "TLS_AES_128_GCM_SHA256",
+                        "masterKeyLog": "/tmp/keylog"
+                    },
+                    "sockopt": {
+                        "tcpFastOpen": true,
+                        "tcpWindowClamp": 65535
+                    }
+                }
+            }]
+        })
+        .to_string();
+        assert!(load_json(&cfg).await.is_ok());
+    }
 }

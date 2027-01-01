@@ -36,8 +36,8 @@ fn default_sample_interval_ms() -> u64 {
 
 /// Optional top-level `"hints"` JSON configuration section.
 ///
-/// - Server: answers with hints by default, and **only** when the client
-///   advertises `hints_cap >= 1`.
+/// - Server: disabled by default unless `"hints"` is explicitly enabled in
+///   config, and answers **only** when the client advertises `hints_cap >= 1`.
 /// - Client: advertises only when the section is present (see [`client_enabled`]),
 ///   because xrust servers older than this feature reject unknown VLESS add-ons.
 ///   Go Xray ignores them.
@@ -73,7 +73,7 @@ pub fn client_enabled(config: Option<&HintsConfig>) -> bool {
 impl Default for HintsConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             bandwidth: String::new(),
             interface: String::new(),
             max_connections: default_max_connections(),
@@ -664,8 +664,18 @@ mod tests {
     }
 
     #[test]
+    fn hints_disabled_by_default() {
+        let cfg = HintsConfig::default();
+        assert!(!cfg.enabled);
+        let sampler = NodeLoadSampler::default();
+        assert!(!sampler.is_enabled());
+        assert!(sampler.current_hint().is_none());
+    }
+
+    #[test]
     fn sampler_override_and_draining() {
         let sampler = NodeLoadSampler::new(&HintsConfig {
+            enabled: true,
             bandwidth: "1Gbit".into(),
             ..Default::default()
         })
