@@ -122,7 +122,7 @@ impl CidQueue {
         self.offset
     }
 
-    pub(crate) const LEN: usize = 5;
+    pub(crate) const LEN: usize = 8;
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -299,5 +299,17 @@ mod tests {
         assert!(q.next().is_none());
         assert_eq!(q.active(), initial_cid());
         assert_eq!(q.active_seq(), 0);
+    }
+
+    #[test]
+    fn firefox_cid_limit_8_accepted() {
+        // Firefox QUIC fingerprint advertises active_connection_id_limit = 8.
+        // CidQueue must accept 7 additional CIDs (sequences 1..=7) alongside initial CID 0.
+        assert!(CidQueue::LEN >= 8);
+        let mut q = CidQueue::new(initial_cid());
+        for seq in 1..8u64 {
+            assert_eq!(q.insert(cid(seq, 0)), Ok(None));
+        }
+        assert_eq!(q.insert(cid(8, 0)), Err(InsertError::ExceedsLimit));
     }
 }

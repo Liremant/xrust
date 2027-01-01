@@ -520,7 +520,7 @@ where
     let config = WebSocketConfig::default()
         .read_buffer_size(8 * 1024)
         .write_buffer_size(0)
-        .max_write_buffer_size(64 * 1024)
+        .max_write_buffer_size(256 * 1024)
         .max_message_size(Some(2 * 1024 * 1024))
         .max_frame_size(Some(2 * 1024 * 1024));
     // Xray's dialer gives the handshake 8 seconds.
@@ -1457,5 +1457,109 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn outbound_websocket_transfers_several_megabytes_without_write_buffer_full() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let total_bytes: usize = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..total_bytes).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let expected = payload.clone();
+
+        let server = tokio::spawn(async move {
+            let settings = ws::Settings {
+                path: "/ws".into(),
+                host: "ws.test".into(),
+                ..Default::default()
+            };
+            let (mut ws_server, _) = ws::accept(server_io, &settings, &[]).await.unwrap();
+            let mut received = Vec::with_capacity(total_bytes);
+            let mut buf = vec![0u8; 64 * 1024];
+            while received.len() < total_bytes {
+                let n = ws_server.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF after {} bytes", received.len());
+                received.extend_from_slice(&buf[..n]);
+            }
+            received
+        });
+
+        let mut client = websocket(client_io, "/ws", "ws.test", &[], true)
+            .await
+            .unwrap();
+        // Write in 128 KiB chunks so Ws::poll_write hits the 64 KiB frame cap repeatedly.
+        for chunk in payload.chunks(128 * 1024) {
+            client.write_all(chunk).await.unwrap();
+        }
+        client.flush().await.unwrap();
+
+        let received = server.await.unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn outbound_grpc_tunnel_sends_xray_compatible_headers_and_hunk_frames() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            assert_eq!(req.method(), http::Method::POST);
+            assert_eq!(req.uri().path(), "/myservice/Tun");
+            assert_eq!(
+                req.uri().authority().map(|a| a.as_str()),
+                Some("example.com")
+            );
+            assert_eq!(
+                req.headers().get("content-type").and_then(|v| v.to_str().ok()),
+                Some("application/grpc")
+            );
+            assert_eq!(
+                req.headers().get("te").and_then(|v| v.to_str().ok()),
+                Some("trailers")
+            );
+            assert_eq!(
+                req.headers().get("user-agent").and_then(|v| v.to_str().ok()),
+                Some("grpc-go/1.76.0")
+            );
+
+            let resp = http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(resp, false).unwrap();
+            let mut body = req.into_body();
+            let chunk = body.data().await.unwrap().unwrap();
+            // Echo back the exact gRPC Hunk frame.
+            send.send_data(chunk, false).unwrap();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            send.send_trailers(trailers).unwrap();
+        });
+
+        let (sender, arrived) = connect_grpc(client_io, None, None).await.unwrap();
+        let mut stream = grpc_tunnel(
+            sender,
+            arrived,
+            "https",
+            "example.com",
+            "/myservice/Tun",
+            "grpc-go/1.76.0",
+            false,
+        )
+        .await
+        .unwrap();
+        stream.write_all(b"hello xray grpc").await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut echoed = vec![0u8; 15];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"hello xray grpc");
+        drop(stream);
+        server.await.unwrap();
     }
 }
