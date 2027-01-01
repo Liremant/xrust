@@ -24,8 +24,9 @@ use http::header::{HeaderName, HeaderValue, PROXY_AUTHORIZATION, USER_AGENT};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
+use tokio_util::sync::ReusableBoxFuture;
 
 /// Number of initial frames padded under NaiveProxy Variant-1 padding.
 pub const MAX_PADDED_FRAMES: usize = 8;
@@ -120,7 +121,7 @@ const NON_INDEXED_HUFFMAN_CHARS: &[u8] = b"!#$%&()+,-.<=>?@";
 const MIN_PADDING_HEADER_LEN: usize = 16;
 const MAX_PADDING_HEADER_LEN: usize = 48;
 const MAX_ACCEPTED_PADDING_HEADER_LEN: usize = 64;
-const H3_BRIDGE_BUFFER: usize = 64 * 1024;
+const MAX_H3_WRITE_CHUNK: usize = 64 * 1024;
 
 fn default_true() -> bool {
     true
@@ -450,13 +451,16 @@ pub struct NaivePaddedStream<S> {
 
 impl<S> NaivePaddedStream<S> {
     /// Wraps `inner` with Variant-1 padding enabled or disabled.
+    ///
+    /// Buffers are allocated lazily on first padded I/O and released once the
+    /// initial 8 Variant-1 frames finish and the stream switches to passthrough.
     pub fn new(inner: S, padding_enabled: bool) -> Self {
         Self {
             inner,
             codec: NaivePaddingCodec::new(padding_enabled),
-            read_raw: BytesMut::with_capacity(8192),
-            read_plain: BytesMut::with_capacity(8192),
-            write_buf: BytesMut::with_capacity(8192),
+            read_raw: BytesMut::new(),
+            read_plain: BytesMut::new(),
+            write_buf: BytesMut::new(),
             eof: false,
         }
     }
@@ -490,30 +494,102 @@ impl<S: AsyncRead + Unpin> AsyncRead for NaivePaddedStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
 
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
         loop {
             if !this.read_plain.is_empty() {
                 let to_copy = buf.remaining().min(this.read_plain.len());
-                buf.put_slice(&this.read_plain.split_to(to_copy));
+                buf.put_slice(&this.read_plain[..to_copy]);
+                this.read_plain.advance(to_copy);
+                if this.read_plain.is_empty() && !this.codec.needs_recv_padding() {
+                    this.read_plain = BytesMut::new();
+                }
                 return Poll::Ready(Ok(()));
             }
 
-            if this.eof {
-                return Poll::Ready(Ok(()));
-            }
-
-            // Fast path: once past 8 padded frames and no buffered raw bytes remain,
-            // read directly into caller's buffer.
-            if !this.codec.needs_recv_padding() && this.read_raw.is_empty() {
+            // Fast path: once past 8 padded frames (or padding disabled),
+            // drain any leftover raw bytes directly into `buf`, release buffers,
+            // and read directly from `inner`.
+            if !this.codec.needs_recv_padding() {
+                if !this.read_raw.is_empty() {
+                    let to_copy = buf.remaining().min(this.read_raw.len());
+                    buf.put_slice(&this.read_raw[..to_copy]);
+                    this.read_raw.advance(to_copy);
+                    if this.read_raw.is_empty() {
+                        this.read_raw = BytesMut::new();
+                        if this.read_plain.capacity() > 0 {
+                            this.read_plain = BytesMut::new();
+                        }
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                if this.read_raw.capacity() > 0 {
+                    this.read_raw = BytesMut::new();
+                }
+                if this.read_plain.capacity() > 0 {
+                    this.read_plain = BytesMut::new();
+                }
+                if this.eof {
+                    return Poll::Ready(Ok(()));
+                }
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
 
-            let mut tmp = [0u8; 8192];
-            let mut tmp_buf = ReadBuf::new(&mut tmp);
-            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf))?;
-            let n = tmp_buf.filled().len();
-            if n == 0 {
-                this.eof = true;
-                if !this.read_raw.is_empty() && this.codec.needs_recv_padding() {
+            // Decode any complete Variant-1 frames already in `read_raw`
+            // directly into `buf`, spilling only excess payload into `read_plain`.
+            let before_filled = buf.filled().len();
+            while this.codec.needs_recv_padding() && buf.remaining() > 0 {
+                if this.read_raw.len() < 3 {
+                    break;
+                }
+                let payload_len = u16::from_be_bytes([this.read_raw[0], this.read_raw[1]]) as usize;
+                let pad_len = this.read_raw[2] as usize;
+                let frame_len = 3 + payload_len + pad_len;
+                if this.read_raw.len() < frame_len {
+                    break;
+                }
+
+                this.read_raw.advance(3);
+                let direct = buf.remaining().min(payload_len);
+                buf.put_slice(&this.read_raw[..direct]);
+                if direct < payload_len {
+                    this.read_plain
+                        .extend_from_slice(&this.read_raw[direct..payload_len]);
+                }
+                this.read_raw.advance(payload_len + pad_len);
+                this.codec.frames_recv += 1;
+            }
+
+            // If frame 8 just completed, serve any trailing raw bytes directly
+            // and drop the read buffers once drained.
+            if !this.codec.needs_recv_padding() {
+                if !this.read_raw.is_empty() && buf.remaining() > 0 {
+                    let to_copy = buf.remaining().min(this.read_raw.len());
+                    buf.put_slice(&this.read_raw[..to_copy]);
+                    this.read_raw.advance(to_copy);
+                }
+                if this.read_raw.is_empty() {
+                    this.read_raw = BytesMut::new();
+                    if this.read_plain.is_empty() && this.read_plain.capacity() > 0 {
+                        this.read_plain = BytesMut::new();
+                    }
+                }
+            }
+
+            if buf.filled().len() > before_filled {
+                return Poll::Ready(Ok(()));
+            }
+
+            // If frame 8 had an empty payload and completed padding, loop back
+            // to enter the direct passthrough fast path without allocating.
+            if !this.codec.needs_recv_padding() {
+                continue;
+            }
+
+            if this.eof {
+                if !this.read_raw.is_empty() {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "truncated NaiveProxy padded frame",
@@ -522,10 +598,30 @@ impl<S: AsyncRead + Unpin> AsyncRead for NaivePaddedStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            this.read_raw.extend_from_slice(&tmp[..n]);
-            this.codec
-                .decode(&mut this.read_raw, &mut this.read_plain)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            // Read directly into `read_raw`'s uninitialized spare capacity,
+            // avoiding an intermediate `[0u8; 8192]` zeroed stack buffer and copy.
+            if this.read_raw.capacity() - this.read_raw.len() < 4096 {
+                this.read_raw.reserve(8192);
+            }
+            let spare = this.read_raw.spare_capacity_mut();
+            let cap = spare.len().min(16 * 1024);
+            let mut read_buf = ReadBuf::uninit(&mut spare[..cap]);
+            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read_buf))?;
+            let n = read_buf.filled().len();
+            if n == 0 {
+                this.eof = true;
+                if !this.read_raw.is_empty() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated NaiveProxy padded frame",
+                    )));
+                }
+                return Poll::Ready(Ok(()));
+            }
+            // SAFETY: `poll_read` initialized `n` bytes at the start of `spare`.
+            unsafe {
+                this.read_raw.advance_mut(n);
+            }
         }
     }
 }
@@ -548,6 +644,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NaivePaddedStream<S> {
                 )));
             }
             this.write_buf.advance(n);
+        }
+        if !this.codec.needs_send_padding() && this.write_buf.capacity() > 0 {
+            this.write_buf = BytesMut::new();
         }
 
         if buf.is_empty() {
@@ -576,6 +675,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NaivePaddedStream<S> {
                 Poll::Pending => break,
             }
         }
+        if this.write_buf.is_empty() && !this.codec.needs_send_padding() {
+            this.write_buf = BytesMut::new();
+        }
 
         Poll::Ready(Ok(to_consume))
     }
@@ -591,6 +693,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NaivePaddedStream<S> {
                 )));
             }
             this.write_buf.advance(n);
+        }
+        if !this.codec.needs_send_padding() && this.write_buf.capacity() > 0 {
+            this.write_buf = BytesMut::new();
         }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -711,95 +816,269 @@ impl AsyncWrite for H2BidiStream {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP/3 Bidirectional Stream Bridge
+// HTTP/3 Bidirectional Stream Adapter
 // ---------------------------------------------------------------------------
 
-/// Bridges an `h3` server `(SendStream, RecvStream)` pair to a `DuplexStream`.
-fn bridge_h3_server_stream(
-    mut send: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
-    mut recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
-) -> DuplexStream {
-    let (client_side, bridge_side) = tokio::io::duplex(H3_BRIDGE_BUFFER);
-    let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_side);
-
-    tokio::spawn(async move {
-        while let Ok(Some(mut chunk)) = recv.recv_data().await {
-            let data = chunk.copy_to_bytes(chunk.remaining());
-            if data.is_empty() {
-                continue;
-            }
-            if bridge_write.write_all(&data).await.is_err() {
-                break;
-            }
-        }
-        let _ = bridge_write.shutdown().await;
-    });
-
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            match bridge_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if send
-                        .send_data(Bytes::copy_from_slice(&buf[..n]))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = send.finish().await;
-    });
-
-    client_side
+enum H3Recv {
+    Server(h3::server::RequestStream<h3_quinn::RecvStream, Bytes>),
+    Client(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
 }
 
-/// Bridges an `h3` client `(SendStream, RecvStream)` pair to a `DuplexStream`.
-fn bridge_h3_client_stream(
-    mut send: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
-    mut recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
-) -> DuplexStream {
-    let (client_side, bridge_side) = tokio::io::duplex(H3_BRIDGE_BUFFER);
-    let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_side);
+impl H3Recv {
+    fn poll_recv_data(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Bytes>, h3::error::StreamError>> {
+        match self {
+            Self::Server(r) => r
+                .poll_recv_data(cx)
+                .map_ok(|opt| opt.map(|mut data| data.copy_to_bytes(data.remaining()))),
+            Self::Client(r) => r
+                .poll_recv_data(cx)
+                .map_ok(|opt| opt.map(|mut data| data.copy_to_bytes(data.remaining()))),
+        }
+    }
+}
 
-    tokio::spawn(async move {
-        while let Ok(Some(mut chunk)) = recv.recv_data().await {
-            let data = chunk.copy_to_bytes(chunk.remaining());
-            if data.is_empty() {
-                continue;
-            }
-            if bridge_write.write_all(&data).await.is_err() {
-                break;
+enum H3Send {
+    Server(h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
+    Client(h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
+}
+
+impl H3Send {
+    async fn send_data(&mut self, data: Bytes) -> Result<(), h3::error::StreamError> {
+        match self {
+            Self::Server(s) => s.send_data(data).await,
+            Self::Client(s) => s.send_data(data).await,
+        }
+    }
+
+    async fn finish(&mut self) -> Result<(), h3::error::StreamError> {
+        match self {
+            Self::Server(s) => s.finish().await,
+            Self::Client(s) => s.finish().await,
+        }
+    }
+}
+
+async fn drive_h3_send(
+    mut send: H3Send,
+    data: Option<Bytes>,
+) -> (H3Send, Result<(), h3::error::StreamError>) {
+    let res = match data {
+        Some(buf) => send.send_data(buf).await,
+        None => send.finish().await,
+    };
+    (send, res)
+}
+
+enum H3SendState {
+    Idle(H3Send),
+    Sending,
+    Finishing,
+    Closed,
+}
+
+/// Adapts an `h3` (`SendStream`, `RecvStream`) pair directly into an
+/// `AsyncRead + AsyncWrite + Unpin + Send` stream (mirroring [`H2BidiStream`])
+/// without spawning intermediate bridge tasks or allocating duplex buffers.
+pub struct H3BidiStream {
+    recv: H3Recv,
+    recv_buf: Bytes,
+    send_state: H3SendState,
+    send_fut: ReusableBoxFuture<'static, (H3Send, Result<(), h3::error::StreamError>)>,
+}
+
+impl H3BidiStream {
+    /// Wraps an `h3` server `(SendStream, RecvStream)` pair.
+    pub fn from_server(
+        send: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+        recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
+    ) -> Self {
+        Self {
+            recv: H3Recv::Server(recv),
+            recv_buf: Bytes::new(),
+            send_state: H3SendState::Idle(H3Send::Server(send)),
+            send_fut: ReusableBoxFuture::new(std::future::pending()),
+        }
+    }
+
+    /// Wraps an `h3` client `(SendStream, RecvStream)` pair.
+    pub fn from_client(
+        send: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+        recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
+    ) -> Self {
+        Self {
+            recv: H3Recv::Client(recv),
+            recv_buf: Bytes::new(),
+            send_state: H3SendState::Idle(H3Send::Client(send)),
+            send_fut: ReusableBoxFuture::new(std::future::pending()),
+        }
+    }
+}
+
+impl AsyncRead for H3BidiStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        if !this.recv_buf.is_empty() {
+            let to_copy = buf.remaining().min(this.recv_buf.len());
+            buf.put_slice(&this.recv_buf.split_to(to_copy));
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            match ready!(this.recv.poll_recv_data(cx)) {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let to_copy = buf.remaining().min(chunk.len());
+                    buf.put_slice(&chunk[..to_copy]);
+                    if to_copy < chunk.len() {
+                        this.recv_buf = chunk.slice(to_copy..);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(None) => return Poll::Ready(Ok(())),
+                Err(e) if e.is_h3_no_error() => return Poll::Ready(Ok(())),
+                Err(e) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                }
             }
         }
-        let _ = bridge_write.shutdown().await;
-    });
+    }
+}
 
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            match bridge_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if send
-                        .send_data(Bytes::copy_from_slice(&buf[..n]))
-                        .await
-                        .is_err()
-                    {
-                        break;
+impl AsyncWrite for H3BidiStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+
+        // Drain any in-flight H3 DATA frame before accepting more bytes.
+        match &this.send_state {
+            H3SendState::Sending => {
+                let (send, res) = ready!(this.send_fut.poll(cx));
+                match res {
+                    Ok(()) => this.send_state = H3SendState::Idle(send),
+                    Err(e) => {
+                        this.send_state = H3SendState::Closed;
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
                     }
                 }
-                Err(_) => break,
+            }
+            H3SendState::Finishing | H3SendState::Closed => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "h3 send stream already closed",
+                )));
+            }
+            H3SendState::Idle(_) => {}
+        }
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let n = buf.len().min(MAX_H3_WRITE_CHUNK);
+        let data = Bytes::copy_from_slice(&buf[..n]);
+        let send = match std::mem::replace(&mut this.send_state, H3SendState::Closed) {
+            H3SendState::Idle(send) => send,
+            _ => unreachable!(),
+        };
+        this.send_fut.set(drive_h3_send(send, Some(data)));
+
+        // Best-effort immediate send: QUIC accepts bytes synchronously when
+        // send window space is available.
+        match this.send_fut.poll(cx) {
+            Poll::Ready((send, Ok(()))) => {
+                this.send_state = H3SendState::Idle(send);
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready((_, Err(e))) => {
+                this.send_state = H3SendState::Closed;
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
+            }
+            Poll::Pending => {
+                this.send_state = H3SendState::Sending;
+                Poll::Ready(Ok(n))
             }
         }
-        let _ = send.finish().await;
-    });
+    }
 
-    client_side
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        match &this.send_state {
+            H3SendState::Sending => {
+                let (send, res) = ready!(this.send_fut.poll(cx));
+                match res {
+                    Ok(()) => {
+                        this.send_state = H3SendState::Idle(send);
+                        Poll::Ready(Ok(()))
+                    }
+                    Err(e) => {
+                        this.send_state = H3SendState::Closed;
+                        Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)))
+                    }
+                }
+            }
+            H3SendState::Finishing => {
+                let (_send, res) = ready!(this.send_fut.poll(cx));
+                this.send_state = H3SendState::Closed;
+                match res {
+                    Ok(()) => Poll::Ready(Ok(())),
+                    Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e))),
+                }
+            }
+            H3SendState::Idle(_) | H3SendState::Closed => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        loop {
+            match &this.send_state {
+                H3SendState::Sending => {
+                    let (send, res) = ready!(this.send_fut.poll(cx));
+                    match res {
+                        Ok(()) => this.send_state = H3SendState::Idle(send),
+                        Err(e) => {
+                            this.send_state = H3SendState::Closed;
+                            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                        }
+                    }
+                }
+                H3SendState::Idle(_) => {
+                    let send = match std::mem::replace(&mut this.send_state, H3SendState::Closed) {
+                        H3SendState::Idle(send) => send,
+                        _ => unreachable!(),
+                    };
+                    this.send_fut.set(drive_h3_send(send, None));
+                    this.send_state = H3SendState::Finishing;
+                }
+                H3SendState::Finishing => {
+                    let (_send, res) = ready!(this.send_fut.poll(cx));
+                    this.send_state = H3SendState::Closed;
+                    return match res {
+                        Ok(()) => Poll::Ready(Ok(())),
+                        Err(e) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e))),
+                    };
+                }
+                H3SendState::Closed => return Poll::Ready(Ok(())),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -963,7 +1242,7 @@ impl NaiveInbound {
     /// For each authenticated `CONNECT` stream, invokes `handler(target, user, stream)`.
     pub async fn accept_h3<F, Fut>(&self, conn: quinn::Connection, handler: F) -> Result<()>
     where
-        F: Fn(String, Option<NaiveUser>, NaivePaddedStream<DuplexStream>) -> Fut
+        F: Fn(String, Option<NaiveUser>, NaivePaddedStream<H3BidiStream>) -> Fut
             + Clone
             + Send
             + Sync
@@ -1041,8 +1320,8 @@ impl NaiveInbound {
                 }
 
                 let (send, recv) = stream.split();
-                let duplex = bridge_h3_server_stream(send, recv);
-                let padded = NaivePaddedStream::new(duplex, use_padding);
+                let h3_stream = H3BidiStream::from_server(send, recv);
+                let padded = NaivePaddedStream::new(h3_stream, use_padding);
                 let _ = handler(target, user, padded).await;
             });
         }
@@ -1172,7 +1451,7 @@ impl NaiveOutbound {
         &self,
         conn: quinn::Connection,
         target: &str,
-    ) -> Result<NaivePaddedStream<DuplexStream>> {
+    ) -> Result<NaivePaddedStream<H3BidiStream>> {
         let (mut driver, mut send_req) = h3::client::builder()
             .send_grease(true)
             .build(h3_quinn::Connection::new(conn))
@@ -1210,8 +1489,8 @@ impl NaiveOutbound {
         let use_padding = self.config.padding && server_v1;
 
         let (send, recv) = stream.split();
-        let duplex = bridge_h3_client_stream(send, recv);
-        Ok(NaivePaddedStream::new(duplex, use_padding))
+        let h3_stream = H3BidiStream::from_client(send, recv);
+        Ok(NaivePaddedStream::new(h3_stream, use_padding))
     }
 }
 
@@ -1222,6 +1501,7 @@ impl NaiveOutbound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn basic_auth_encode_and_verify() {
@@ -1512,5 +1792,94 @@ mod tests {
             anon_inbound.authenticate(&headers).unwrap().is_none(),
             "empty users with allow_anonymous=true should permit anonymous access"
         );
+    }
+
+    #[test]
+    fn h3_bidi_stream_is_send_unpin_async_io() {
+        fn assert_traits<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>() {}
+        assert_traits::<H2BidiStream>();
+        assert_traits::<H3BidiStream>();
+        assert_traits::<NaivePaddedStream<H3BidiStream>>();
+    }
+
+    #[tokio::test]
+    async fn padded_stream_lazy_buffers_and_release_after_frame_8() {
+        // When padding is disabled, buffers are never allocated.
+        let (a_raw, b_raw) = tokio::io::duplex(4096);
+        let mut s_raw = NaivePaddedStream::new(a_raw, false);
+        let mut p_raw = NaivePaddedStream::new(b_raw, false);
+        assert_eq!(s_raw.read_raw.capacity(), 0);
+        assert_eq!(s_raw.read_plain.capacity(), 0);
+        assert_eq!(s_raw.write_buf.capacity(), 0);
+
+        s_raw.write_all(b"unpadded-hello").await.unwrap();
+        s_raw.flush().await.unwrap();
+        let mut out = [0u8; 14];
+        p_raw.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"unpadded-hello");
+        assert_eq!(s_raw.write_buf.capacity(), 0);
+        assert_eq!(p_raw.read_raw.capacity(), 0);
+        assert_eq!(p_raw.read_plain.capacity(), 0);
+
+        // When padding is enabled, buffers start at 0, handle coalesced frames +
+        // small caller reads + empty frames + raw tail, and are released after frame 8.
+        let (mut wire_writer, wire_reader) = tokio::io::duplex(4096);
+        let mut padded_reader = NaivePaddedStream::new(wire_reader, true);
+        assert_eq!(padded_reader.read_raw.capacity(), 0);
+        assert_eq!(padded_reader.read_plain.capacity(), 0);
+        assert_eq!(padded_reader.write_buf.capacity(), 0);
+
+        let mut enc = NaivePaddingCodec::new(true);
+        let mut wire = BytesMut::new();
+        // Frame 0: empty payload with padding (must not look like EOF)
+        enc.encode_frame_with_pad(b"", 5, &mut wire);
+        for i in 1..MAX_PADDED_FRAMES {
+            enc.encode_frame_with_pad(format!("pkt-{i}!").as_bytes(), (i as u8) + 2, &mut wire);
+        }
+        wire.extend_from_slice(b"raw-tail-bytes");
+
+        wire_writer.write_all(&wire).await.unwrap();
+        wire_writer.shutdown().await.unwrap();
+
+        // Read in tiny 3-byte chunks to exercise `read_plain` spillover and raw-tail draining.
+        let mut received = Vec::new();
+        let mut small = [0u8; 3];
+        loop {
+            let n = padded_reader.read(&mut small).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&small[..n]);
+        }
+
+        let mut expected = Vec::new();
+        for i in 1..MAX_PADDED_FRAMES {
+            expected.extend_from_slice(format!("pkt-{i}!").as_bytes());
+        }
+        expected.extend_from_slice(b"raw-tail-bytes");
+        assert_eq!(received, expected);
+        assert_eq!(padded_reader.codec().frames_recv(), MAX_PADDED_FRAMES);
+        assert_eq!(padded_reader.read_raw.capacity(), 0);
+        assert_eq!(padded_reader.read_plain.capacity(), 0);
+
+        // Verify write buffer release after 8 padded writes.
+        let (a_w, mut b_r) = tokio::io::duplex(4096);
+        let mut padded_writer = NaivePaddedStream::new(a_w, true);
+        for i in 0..MAX_PADDED_FRAMES {
+            padded_writer
+                .write_all(format!("w-{i}").as_bytes())
+                .await
+                .unwrap();
+        }
+        padded_writer.flush().await.unwrap();
+        assert_eq!(padded_writer.codec().frames_sent(), MAX_PADDED_FRAMES);
+        assert_eq!(padded_writer.write_buf.capacity(), 0);
+        padded_writer.write_all(b"post8").await.unwrap();
+        padded_writer.shutdown().await.unwrap();
+        assert_eq!(padded_writer.write_buf.capacity(), 0);
+
+        let mut all_wire = Vec::new();
+        b_r.read_to_end(&mut all_wire).await.unwrap();
+        assert!(all_wire.ends_with(b"post8"));
     }
 }
