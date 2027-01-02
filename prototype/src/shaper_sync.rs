@@ -5,6 +5,7 @@
 //! snapshots across nodes and allocate each node a proportional share of the user's
 //! configured `base_limit`.
 
+use std::fmt::Write as _;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -15,18 +16,24 @@ use anyhow::{Context, Result, bail, ensure};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    ReadBuf,
 };
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use crate::shaper::{SpeedLimit, SpeedRedisConfig, SpeedScope, UserShaper};
+use crate::shaper::{SpeedLimit, SpeedRedisConfig, SpeedScope, UserDemand, UserShaper};
 use crate::tls_stream::TlsStream;
 
 const REDIS_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const WARN_RATE_LIMIT: Duration = Duration::from_secs(30);
 const MIN_FLOOR_BYTES_PER_SEC: u64 = 16_384;
+const PIPELINE_CHUNK_SIZE: usize = 64;
+const MAX_RESP_LINE_LEN: usize = 64 * 1024;
+const MAX_RESP_BULK_LEN: usize = 1024 * 1024;
+const MAX_RESP_ARRAY_LEN: usize = 65_536;
+const MAX_RESP_NESTING_DEPTH: usize = 8;
 
 /// Parsed `redis://` or `rediss://` connection parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,7 +216,7 @@ impl AsyncWrite for RedisTransport {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 enum RespValue {
     SimpleString(String),
@@ -219,8 +226,345 @@ enum RespValue {
     Array(Option<Vec<RespValue>>),
 }
 
-struct RedisConn {
-    reader: BufReader<RedisTransport>,
+enum RespHeader<'a> {
+    SimpleString(&'a [u8]),
+    Error(&'a [u8]),
+    Integer(i64),
+    BulkString(Option<usize>),
+    Array(Option<usize>),
+}
+
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            bail!("redis connection closed (EOF)");
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            ensure!(
+                buf.len() + take <= MAX_RESP_LINE_LEN,
+                "RESP line exceeds limit ({MAX_RESP_LINE_LEN} bytes)"
+            );
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            if buf.ends_with(b"\r\n") {
+                buf.truncate(buf.len() - 2);
+            } else if buf.ends_with(b"\n") {
+                buf.truncate(buf.len() - 1);
+            }
+            return Ok(());
+        }
+        let len = available.len();
+        ensure!(
+            buf.len() + len <= MAX_RESP_LINE_LEN,
+            "RESP line exceeds limit ({MAX_RESP_LINE_LEN} bytes)"
+        );
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+fn parse_resp_header(line: &[u8]) -> Result<RespHeader<'_>> {
+    let (&prefix, rest) = line.split_first().context("empty RESP line")?;
+    let rest_str = || std::str::from_utf8(rest).context("non-UTF-8 RESP header");
+    match prefix {
+        b'+' => Ok(RespHeader::SimpleString(rest)),
+        b'-' => Ok(RespHeader::Error(rest)),
+        b':' => Ok(RespHeader::Integer(
+            rest_str()?.parse::<i64>().context("invalid RESP integer")?,
+        )),
+        b'$' => {
+            let len: isize = rest_str()?.parse().context("invalid RESP bulk length")?;
+            if len < 0 {
+                ensure!(len == -1, "invalid negative RESP bulk length {len}");
+                return Ok(RespHeader::BulkString(None));
+            }
+            let len = len as usize;
+            ensure!(
+                len <= MAX_RESP_BULK_LEN,
+                "RESP bulk string length {len} exceeds limit ({MAX_RESP_BULK_LEN} bytes)"
+            );
+            Ok(RespHeader::BulkString(Some(len)))
+        }
+        b'*' => {
+            let count: isize = rest_str()?.parse().context("invalid RESP array length")?;
+            if count < 0 {
+                ensure!(count == -1, "invalid negative RESP array length {count}");
+                return Ok(RespHeader::Array(None));
+            }
+            let count = count as usize;
+            ensure!(
+                count <= MAX_RESP_ARRAY_LEN,
+                "RESP array length {count} exceeds limit ({MAX_RESP_ARRAY_LEN} items)"
+            );
+            Ok(RespHeader::Array(Some(count)))
+        }
+        _ => bail!("unexpected RESP prefix {:?}", prefix as char),
+    }
+}
+
+async fn read_bulk_into<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(
+        len <= MAX_RESP_BULK_LEN,
+        "RESP bulk string length {len} exceeds limit ({MAX_RESP_BULK_LEN} bytes)"
+    );
+    out.clear();
+    out.resize(len, 0);
+    if len > 0 {
+        reader.read_exact(out).await?;
+    }
+    let mut crlf = [0u8; 2];
+    reader.read_exact(&mut crlf).await?;
+    ensure!(crlf == *b"\r\n", "invalid RESP bulk string terminator");
+    Ok(())
+}
+
+async fn discard_exact<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    mut remaining: usize,
+) -> Result<()> {
+    while remaining > 0 {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            bail!("redis connection closed (EOF)");
+        }
+        let take = available.len().min(remaining);
+        reader.consume(take);
+        remaining -= take;
+    }
+    Ok(())
+}
+
+async fn discard_bulk<R: AsyncBufRead + Unpin>(reader: &mut R, len: usize) -> Result<()> {
+    ensure!(
+        len <= MAX_RESP_BULK_LEN,
+        "RESP bulk string length {len} exceeds limit ({MAX_RESP_BULK_LEN} bytes)"
+    );
+    discard_exact(reader, len).await?;
+    let mut crlf = [0u8; 2];
+    reader.read_exact(&mut crlf).await?;
+    ensure!(crlf == *b"\r\n", "invalid RESP bulk string terminator");
+    Ok(())
+}
+
+async fn skip_remaining_arrays<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    initial_count: usize,
+    base_depth: usize,
+) -> Result<()> {
+    if initial_count == 0 {
+        return Ok(());
+    }
+    ensure!(
+        base_depth < MAX_RESP_NESTING_DEPTH,
+        "RESP array nesting exceeds limit ({MAX_RESP_NESTING_DEPTH})"
+    );
+    let mut stack = [0usize; MAX_RESP_NESTING_DEPTH];
+    stack[0] = initial_count;
+    let mut depth = 1usize;
+    while depth > 0 {
+        read_line_bounded(reader, line_buf).await?;
+        match parse_resp_header(line_buf)? {
+            RespHeader::SimpleString(_)
+            | RespHeader::Error(_)
+            | RespHeader::Integer(_)
+            | RespHeader::BulkString(None)
+            | RespHeader::Array(None) => {}
+            RespHeader::BulkString(Some(len)) => {
+                discard_bulk(reader, len).await?;
+            }
+            RespHeader::Array(Some(count)) => {
+                ensure!(
+                    base_depth + depth < MAX_RESP_NESTING_DEPTH,
+                    "RESP array nesting exceeds limit ({MAX_RESP_NESTING_DEPTH})"
+                );
+                if count > 0 {
+                    stack[depth] = count;
+                    depth += 1;
+                    continue;
+                }
+            }
+        }
+        while depth > 0 {
+            stack[depth - 1] -= 1;
+            if stack[depth - 1] > 0 {
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    Ok(())
+}
+
+async fn read_value_from<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    bulk_buf: &mut Vec<u8>,
+) -> Result<RespValue> {
+    let mut stack: Vec<(usize, Vec<RespValue>)> = Vec::new();
+    loop {
+        read_line_bounded(reader, line_buf).await?;
+        let mut value = match parse_resp_header(line_buf)? {
+            RespHeader::SimpleString(s) => {
+                RespValue::SimpleString(String::from_utf8_lossy(s).into_owned())
+            }
+            RespHeader::Error(s) => RespValue::Error(String::from_utf8_lossy(s).into_owned()),
+            RespHeader::Integer(n) => RespValue::Integer(n),
+            RespHeader::BulkString(None) => RespValue::BulkString(None),
+            RespHeader::BulkString(Some(len)) => {
+                read_bulk_into(reader, len, bulk_buf).await?;
+                RespValue::BulkString(Some(bulk_buf.clone()))
+            }
+            RespHeader::Array(None) => RespValue::Array(None),
+            RespHeader::Array(Some(count)) => {
+                ensure!(
+                    stack.len() < MAX_RESP_NESTING_DEPTH,
+                    "RESP array nesting exceeds limit ({MAX_RESP_NESTING_DEPTH})"
+                );
+                if count == 0 {
+                    RespValue::Array(Some(Vec::new()))
+                } else {
+                    stack.push((count, Vec::with_capacity(count.min(64))));
+                    continue;
+                }
+            }
+        };
+
+        loop {
+            let Some((remaining, items)) = stack.last_mut() else {
+                return Ok(value);
+            };
+            items.push(value);
+            *remaining -= 1;
+            if *remaining > 0 {
+                break;
+            }
+            let (_, completed) = stack.pop().unwrap();
+            value = RespValue::Array(Some(completed));
+        }
+    }
+}
+
+async fn read_ok_or_error_from<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    cmd_name: &str,
+) -> Result<()> {
+    read_line_bounded(reader, line_buf).await?;
+    match parse_resp_header(line_buf)? {
+        RespHeader::Error(msg) => bail!("{cmd_name} error: {}", String::from_utf8_lossy(msg)),
+        RespHeader::SimpleString(_)
+        | RespHeader::Integer(_)
+        | RespHeader::BulkString(None)
+        | RespHeader::Array(None) => Ok(()),
+        RespHeader::BulkString(Some(len)) => discard_bulk(reader, len).await,
+        RespHeader::Array(Some(count)) => skip_remaining_arrays(reader, line_buf, count, 0).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_hgetall_peers_from<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    field_buf: &mut Vec<u8>,
+    bulk_buf: &mut Vec<u8>,
+    node_id: &[u8],
+    now_ms: u64,
+    ttl_ms: u64,
+    peer_ups: &mut Vec<u64>,
+    peer_downs: &mut Vec<u64>,
+) -> Result<()> {
+    peer_ups.clear();
+    peer_downs.clear();
+    read_line_bounded(reader, line_buf).await?;
+    let count = match parse_resp_header(line_buf)? {
+        RespHeader::Error(msg) => bail!("HGETALL error: {}", String::from_utf8_lossy(msg)),
+        RespHeader::Array(Some(count)) => count,
+        RespHeader::BulkString(Some(len)) => {
+            discard_bulk(reader, len).await?;
+            return Ok(());
+        }
+        RespHeader::SimpleString(_)
+        | RespHeader::Integer(_)
+        | RespHeader::BulkString(None)
+        | RespHeader::Array(None) => return Ok(()),
+    };
+
+    let pairs = count / 2;
+    for _ in 0..pairs {
+        read_line_bounded(reader, line_buf).await?;
+        let mut field_is_peer = false;
+        match parse_resp_header(line_buf)? {
+            RespHeader::BulkString(Some(len)) => {
+                read_bulk_into(reader, len, field_buf).await?;
+                field_is_peer = field_buf.as_slice() != node_id;
+            }
+            RespHeader::Array(Some(nested)) => {
+                skip_remaining_arrays(reader, line_buf, nested, 1).await?;
+            }
+            RespHeader::SimpleString(_)
+            | RespHeader::Error(_)
+            | RespHeader::Integer(_)
+            | RespHeader::BulkString(None)
+            | RespHeader::Array(None) => {}
+        }
+
+        read_line_bounded(reader, line_buf).await?;
+        match parse_resp_header(line_buf)? {
+            RespHeader::BulkString(Some(len)) => {
+                if field_is_peer {
+                    read_bulk_into(reader, len, bulk_buf).await?;
+                    if let Some((p_up, p_down)) = parse_peer_entry(bulk_buf, now_ms, ttl_ms) {
+                        peer_ups.push(p_up);
+                        peer_downs.push(p_down);
+                    }
+                } else {
+                    discard_bulk(reader, len).await?;
+                }
+            }
+            RespHeader::Array(Some(nested)) => {
+                skip_remaining_arrays(reader, line_buf, nested, 1).await?;
+            }
+            RespHeader::SimpleString(_)
+            | RespHeader::Error(_)
+            | RespHeader::Integer(_)
+            | RespHeader::BulkString(None)
+            | RespHeader::Array(None) => {}
+        }
+    }
+
+    if count % 2 == 1 {
+        read_line_bounded(reader, line_buf).await?;
+        match parse_resp_header(line_buf)? {
+            RespHeader::BulkString(Some(len)) => discard_bulk(reader, len).await?,
+            RespHeader::Array(Some(nested)) => {
+                skip_remaining_arrays(reader, line_buf, nested, 1).await?;
+            }
+            RespHeader::SimpleString(_)
+            | RespHeader::Error(_)
+            | RespHeader::Integer(_)
+            | RespHeader::BulkString(None)
+            | RespHeader::Array(None) => {}
+        }
+    }
+    Ok(())
+}
+
+struct RedisConn<S = RedisTransport> {
+    reader: BufReader<S>,
+    line_buf: Vec<u8>,
+    field_buf: Vec<u8>,
+    bulk_buf: Vec<u8>,
 }
 
 fn redis_tls_config() -> Result<Arc<ClientConfig>> {
@@ -247,7 +591,73 @@ fn encode_command(buf: &mut Vec<u8>, args: &[&[u8]]) {
     }
 }
 
-impl RedisConn {
+impl<S: AsyncRead + AsyncWrite + Unpin> RedisConn<S> {
+    fn from_stream(stream: S) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+            line_buf: Vec::with_capacity(128),
+            field_buf: Vec::with_capacity(64),
+            bulk_buf: Vec::with_capacity(128),
+        }
+    }
+
+    async fn write_all_flush(&mut self, data: &[u8]) -> Result<()> {
+        timeout(REDIS_IO_TIMEOUT, async {
+            self.reader.get_mut().write_all(data).await?;
+            self.reader.get_mut().flush().await?;
+            Ok::<(), io::Error>(())
+        })
+        .await
+        .context("redis write timed out")?
+        .context("redis write failed")
+    }
+
+    async fn read_value_timeout(&mut self) -> Result<RespValue> {
+        timeout(
+            REDIS_IO_TIMEOUT,
+            read_value_from(&mut self.reader, &mut self.line_buf, &mut self.bulk_buf),
+        )
+        .await
+        .context("redis read timed out")?
+    }
+
+    async fn read_ok_or_error_timeout(&mut self, cmd_name: &str) -> Result<()> {
+        timeout(
+            REDIS_IO_TIMEOUT,
+            read_ok_or_error_from(&mut self.reader, &mut self.line_buf, cmd_name),
+        )
+        .await
+        .context("redis read timed out")?
+    }
+
+    async fn read_hgetall_peers_timeout(
+        &mut self,
+        node_id: &[u8],
+        now_ms: u64,
+        ttl_ms: u64,
+        peer_ups: &mut Vec<u64>,
+        peer_downs: &mut Vec<u64>,
+    ) -> Result<()> {
+        timeout(
+            REDIS_IO_TIMEOUT,
+            read_hgetall_peers_from(
+                &mut self.reader,
+                &mut self.line_buf,
+                &mut self.field_buf,
+                &mut self.bulk_buf,
+                node_id,
+                now_ms,
+                ttl_ms,
+                peer_ups,
+                peer_downs,
+            ),
+        )
+        .await
+        .context("redis read timed out")?
+    }
+}
+
+impl RedisConn<RedisTransport> {
     async fn connect(parsed: &ParsedRedisUrl) -> Result<Self> {
         let tcp = timeout(
             REDIS_IO_TIMEOUT,
@@ -274,9 +684,7 @@ impl RedisConn {
             RedisTransport::Plain(tcp)
         };
 
-        let mut conn = Self {
-            reader: BufReader::new(transport),
-        };
+        let mut conn = Self::from_stream(transport);
 
         if let Some(password) = parsed.password.as_deref() {
             let mut cmd = Vec::with_capacity(64);
@@ -308,71 +716,106 @@ impl RedisConn {
 
         Ok(conn)
     }
+}
 
-    async fn write_all_flush(&mut self, data: &[u8]) -> Result<()> {
-        timeout(REDIS_IO_TIMEOUT, async {
-            self.reader.get_mut().write_all(data).await?;
-            self.reader.get_mut().flush().await?;
-            Ok::<(), io::Error>(())
-        })
-        .await
-        .context("redis write timed out")?
-        .context("redis write failed")
-    }
+struct SyncScratch {
+    pipeline: Vec<u8>,
+    key_buf: String,
+    val_buf: String,
+    peer_ups: Vec<u64>,
+    peer_downs: Vec<u64>,
+    updates: Vec<(Arc<str>, SpeedLimit)>,
+}
 
-    async fn read_value_timeout(&mut self) -> Result<RespValue> {
-        timeout(REDIS_IO_TIMEOUT, self.read_value())
-            .await
-            .context("redis read timed out")?
+impl SyncScratch {
+    fn new(prefix_len: usize) -> Self {
+        Self {
+            pipeline: Vec::with_capacity(PIPELINE_CHUNK_SIZE * 128),
+            key_buf: String::with_capacity(prefix_len + 64),
+            val_buf: String::with_capacity(64),
+            peer_ups: Vec::with_capacity(16),
+            peer_downs: Vec::with_capacity(16),
+            updates: Vec::new(),
+        }
     }
+}
 
-    fn read_value<'a>(
-        &'a mut self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<RespValue>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut line = String::new();
-            let n = self.reader.read_line(&mut line).await?;
-            ensure!(n > 0, "redis connection closed (EOF)");
-            let trimmed = line
-                .strip_suffix("\r\n")
-                .or_else(|| line.strip_suffix('\n'))
-                .unwrap_or(&line);
-            let mut chars = trimmed.chars();
-            let prefix = chars.next().context("empty RESP line")?;
-            let rest = chars.as_str();
-            match prefix {
-                '+' => Ok(RespValue::SimpleString(rest.to_owned())),
-                '-' => Ok(RespValue::Error(rest.to_owned())),
-                ':' => Ok(RespValue::Integer(
-                    rest.parse::<i64>().context("invalid RESP integer")?,
-                )),
-                '$' => {
-                    let len: isize = rest.parse().context("invalid RESP bulk length")?;
-                    if len < 0 {
-                        return Ok(RespValue::BulkString(None));
-                    }
-                    let len = len as usize;
-                    let mut buf = vec![0u8; len + 2];
-                    self.reader.read_exact(&mut buf).await?;
-                    buf.truncate(len);
-                    Ok(RespValue::BulkString(Some(buf)))
-                }
-                '*' => {
-                    let count: isize = rest.parse().context("invalid RESP array length")?;
-                    if count < 0 {
-                        return Ok(RespValue::Array(None));
-                    }
-                    let count = count as usize;
-                    let mut items = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        items.push(self.read_value().await?);
-                    }
-                    Ok(RespValue::Array(Some(items)))
-                }
-                _ => bail!("unexpected RESP prefix {prefix:?}"),
-            }
-        })
+#[allow(clippy::too_many_arguments)]
+async fn sync_demands_chunked<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut RedisConn<S>,
+    demands: &[UserDemand],
+    prefix: &str,
+    node_id: &str,
+    ttl_str: &str,
+    now_ms: u64,
+    ttl_ms: u64,
+    scratch: &mut SyncScratch,
+) -> Result<()> {
+    scratch.updates.clear();
+    for chunk in demands.chunks(PIPELINE_CHUNK_SIZE) {
+        scratch.pipeline.clear();
+        for d in chunk {
+            scratch.key_buf.clear();
+            scratch.key_buf.push_str(prefix);
+            scratch.key_buf.push_str(&d.user_key);
+
+            scratch.val_buf.clear();
+            let _ = write!(&mut scratch.val_buf, "{}:{}:{now_ms}", d.up_bps, d.down_bps);
+
+            encode_command(
+                &mut scratch.pipeline,
+                &[
+                    b"HSET",
+                    scratch.key_buf.as_bytes(),
+                    node_id.as_bytes(),
+                    scratch.val_buf.as_bytes(),
+                ],
+            );
+            encode_command(
+                &mut scratch.pipeline,
+                &[b"EXPIRE", scratch.key_buf.as_bytes(), ttl_str.as_bytes()],
+            );
+            encode_command(
+                &mut scratch.pipeline,
+                &[b"HGETALL", scratch.key_buf.as_bytes()],
+            );
+        }
+
+        conn.write_all_flush(&scratch.pipeline).await?;
+
+        for d in chunk {
+            // 1. HSET reply
+            conn.read_ok_or_error_timeout("HSET").await?;
+            // 2. EXPIRE reply
+            conn.read_ok_or_error_timeout("EXPIRE").await?;
+            // 3. HGETALL reply
+            conn.read_hgetall_peers_timeout(
+                node_id.as_bytes(),
+                now_ms,
+                ttl_ms,
+                &mut scratch.peer_ups,
+                &mut scratch.peer_downs,
+            )
+            .await?;
+
+            let eff_up =
+                compute_proportional_limit(d.base_limit.uplink_bps, d.up_bps, &scratch.peer_ups);
+            let eff_down = compute_proportional_limit(
+                d.base_limit.downlink_bps,
+                d.down_bps,
+                &scratch.peer_downs,
+            );
+            scratch.updates.push((
+                Arc::clone(&d.user_key),
+                SpeedLimit {
+                    uplink_bps: eff_up,
+                    downlink_bps: eff_down,
+                    burst_bytes: d.base_limit.burst_bytes,
+                },
+            ));
+        }
     }
+    Ok(())
 }
 
 fn now_unix_ms() -> u64 {
@@ -489,6 +932,7 @@ async fn run_global_session(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut conn: Option<RedisConn> = None;
+    let mut scratch = SyncScratch::new(prefix.len());
     let mut last_tick = Instant::now();
     let mut last_warn: Option<Instant> = None;
 
@@ -529,81 +973,21 @@ async fn run_global_session(
 
                 let active_conn = conn.as_mut().unwrap();
                 let now_ms = now_unix_ms();
-                let mut pipeline = Vec::with_capacity(demands.len() * 128);
-                for d in &demands {
-                    let key = format!("{prefix}{}", d.user_key);
-                    let val = format!("{}:{}:{now_ms}", d.up_bps, d.down_bps);
-                    encode_command(&mut pipeline, &[b"HSET", key.as_bytes(), node_id.as_bytes(), val.as_bytes()]);
-                    encode_command(&mut pipeline, &[b"EXPIRE", key.as_bytes(), ttl_str.as_bytes()]);
-                    encode_command(&mut pipeline, &[b"HGETALL", key.as_bytes()]);
-                }
-
-                let sync_res: Result<Vec<(String, SpeedLimit)>> = async {
-                    active_conn.write_all_flush(&pipeline).await?;
-                    let mut updates = Vec::with_capacity(demands.len());
-                    for d in &demands {
-                        // 1. HSET reply
-                        if let RespValue::Error(e) = active_conn.read_value_timeout().await? {
-                            bail!("HSET error: {e}");
-                        }
-                        // 2. EXPIRE reply
-                        if let RespValue::Error(e) = active_conn.read_value_timeout().await? {
-                            bail!("EXPIRE error: {e}");
-                        }
-                        // 3. HGETALL reply
-                        let mut peer_ups = Vec::new();
-                        let mut peer_downs = Vec::new();
-                        match active_conn.read_value_timeout().await? {
-                            RespValue::Array(Some(items)) => {
-                                let mut iter = items.into_iter();
-                                while let (Some(field), Some(value)) = (iter.next(), iter.next()) {
-                                    if let (
-                                        RespValue::BulkString(Some(f_bytes)),
-                                        RespValue::BulkString(Some(v_bytes)),
-                                    ) = (field, value)
-                                    {
-                                        if f_bytes.as_slice() == node_id.as_bytes() {
-                                            continue;
-                                        }
-                                        if let Some((p_up, p_down)) =
-                                            parse_peer_entry(&v_bytes, now_ms, ttl_ms)
-                                        {
-                                            peer_ups.push(p_up);
-                                            peer_downs.push(p_down);
-                                        }
-                                    }
-                                }
-                            }
-                            RespValue::Error(e) => bail!("HGETALL error: {e}"),
-                            _ => {}
-                        }
-
-                        let eff_up = compute_proportional_limit(
-                            d.base_limit.uplink_bps,
-                            d.up_bps,
-                            &peer_ups,
-                        );
-                        let eff_down = compute_proportional_limit(
-                            d.base_limit.downlink_bps,
-                            d.down_bps,
-                            &peer_downs,
-                        );
-                        updates.push((
-                            d.user_key.clone(),
-                            SpeedLimit {
-                                uplink_bps: eff_up,
-                                downlink_bps: eff_down,
-                                burst_bytes: d.base_limit.burst_bytes,
-                            },
-                        ));
-                    }
-                    Ok(updates)
-                }
+                let sync_res = sync_demands_chunked(
+                    active_conn,
+                    &demands,
+                    &prefix,
+                    &node_id,
+                    &ttl_str,
+                    now_ms,
+                    ttl_ms,
+                    &mut scratch,
+                )
                 .await;
 
                 match sync_res {
-                    Ok(updates) => {
-                        shaper.apply_effective_limits(&updates);
+                    Ok(()) => {
+                        shaper.apply_effective_limits_arc(&scratch.updates);
                     }
                     Err(err) => {
                         conn = None;
@@ -753,7 +1137,7 @@ mod tests {
         let _ = bucket.reserve_down(200_000);
         let demands = shaper.snapshot_active_demands(1.0);
         assert_eq!(demands.len(), 1);
-        assert_eq!(demands[0].user_key, "alice@test");
+        assert_eq!(demands[0].user_key.as_ref(), "alice@test");
         assert_eq!(demands[0].up_bps, 100_000);
         assert_eq!(demands[0].down_bps, 200_000);
         assert_eq!(demands[0].base_limit, base);
@@ -784,5 +1168,153 @@ mod tests {
         assert_eq!(bucket.base_limit(), base);
         assert_eq!(bucket.uplink.rate_bps(), 10_000_000);
         assert_eq!(bucket.downlink.rate_bps(), 20_000_000);
+    }
+
+    #[tokio::test]
+    async fn bounded_resp_parser_handles_nested_and_rejects_oversized_inputs() {
+        let mut line_buf = Vec::new();
+        let mut bulk_buf = Vec::new();
+
+        // Valid scalar & nested array reply.
+        let valid = b"*3\r\n+OK\r\n:42\r\n*2\r\n$3\r\nfoo\r\n$-1\r\n";
+        let mut cursor = std::io::Cursor::new(&valid[..]);
+        let val = read_value_from(&mut cursor, &mut line_buf, &mut bulk_buf)
+            .await
+            .unwrap();
+        assert_eq!(
+            val,
+            RespValue::Array(Some(vec![
+                RespValue::SimpleString("OK".to_owned()),
+                RespValue::Integer(42),
+                RespValue::Array(Some(vec![
+                    RespValue::BulkString(Some(b"foo".to_vec())),
+                    RespValue::BulkString(None),
+                ])),
+            ]))
+        );
+
+        // Oversized bulk string rejected immediately before allocating.
+        let oversized_bulk = format!("${}\r\n", MAX_RESP_BULK_LEN + 1);
+        let mut cursor = std::io::Cursor::new(oversized_bulk.as_bytes());
+        assert!(
+            read_value_from(&mut cursor, &mut line_buf, &mut bulk_buf)
+                .await
+                .is_err()
+        );
+
+        // Oversized array rejected immediately before allocating.
+        let oversized_arr = format!("*{}\r\n", MAX_RESP_ARRAY_LEN + 1);
+        let mut cursor = std::io::Cursor::new(oversized_arr.as_bytes());
+        assert!(
+            read_value_from(&mut cursor, &mut line_buf, &mut bulk_buf)
+                .await
+                .is_err()
+        );
+
+        // Excessive nesting depth rejected cleanly without recursion.
+        let mut deep = Vec::new();
+        for _ in 0..=MAX_RESP_NESTING_DEPTH {
+            deep.extend_from_slice(b"*1\r\n");
+        }
+        deep.extend_from_slice(b":1\r\n");
+        let mut cursor = std::io::Cursor::new(&deep[..]);
+        assert!(
+            read_value_from(&mut cursor, &mut line_buf, &mut bulk_buf)
+                .await
+                .is_err()
+        );
+
+        // Overlong line without newline rejected.
+        let long_line = vec![b'a'; MAX_RESP_LINE_LEN + 16];
+        let mut cursor = std::io::Cursor::new(&long_line[..]);
+        assert!(
+            read_value_from(&mut cursor, &mut line_buf, &mut bulk_buf)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_demands_chunked_avoids_deadlock_on_small_buffer_and_computes_limits() {
+        // 16 KiB duplex buffer fits one chunk of 64 users (~10 KiB reply) cleanly,
+        // whereas all 209 users unchunked (~33 KiB reply) would deadlock.
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let now_ms = 1_700_000_000_000u64;
+        let ttl_ms = 5_000u64;
+        let user_count = PIPELINE_CHUNK_SIZE * 3 + 17;
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_io);
+            let mut line_buf = Vec::new();
+            let mut bulk_buf = Vec::new();
+            let peer_val = format!("5000000:5000000:{now_ms}");
+            let stale_val = format!("99999999:99999999:{}", now_ms - ttl_ms - 1);
+            let self_val = format!("5000000:5000000:{now_ms}");
+            let hgetall_reply = format!(
+                "*6\r\n$6\r\nnode-a\r\n${}\r\n{self_val}\r\n$6\r\nnode-b\r\n${}\r\n{peer_val}\r\n$6\r\nnode-c\r\n${}\r\n{stale_val}\r\n",
+                self_val.len(),
+                peer_val.len(),
+                stale_val.len()
+            );
+
+            for _ in 0..user_count {
+                // HSET, EXPIRE, HGETALL
+                let _ = read_value_from(&mut reader, &mut line_buf, &mut bulk_buf)
+                    .await
+                    .unwrap();
+                let _ = read_value_from(&mut reader, &mut line_buf, &mut bulk_buf)
+                    .await
+                    .unwrap();
+                let _ = read_value_from(&mut reader, &mut line_buf, &mut bulk_buf)
+                    .await
+                    .unwrap();
+                reader.get_mut().write_all(b":1\r\n:1\r\n").await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(hgetall_reply.as_bytes())
+                    .await
+                    .unwrap();
+                reader.get_mut().flush().await.unwrap();
+            }
+        });
+
+        let base = SpeedLimit {
+            uplink_bps: 8_000_000,
+            downlink_bps: 8_000_000,
+            burst_bytes: 64 * 1024,
+        };
+        let demands: Vec<UserDemand> = (0..user_count)
+            .map(|i| UserDemand {
+                user_key: Arc::<str>::from(format!("user-{i}@test")),
+                up_bps: 5_000_000,
+                down_bps: 5_000_000,
+                base_limit: base,
+            })
+            .collect();
+
+        let mut conn = RedisConn::from_stream(client_io);
+        let mut scratch = SyncScratch::new("xrust:speed:".len());
+        sync_demands_chunked(
+            &mut conn,
+            &demands,
+            "xrust:speed:",
+            "node-a",
+            "5",
+            now_ms,
+            ttl_ms,
+            &mut scratch,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(scratch.updates.len(), user_count);
+        // node-a (5M) + node-b (5M) = 10M > 8M cap -> 50% share = 4M each; stale node-c ignored.
+        for (i, (key, lim)) in scratch.updates.iter().enumerate() {
+            assert_eq!(key.as_ref(), format!("user-{i}@test"));
+            assert_eq!(lim.uplink_bps, 4_000_000);
+            assert_eq!(lim.downlink_bps, 4_000_000);
+            assert_eq!(lim.burst_bytes, base.burst_bytes);
+        }
     }
 }

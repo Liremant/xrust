@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use crate::state::State;
 const DEFAULT_BAN_DURATION: Duration = Duration::from_secs(30 * 60);
 const MAX_BAN_ENTRIES: usize = 65_536;
 const BAN_SHARDS: usize = 16;
+const _: () = assert!(BAN_SHARDS <= 16);
 const MAX_BAN_ENTRIES_PER_SHARD: usize = MAX_BAN_ENTRIES / BAN_SHARDS;
 const SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest ban accepted; keeps `Instant + Duration` far from overflow.
@@ -146,50 +147,26 @@ pub fn parse_ban_duration(text: &str) -> Result<Duration> {
 }
 
 #[repr(align(128))]
-struct PaddedAtomicUsize(AtomicUsize);
+struct PaddedAtomicU16(AtomicU16);
 
-impl PaddedAtomicUsize {
-    const fn new(value: usize) -> Self {
-        Self(AtomicUsize::new(value))
+impl PaddedAtomicU16 {
+    const fn new(value: u16) -> Self {
+        Self(AtomicU16::new(value))
     }
 
     #[inline]
-    fn load(&self, ordering: Ordering) -> usize {
+    fn load(&self, ordering: Ordering) -> u16 {
         self.0.load(ordering)
     }
 
     #[inline]
-    fn fetch_add(&self, value: usize, ordering: Ordering) -> usize {
-        self.0.fetch_add(value, ordering)
+    fn set_bit(&self, idx: usize) {
+        self.0.fetch_or(1u16 << idx, Ordering::Release);
     }
 
     #[inline]
-    fn fetch_sub(&self, value: usize, ordering: Ordering) -> usize {
-        self.0.fetch_sub(value, ordering)
-    }
-}
-
-#[repr(align(128))]
-struct PaddedAtomicU64(AtomicU64);
-
-impl PaddedAtomicU64 {
-    const fn new(value: u64) -> Self {
-        Self(AtomicU64::new(value))
-    }
-
-    #[inline]
-    fn load(&self, ordering: Ordering) -> u64 {
-        self.0.load(ordering)
-    }
-
-    #[inline]
-    fn fetch_add(&self, value: u64, ordering: Ordering) -> u64 {
-        self.0.fetch_add(value, ordering)
-    }
-
-    #[inline]
-    fn fetch_sub(&self, value: u64, ordering: Ordering) -> u64 {
-        self.0.fetch_sub(value, ordering)
+    fn clear_bit(&self, idx: usize) {
+        self.0.fetch_and(!(1u16 << idx), Ordering::Release);
     }
 }
 
@@ -247,21 +224,19 @@ impl<K> Default for ShardTable<K> {
 }
 
 impl<K> ShardTable<K> {
-    fn maybe_sweep(&mut self, now: Instant) -> usize {
+    fn maybe_sweep(&mut self, now: Instant) {
         if self
             .last_sweep
             .is_some_and(|prev| now.saturating_duration_since(prev) < SWEEP_MIN_INTERVAL)
         {
-            return 0;
+            return;
         }
-        self.sweep(now)
+        self.sweep(now);
     }
 
-    fn sweep(&mut self, now: Instant) -> usize {
-        let before = self.entries.len();
+    fn sweep(&mut self, now: Instant) {
         self.entries.retain(|_, until| *until > now);
         self.last_sweep = Some(now);
-        before - self.entries.len()
     }
 }
 
@@ -290,15 +265,13 @@ impl<K> BanShard<K> {
     }
 }
 
-const EMAIL_COUNT_MASK: u64 = 0xffff_ffff;
-const ID_COUNT_SHIFT: u32 = 32;
-
 pub struct BanRegistry {
-    /// Separate 128-byte cache lines for empty fast-path checks so ban writes
-    /// on shards never false-share with hot ingress reads.
-    ip_ban_count: PaddedAtomicUsize,
-    /// Low 32 bits: active email ban entries; high 32 bits: active UUID ban entries.
-    user_ban_counts: PaddedAtomicU64,
+    /// Separate 128-byte cache lines holding per-table 16-bit non-empty shard
+    /// bitmasks so lookups targeting empty shards skip both `Instant::now()`
+    /// and `RwLock::read()`, and ban writes never false-share with hot reads.
+    ip_nonempty_mask: PaddedAtomicU16,
+    email_nonempty_mask: PaddedAtomicU16,
+    id_nonempty_mask: PaddedAtomicU16,
     ip_shards: [BanShard<IpAddr>; BAN_SHARDS],
     email_shards: [BanShard<String>; BAN_SHARDS],
     id_shards: [BanShard<Uuid>; BAN_SHARDS],
@@ -308,8 +281,9 @@ pub struct BanRegistry {
 impl BanRegistry {
     fn new() -> Self {
         Self {
-            ip_ban_count: PaddedAtomicUsize::new(0),
-            user_ban_counts: PaddedAtomicU64::new(0),
+            ip_nonempty_mask: PaddedAtomicU16::new(0),
+            email_nonempty_mask: PaddedAtomicU16::new(0),
+            id_nonempty_mask: PaddedAtomicU16::new(0),
             ip_shards: std::array::from_fn(|_| BanShard::default()),
             email_shards: std::array::from_fn(|_| BanShard::default()),
             id_shards: std::array::from_fn(|_| BanShard::default()),
@@ -328,122 +302,125 @@ impl BanRegistry {
 
     #[cfg(test)]
     fn has_ip_bans(&self) -> bool {
-        self.ip_ban_count.load(Ordering::Relaxed) != 0
+        self.ip_nonempty_mask.load(Ordering::Relaxed) != 0
     }
 
     #[cfg(test)]
     fn has_user_bans(&self) -> bool {
-        self.user_ban_counts.load(Ordering::Relaxed) != 0
+        (self.email_nonempty_mask.load(Ordering::Relaxed)
+            | self.id_nonempty_mask.load(Ordering::Relaxed))
+            != 0
     }
 
-    /// Drops expired bans shard-by-shard and updates exact entry counts so the
-    /// fast-path checks return to zero-lock once tables empty.
+    /// Drops expired bans shard-by-shard, skipping empty shards via the non-empty
+    /// bitmasks and clearing shard bits once a shard becomes empty.
     pub fn sweep_expired(&self) {
-        let has_ips = self.ip_ban_count.load(Ordering::Relaxed) != 0;
-        let user_counts = self.user_ban_counts.load(Ordering::Relaxed);
-        if !has_ips && user_counts == 0 {
+        let ip_mask = self.ip_nonempty_mask.load(Ordering::Acquire);
+        let email_mask = self.email_nonempty_mask.load(Ordering::Acquire);
+        let id_mask = self.id_nonempty_mask.load(Ordering::Acquire);
+        if (ip_mask | email_mask | id_mask) == 0 {
             return;
         }
         let now = Instant::now();
-        if has_ips {
-            for shard in &self.ip_shards {
-                if shard.read().entries.is_empty() {
+        if ip_mask != 0 {
+            for (idx, shard) in self.ip_shards.iter().enumerate() {
+                if (ip_mask & (1u16 << idx)) == 0 {
                     continue;
                 }
-                let removed = shard.write().sweep(now);
-                if removed > 0 {
-                    self.ip_ban_count.fetch_sub(removed, Ordering::Release);
+                let mut guard = shard.write();
+                let was_nonempty = !guard.entries.is_empty();
+                guard.sweep(now);
+                if was_nonempty && guard.entries.is_empty() {
+                    self.ip_nonempty_mask.clear_bit(idx);
                 }
             }
         }
-        if (user_counts & EMAIL_COUNT_MASK) != 0 {
-            for shard in &self.email_shards {
-                if shard.read().entries.is_empty() {
+        if email_mask != 0 {
+            for (idx, shard) in self.email_shards.iter().enumerate() {
+                if (email_mask & (1u16 << idx)) == 0 {
                     continue;
                 }
-                let removed = shard.write().sweep(now);
-                if removed > 0 {
-                    self.user_ban_counts
-                        .fetch_sub(removed as u64, Ordering::Release);
+                let mut guard = shard.write();
+                let was_nonempty = !guard.entries.is_empty();
+                guard.sweep(now);
+                if was_nonempty && guard.entries.is_empty() {
+                    self.email_nonempty_mask.clear_bit(idx);
                 }
             }
         }
-        if (user_counts >> ID_COUNT_SHIFT) != 0 {
-            for shard in &self.id_shards {
-                if shard.read().entries.is_empty() {
+        if id_mask != 0 {
+            for (idx, shard) in self.id_shards.iter().enumerate() {
+                if (id_mask & (1u16 << idx)) == 0 {
                     continue;
                 }
-                let removed = shard.write().sweep(now);
-                if removed > 0 {
-                    self.user_ban_counts
-                        .fetch_sub((removed as u64) << ID_COUNT_SHIFT, Ordering::Release);
+                let mut guard = shard.write();
+                let was_nonempty = !guard.entries.is_empty();
+                guard.sweep(now);
+                if was_nonempty && guard.entries.is_empty() {
+                    self.id_nonempty_mask.clear_bit(idx);
                 }
             }
         }
-    }
-
-    #[inline]
-    fn is_ip_banned_at(&self, ip: IpAddr, now: Instant) -> bool {
-        let ip = ip.to_canonical();
-        self.ip_shards[ip_shard(ip)]
-            .read()
-            .entries
-            .get(&ip)
-            .is_some_and(|until| *until > now)
-    }
-
-    #[inline]
-    fn is_user_banned_at(&self, email: &str, id: Uuid, counts: u64, now: Instant) -> bool {
-        if !email.is_empty()
-            && (counts & EMAIL_COUNT_MASK) != 0
-            && self.email_shards[email_shard(email)]
-                .read()
-                .entries
-                .get(email)
-                .is_some_and(|until| *until > now)
-        {
-            return true;
-        }
-        !id.is_nil()
-            && (counts >> ID_COUNT_SHIFT) != 0
-            && self.id_shards[id_shard(id)]
-                .read()
-                .entries
-                .get(&id)
-                .is_some_and(|until| *until > now)
     }
 
     #[inline]
     pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
-        if self.ip_ban_count.load(Ordering::Relaxed) == 0 {
+        let mask = self.ip_nonempty_mask.load(Ordering::Acquire);
+        if mask == 0 {
             return false;
         }
-        self.is_ip_banned_at(ip, Instant::now())
+        let ip = ip.to_canonical();
+        let idx = ip_shard(ip);
+        if (mask & (1u16 << idx)) == 0 {
+            return false;
+        }
+        self.ip_shards[idx]
+            .read()
+            .entries
+            .get(&ip)
+            .is_some_and(|until| *until > Instant::now())
     }
 
     #[inline]
     pub fn is_user_banned(&self, email: &str, id: Uuid) -> bool {
-        let counts = self.user_ban_counts.load(Ordering::Relaxed);
-        if counts == 0 {
-            return false;
+        if !email.is_empty() {
+            let mask = self.email_nonempty_mask.load(Ordering::Acquire);
+            if mask != 0 {
+                let idx = email_shard(email);
+                if (mask & (1u16 << idx)) != 0
+                    && self.email_shards[idx]
+                        .read()
+                        .entries
+                        .get(email)
+                        .is_some_and(|until| *until > Instant::now())
+                {
+                    return true;
+                }
+            }
         }
-        self.is_user_banned_at(email, id, counts, Instant::now())
+        if !id.is_nil() {
+            let mask = self.id_nonempty_mask.load(Ordering::Acquire);
+            if mask != 0 {
+                let idx = id_shard(id);
+                if (mask & (1u16 << idx)) != 0
+                    && self.id_shards[idx]
+                        .read()
+                        .entries
+                        .get(&id)
+                        .is_some_and(|until| *until > Instant::now())
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    /// Combined IP + user ban check with a single `Instant::now()` call when any
-    /// ban is active and zero clock/lock overhead when both tables are empty.
+    /// Combined IP + user ban check that skips both `Instant::now()` and
+    /// `RwLock::read()` for every empty table or empty target shard.
     #[inline]
     pub fn is_banned(&self, ip: IpAddr, email: &str, id: Uuid) -> bool {
-        let has_ips = self.ip_ban_count.load(Ordering::Relaxed) != 0;
-        let user_counts = self.user_ban_counts.load(Ordering::Relaxed);
-        if !has_ips && user_counts == 0 {
-            return false;
-        }
-        let now = Instant::now();
-        if has_ips && self.is_ip_banned_at(ip, now) {
-            return true;
-        }
-        user_counts != 0 && self.is_user_banned_at(email, id, user_counts, now)
+        self.is_ip_banned(ip) || self.is_user_banned(email, id)
     }
 
     /// Records an IP ban. Blocks new connections and UDP datagrams at ingress;
@@ -452,17 +429,13 @@ impl BanRegistry {
         let ip = ip.to_canonical();
         let now = Instant::now();
         let until = now.checked_add(duration).unwrap_or(now + MAX_BAN);
-        let mut shard = self.ip_shards[ip_shard(ip)].write();
-        let swept = shard.maybe_sweep(now);
-        if swept > 0 {
-            self.ip_ban_count.fetch_sub(swept, Ordering::Release);
-        }
+        let idx = ip_shard(ip);
+        let mut shard = self.ip_shards[idx].write();
+        let was_empty = shard.entries.is_empty();
+        shard.maybe_sweep(now);
         if shard.entries.len() >= MAX_BAN_ENTRIES_PER_SHARD && !shard.entries.contains_key(&ip) {
             // Full shard: expired entries go now, not at the next 5 s window.
-            let freed = shard.sweep(now);
-            if freed > 0 {
-                self.ip_ban_count.fetch_sub(freed, Ordering::Release);
-            }
+            shard.sweep(now);
             if shard.entries.len() >= MAX_BAN_ENTRIES_PER_SHARD {
                 drop(shard);
                 crate::log::warn("app/tblocker", "ban table full, IP ban dropped");
@@ -473,7 +446,6 @@ impl BanRegistry {
         match shard.entries.entry(ip) {
             Entry::Vacant(slot) => {
                 slot.insert(until);
-                self.ip_ban_count.fetch_add(1, Ordering::Release);
                 changed = true;
             }
             Entry::Occupied(mut slot) => {
@@ -482,6 +454,12 @@ impl BanRegistry {
                     changed = true;
                 }
             }
+        }
+        let is_empty = shard.entries.is_empty();
+        if was_empty && !is_empty {
+            self.ip_nonempty_mask.set_bit(idx);
+        } else if !was_empty && is_empty {
+            self.ip_nonempty_mask.clear_bit(idx);
         }
         // Never log while holding the shard lock, and only when the ban changed:
         // parallel flows of one IP must not flood the log.
@@ -503,20 +481,14 @@ impl BanRegistry {
         let mut changed = false;
         let mut dropped = false;
         if !email.is_empty() {
-            let mut shard = self.email_shards[email_shard(email)].write();
-            let swept = shard.maybe_sweep(now);
-            if swept > 0 {
-                self.user_ban_counts
-                    .fetch_sub(swept as u64, Ordering::Release);
-            }
+            let idx = email_shard(email);
+            let mut shard = self.email_shards[idx].write();
+            let was_empty = shard.entries.is_empty();
+            shard.maybe_sweep(now);
             if shard.entries.len() >= MAX_BAN_ENTRIES_PER_SHARD
                 && !shard.entries.contains_key(email)
             {
-                let freed = shard.sweep(now);
-                if freed > 0 {
-                    self.user_ban_counts
-                        .fetch_sub(freed as u64, Ordering::Release);
-                }
+                shard.sweep(now);
             }
             if let Some(slot) = shard.entries.get_mut(email) {
                 if until > *slot {
@@ -525,26 +497,25 @@ impl BanRegistry {
                 }
             } else if shard.entries.len() < MAX_BAN_ENTRIES_PER_SHARD {
                 shard.entries.insert(email.to_owned(), until);
-                self.user_ban_counts.fetch_add(1, Ordering::Release);
                 changed = true;
             } else {
                 dropped = true;
             }
+            let is_empty = shard.entries.is_empty();
+            if was_empty && !is_empty {
+                self.email_nonempty_mask.set_bit(idx);
+            } else if !was_empty && is_empty {
+                self.email_nonempty_mask.clear_bit(idx);
+            }
         }
         if !id.is_nil() {
-            let mut shard = self.id_shards[id_shard(id)].write();
-            let swept = shard.maybe_sweep(now);
-            if swept > 0 {
-                self.user_ban_counts
-                    .fetch_sub((swept as u64) << ID_COUNT_SHIFT, Ordering::Release);
-            }
+            let idx = id_shard(id);
+            let mut shard = self.id_shards[idx].write();
+            let was_empty = shard.entries.is_empty();
+            shard.maybe_sweep(now);
             if shard.entries.len() >= MAX_BAN_ENTRIES_PER_SHARD && !shard.entries.contains_key(&id)
             {
-                let freed = shard.sweep(now);
-                if freed > 0 {
-                    self.user_ban_counts
-                        .fetch_sub((freed as u64) << ID_COUNT_SHIFT, Ordering::Release);
-                }
+                shard.sweep(now);
             }
             if let Some(slot) = shard.entries.get_mut(&id) {
                 if until > *slot {
@@ -553,11 +524,15 @@ impl BanRegistry {
                 }
             } else if shard.entries.len() < MAX_BAN_ENTRIES_PER_SHARD {
                 shard.entries.insert(id, until);
-                self.user_ban_counts
-                    .fetch_add(1u64 << ID_COUNT_SHIFT, Ordering::Release);
                 changed = true;
             } else {
                 dropped = true;
+            }
+            let is_empty = shard.entries.is_empty();
+            if was_empty && !is_empty {
+                self.id_nonempty_mask.set_bit(idx);
+            } else if !was_empty && is_empty {
+                self.id_nonempty_mask.clear_bit(idx);
             }
         }
         if dropped {
@@ -595,33 +570,31 @@ impl BanRegistry {
 
     #[cfg(test)]
     pub fn clear(&self) {
-        for shard in &self.ip_shards {
+        for (idx, shard) in self.ip_shards.iter().enumerate() {
             let mut guard = shard.write();
-            let removed = guard.entries.len();
+            let was_nonempty = !guard.entries.is_empty();
             guard.entries.clear();
             guard.last_sweep = None;
-            if removed > 0 {
-                self.ip_ban_count.fetch_sub(removed, Ordering::Release);
+            if was_nonempty {
+                self.ip_nonempty_mask.clear_bit(idx);
             }
         }
-        for shard in &self.email_shards {
+        for (idx, shard) in self.email_shards.iter().enumerate() {
             let mut guard = shard.write();
-            let removed = guard.entries.len();
+            let was_nonempty = !guard.entries.is_empty();
             guard.entries.clear();
             guard.last_sweep = None;
-            if removed > 0 {
-                self.user_ban_counts
-                    .fetch_sub(removed as u64, Ordering::Release);
+            if was_nonempty {
+                self.email_nonempty_mask.clear_bit(idx);
             }
         }
-        for shard in &self.id_shards {
+        for (idx, shard) in self.id_shards.iter().enumerate() {
             let mut guard = shard.write();
-            let removed = guard.entries.len();
+            let was_nonempty = !guard.entries.is_empty();
             guard.entries.clear();
             guard.last_sweep = None;
-            if removed > 0 {
-                self.user_ban_counts
-                    .fetch_sub((removed as u64) << ID_COUNT_SHIFT, Ordering::Release);
+            if was_nonempty {
+                self.id_nonempty_mask.clear_bit(idx);
             }
         }
     }
@@ -882,14 +855,16 @@ mod tests {
                 shard.entries.insert(IpAddr::from(n.to_be_bytes()), past);
             }
             shard.last_sweep = Some(Instant::now());
+            reg.ip_nonempty_mask.set_bit(shard_idx);
         }
-        reg.ip_ban_count
-            .fetch_add(MAX_BAN_ENTRIES_PER_SHARD, Ordering::Release);
         std::thread::sleep(Duration::from_millis(5));
         reg.ban_ip(ip, Duration::from_secs(60));
         assert!(reg.is_ip_banned(ip), "expired entries must make room");
         assert_eq!(reg.ip_shards[shard_idx].read().entries.len(), 1);
-        assert_eq!(reg.ip_ban_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            reg.ip_nonempty_mask.load(Ordering::Relaxed),
+            1u16 << shard_idx
+        );
         reg.clear();
         assert!(!reg.has_ip_bans());
         reg.ban_ip(ip, Duration::from_millis(1));
@@ -936,9 +911,8 @@ mod tests {
                 shard.entries.insert(format!("u{n}@test"), future);
             }
             shard.last_sweep = Some(Instant::now());
+            reg.email_nonempty_mask.set_bit(overflow_shard);
         }
-        reg.user_ban_counts
-            .fetch_add(MAX_BAN_ENTRIES_PER_SHARD as u64, Ordering::Release);
         reg.ban_user("overflow@test", Uuid::nil(), Duration::from_secs(60));
         assert!(!reg.is_user_banned("overflow@test", Uuid::nil()));
     }
@@ -1045,5 +1019,64 @@ mod tests {
         assert!(futures_util::poll!(&mut exact_fut).is_ready());
         assert!(futures_util::poll!(&mut id_fut).is_ready());
         assert!(futures_util::poll!(&mut case_fut).is_pending());
+    }
+
+    #[test]
+    fn shard_bitmasks_track_transitions_and_skip_empty_shards() {
+        let reg = BanRegistry::new();
+        assert_eq!(reg.ip_nonempty_mask.load(Ordering::Acquire), 0);
+        assert_eq!(reg.email_nonempty_mask.load(Ordering::Acquire), 0);
+        assert_eq!(reg.id_nonempty_mask.load(Ordering::Acquire), 0);
+
+        // Find two IPs in the same shard and a third IP in a different shard.
+        let ip1 = IpAddr::from([198, 51, 100, 1]);
+        let s1 = ip_shard(ip1);
+        let ip_same_shard = (2u8..=255)
+            .map(|n| IpAddr::from([198, 51, 100, n]))
+            .find(|&ip| ip_shard(ip) == s1)
+            .expect("second IP in same shard");
+        let ip_other_shard = (2u8..=255)
+            .map(|n| IpAddr::from([198, 51, 100, n]))
+            .find(|&ip| ip_shard(ip) != s1)
+            .expect("IP in different shard");
+
+        // 0 -> 1 transition sets only shard s1.
+        reg.ban_ip(ip1, Duration::from_millis(1));
+        assert_eq!(reg.ip_nonempty_mask.load(Ordering::Acquire), 1u16 << s1);
+        assert!(!reg.is_ip_banned(ip_other_shard));
+
+        // Second entry in same shard keeps the bit set even after the first expires.
+        reg.ban_ip(ip_same_shard, Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+        reg.sweep_expired();
+        assert_eq!(reg.ip_nonempty_mask.load(Ordering::Acquire), 1u16 << s1);
+        assert!(!reg.is_ip_banned(ip1));
+        assert!(reg.is_ip_banned(ip_same_shard));
+
+        // Banning in a second shard sets both bits; sweeping only the expired one clears only its bit.
+        let s2 = ip_shard(ip_other_shard);
+        reg.ban_ip(ip_other_shard, Duration::from_millis(1));
+        assert_eq!(
+            reg.ip_nonempty_mask.load(Ordering::Acquire),
+            (1u16 << s1) | (1u16 << s2)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        reg.sweep_expired();
+        assert_eq!(reg.ip_nonempty_mask.load(Ordering::Acquire), 1u16 << s1);
+
+        // Email and UUID shard masks track independently and clear on sweep.
+        let uid = Uuid::new_v4();
+        let es = email_shard("bitmask@test");
+        let us = id_shard(uid);
+        reg.ban_user("bitmask@test", uid, Duration::from_millis(1));
+        assert_eq!(reg.email_nonempty_mask.load(Ordering::Acquire), 1u16 << es);
+        assert_eq!(reg.id_nonempty_mask.load(Ordering::Acquire), 1u16 << us);
+        std::thread::sleep(Duration::from_millis(5));
+        reg.sweep_expired();
+        assert_eq!(reg.email_nonempty_mask.load(Ordering::Acquire), 0);
+        assert_eq!(reg.id_nonempty_mask.load(Ordering::Acquire), 0);
+
+        reg.clear();
+        assert_eq!(reg.ip_nonempty_mask.load(Ordering::Acquire), 0);
     }
 }

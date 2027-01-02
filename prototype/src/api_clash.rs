@@ -29,7 +29,7 @@ use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha1::{Digest as _, Sha1};
@@ -50,6 +50,29 @@ const MAX_CLASH_CONNECTIONS: usize = 128;
 const CLASH_BYTE_SHARDS: usize = 32;
 const CONNECTION_SHARDS: usize = 16;
 const MEMORY_CACHE_TTL_MS: u64 = 500;
+
+/// Cache-line-padded wrapper (128 bytes) to prevent false sharing and
+/// adjacent-line prefetcher contention across hot atomics and sharded locks.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    #[inline]
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+type ConnShard = CachePadded<RwLock<HashMap<u64, TrackedConnection>>>;
 
 /// Per-thread striped `[upload, download]` byte counters isolated on 128-byte boundaries
 /// to prevent cache-line bouncing and adjacent-line prefetcher false sharing.
@@ -302,6 +325,7 @@ pub struct ConnectionInfo {
     pub rule_payload: String,
 }
 
+#[derive(Clone)]
 enum StoredMetadata {
     Raw {
         network: &'static str,
@@ -312,11 +336,57 @@ enum StoredMetadata {
         host: Arc<str>,
         dns_mode: &'static str,
     },
-    Owned(ConnectionMetadata),
+    Owned(Arc<ConnectionMetadata>),
 }
 
-impl StoredMetadata {
-    fn to_connection_metadata(&self) -> ConnectionMetadata {
+struct DisplayStr<T>(T);
+
+impl<T: fmt::Display> Serialize for DisplayStr<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+struct OptDisplayStr<T>(Option<T>);
+
+impl<T: fmt::Display> Serialize for OptDisplayStr<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            Some(v) => serializer.collect_str(v),
+            None => serializer.serialize_str(""),
+        }
+    }
+}
+
+struct ArcStrSlice<'a>(&'a [Arc<str>]);
+
+impl Serialize for ArcStrSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for s in self.0 {
+            seq.serialize_element(s.as_ref())?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMetadataView<'a> {
+    network: &'static str,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    source_ip: DisplayStr<IpAddr>,
+    destination_ip: OptDisplayStr<IpAddr>,
+    source_port: DisplayStr<u16>,
+    destination_port: DisplayStr<u16>,
+    host: &'a str,
+    dns_mode: &'static str,
+}
+
+impl Serialize for StoredMetadata {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Raw {
                 network,
@@ -326,17 +396,18 @@ impl StoredMetadata {
                 dest_port,
                 host,
                 dns_mode,
-            } => ConnectionMetadata {
-                network: (*network).to_owned(),
-                kind: kind.to_string(),
-                source_ip: source.ip().to_string(),
-                destination_ip: dest_ip.map(|ip| ip.to_string()).unwrap_or_default(),
-                source_port: source.port().to_string(),
-                destination_port: dest_port.to_string(),
-                host: host.to_string(),
-                dns_mode: (*dns_mode).to_owned(),
-            },
-            Self::Owned(meta) => meta.clone(),
+            } => RawMetadataView {
+                network,
+                kind: kind.as_ref(),
+                source_ip: DisplayStr(source.ip()),
+                destination_ip: OptDisplayStr(*dest_ip),
+                source_port: DisplayStr(source.port()),
+                destination_port: DisplayStr(*dest_port),
+                host: host.as_ref(),
+                dns_mode,
+            }
+            .serialize(serializer),
+            Self::Owned(meta) => meta.as_ref().serialize(serializer),
         }
     }
 }
@@ -351,8 +422,48 @@ struct TrackedConnection {
     cancel: CancellationToken,
 }
 
+struct ConnectionSnapshot {
+    id: u64,
+    meta: StoredMetadata,
+    upload: u64,
+    download: u64,
+    start_unix_secs: u64,
+    chains: Vec<Arc<str>>,
+    rule: Cow<'static, str>,
+    rule_payload: Arc<str>,
+}
+
+#[derive(Serialize)]
+struct ConnectionSnapshotView<'a> {
+    id: DisplayStr<u64>,
+    metadata: &'a StoredMetadata,
+    upload: u64,
+    download: u64,
+    start: DisplayStr<u64>,
+    chains: ArcStrSlice<'a>,
+    rule: &'a str,
+    #[serde(rename = "rulePayload")]
+    rule_payload: &'a str,
+}
+
+impl Serialize for ConnectionSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ConnectionSnapshotView {
+            id: DisplayStr(self.id),
+            metadata: &self.meta,
+            upload: self.upload,
+            download: self.download,
+            start: DisplayStr(self.start_unix_secs),
+            chains: ArcStrSlice(&self.chains),
+            rule: self.rule.as_ref(),
+            rule_payload: self.rule_payload.as_ref(),
+        }
+        .serialize(serializer)
+    }
+}
+
 impl TrackedConnection {
-    fn to_connection_info(&self, id: u64) -> ConnectionInfo {
+    fn snapshot(&self, id: u64) -> ConnectionSnapshot {
         let (upload, download) = match &self.traffic {
             Some(counters) => (
                 counters[0].load(Ordering::Relaxed),
@@ -360,15 +471,15 @@ impl TrackedConnection {
             ),
             None => (0, 0),
         };
-        ConnectionInfo {
-            id: id.to_string(),
-            metadata: self.meta.to_connection_metadata(),
+        ConnectionSnapshot {
+            id,
+            meta: self.meta.clone(),
             upload,
             download,
-            start: self.start_unix_secs.to_string(),
-            chains: self.chains.iter().map(|c| c.to_string()).collect(),
-            rule: self.rule.to_string(),
-            rule_payload: self.rule_payload.to_string(),
+            start_unix_secs: self.start_unix_secs,
+            chains: self.chains.clone(),
+            rule: self.rule.clone(),
+            rule_payload: self.rule_payload.clone(),
         }
     }
 }
@@ -440,8 +551,8 @@ pub struct ClashApiState {
     runtime_config: RwLock<ClashRuntimeConfig>,
     proxies: RwLock<BTreeMap<String, ProxyNode>>,
     rules: RwLock<Vec<ClashRule>>,
-    next_conn_id: AtomicU64,
-    connections: [RwLock<HashMap<u64, TrackedConnection>>; CONNECTION_SHARDS],
+    next_conn_id: CachePadded<AtomicU64>,
+    connections: [ConnShard; CONNECTION_SHARDS],
     metrics: Option<Arc<MetricsRegistry>>,
     bytes: Box<[ClashByteShard; CLASH_BYTE_SHARDS]>,
     log_tx: broadcast::Sender<LogEntry>,
@@ -471,8 +582,8 @@ impl ClashApiState {
             runtime_config: RwLock::new(ClashRuntimeConfig::default()),
             proxies: RwLock::new(proxies),
             rules: RwLock::new(Vec::new()),
-            next_conn_id: AtomicU64::new(1),
-            connections: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            next_conn_id: CachePadded::new(AtomicU64::new(1)),
+            connections: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             metrics,
             bytes: Box::new(std::array::from_fn(|_| ClashByteShard::default())),
             log_tx,
@@ -614,7 +725,7 @@ impl ClashApiState {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
         let tracked = TrackedConnection {
-            meta: StoredMetadata::Owned(metadata),
+            meta: StoredMetadata::Owned(Arc::new(metadata)),
             traffic: None,
             start_unix_secs: now_unix_secs(),
             chains: chains.into_iter().map(Arc::<str>::from).collect(),
@@ -744,12 +855,41 @@ pub(crate) fn should_warn_unauthenticated_non_loopback(addr: SocketAddr, secret:
     !addr.ip().is_loopback() && secret.is_empty()
 }
 
+#[derive(Clone)]
+struct RequestContext {
+    config: Arc<ClashApiConfig>,
+    state: Arc<ClashApiState>,
+    slots: Arc<Semaphore>,
+    shutdown: watch::Receiver<bool>,
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
 /// Serves the Clash / sing-box REST + WebSocket API on an already-bound `TcpListener`.
 pub async fn serve_listener(
     listener: TcpListener,
     config: ClashApiConfig,
     state: Arc<ClashApiState>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    serve_listener_with_limit(listener, config, state, shutdown, MAX_CLASH_CONNECTIONS).await
+}
+
+async fn serve_listener_with_limit(
+    listener: TcpListener,
+    config: ClashApiConfig,
+    state: Arc<ClashApiState>,
     mut shutdown: watch::Receiver<bool>,
+    max_connections: usize,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
     if should_warn_unauthenticated_non_loopback(addr, &config.secret) {
@@ -766,15 +906,10 @@ pub async fn serve_listener(
     );
 
     let config = Arc::new(config);
-    let slots = Arc::new(Semaphore::new(MAX_CLASH_CONNECTIONS));
+    let slots = Arc::new(Semaphore::new(max_connections));
     loop {
         let (stream, _) = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return Ok(());
-                }
-                continue;
-            }
+            _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
             accepted = listener.accept() => {
                 match accepted {
                     Ok(pair) => pair,
@@ -791,20 +926,35 @@ pub async fn serve_listener(
             continue;
         };
         let _ = stream.set_nodelay(true);
-        let config = config.clone();
-        let state = state.clone();
+        let mut conn_shutdown = shutdown.clone();
+        let req_ctx = RequestContext {
+            config: config.clone(),
+            state: state.clone(),
+            slots: slots.clone(),
+            shutdown: shutdown.clone(),
+        };
         tokio::spawn(async move {
             let _permit = permit;
             let io = TokioIo::new(stream);
             let service = service_fn(move |req| {
-                let config = config.clone();
-                let state = state.clone();
-                async move { Ok::<_, Infallible>(handle_request(req, &config, &state).await) }
+                let req_ctx = req_ctx.clone();
+                async move { Ok::<_, Infallible>(handle_request(req, &req_ctx).await) }
             });
-            let _ = http1::Builder::new()
-                .serve_connection(io, service)
-                .with_upgrades()
-                .await;
+            let mut conn = std::pin::pin!(
+                http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(10))
+                    .serve_connection(io, service)
+                    .with_upgrades()
+            );
+            let shutdown_triggered = tokio::select! {
+                _ = conn.as_mut() => false,
+                _ = wait_for_shutdown(&mut conn_shutdown) => true,
+            };
+            if shutdown_triggered {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+            }
         });
     }
 }
@@ -866,11 +1016,99 @@ impl Body for ApiBody {
     }
 }
 
-async fn handle_request(
-    req: Request<Incoming>,
-    config: &ClashApiConfig,
-    state: &Arc<ClashApiState>,
-) -> Response<ApiBody> {
+#[derive(Serialize)]
+struct VersionResponse<'a> {
+    version: &'a str,
+    meta: bool,
+    premium: bool,
+}
+
+#[derive(Serialize)]
+struct ProxiesResponse<'a> {
+    proxies: &'a BTreeMap<String, ProxyNode>,
+}
+
+#[derive(Serialize)]
+struct GroupsResponse<'a> {
+    proxies: Vec<&'a ProxyNode>,
+}
+
+#[derive(Serialize)]
+struct RulesResponse<'a> {
+    rules: &'a [ClashRule],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionsResponse<'a> {
+    download_total: u64,
+    upload_total: u64,
+    connections: &'a [ConnectionSnapshot],
+}
+
+#[derive(Serialize)]
+struct EmptyObject {}
+
+#[derive(Serialize)]
+struct EmptyProvidersResponse {
+    providers: EmptyObject,
+}
+
+#[derive(Serialize)]
+struct DelayResponse {
+    delay: u32,
+}
+
+#[derive(Serialize)]
+struct MemoryResponse {
+    inuse: u64,
+    oslimit: u64,
+}
+
+#[derive(Serialize)]
+struct TrafficSample {
+    up: u64,
+    down: u64,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse<'a> {
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct DnsQuestion<'a> {
+    #[serde(rename = "Name")]
+    name: &'a str,
+    #[serde(rename = "Qtype")]
+    qtype: u16,
+    #[serde(rename = "Qclass")]
+    qclass: u16,
+}
+
+#[derive(Serialize)]
+struct DnsAnswer<'a> {
+    name: &'a str,
+    #[serde(rename = "type")]
+    kind: u16,
+    #[serde(rename = "TTL")]
+    ttl: u32,
+    data: DisplayStr<IpAddr>,
+}
+
+#[derive(Serialize)]
+struct DnsQueryResponse<'a> {
+    #[serde(rename = "Status")]
+    status: u16,
+    #[serde(rename = "Question")]
+    question: [DnsQuestion<'a>; 1],
+    #[serde(rename = "Answer")]
+    answer: &'a [DnsAnswer<'a>],
+}
+
+async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Response<ApiBody> {
+    let config = &ctx.config;
+    let state = &ctx.state;
     let origin = req
         .headers()
         .get(ORIGIN)
@@ -896,17 +1134,17 @@ async fn handle_request(
     let mut resp = match (method, path.as_str()) {
         (Method::GET, "/version") => json_response(
             StatusCode::OK,
-            &serde_json::json!({
-                "version": state.version(),
-                "meta": true,
-                "premium": true,
-            }),
+            &VersionResponse {
+                version: state.version(),
+                meta: true,
+                premium: true,
+            },
         ),
         (Method::GET, "/configs") => json_response(StatusCode::OK, &state.runtime_config()),
         (Method::PATCH, "/configs") => handle_patch_configs(req, state).await,
         (Method::GET, "/proxies") => {
             let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
-            json_response(StatusCode::OK, &serde_json::json!({ "proxies": *proxies }))
+            json_response(StatusCode::OK, &ProxiesResponse { proxies: &proxies })
         }
         (Method::GET, p)
             if p.starts_with("/proxies/")
@@ -933,21 +1171,32 @@ async fn handle_request(
             let name = decode_segment(&p["/group/".len()..]);
             handle_get_group(state, &name)
         }
-        (Method::GET, "/providers/proxies") => {
-            json_response(StatusCode::OK, &serde_json::json!({ "providers": {} }))
-        }
-        (Method::GET, "/providers/rules") => {
-            json_response(StatusCode::OK, &serde_json::json!({ "providers": {} }))
-        }
+        (Method::GET, "/providers/proxies") => json_response(
+            StatusCode::OK,
+            &EmptyProvidersResponse {
+                providers: EmptyObject {},
+            },
+        ),
+        (Method::GET, "/providers/rules") => json_response(
+            StatusCode::OK,
+            &EmptyProvidersResponse {
+                providers: EmptyObject {},
+            },
+        ),
         (Method::GET, "/dns/query") => handle_dns_query(&query).await,
-        (Method::GET, "/memory") => handle_memory(req),
+        (Method::GET, "/memory") => handle_memory(req, ctx),
         (Method::POST, "/cache/fakeip/flush") => {
             state.flush_fakeip_cache();
             empty_response(StatusCode::NO_CONTENT)
         }
         (Method::GET, "/rules") => {
             let rules = state.rules.read().unwrap_or_else(|e| e.into_inner());
-            json_response(StatusCode::OK, &serde_json::json!({ "rules": *rules }))
+            json_response(
+                StatusCode::OK,
+                &RulesResponse {
+                    rules: rules.as_slice(),
+                },
+            )
         }
         (Method::GET, "/connections") => handle_get_connections(state),
         (Method::DELETE, "/connections") => {
@@ -962,8 +1211,8 @@ async fn handle_request(
                 json_error(StatusCode::NOT_FOUND, "connection not found")
             }
         }
-        (Method::GET, "/traffic") => handle_traffic(req, state),
-        (Method::GET, "/logs") => handle_logs(req, state, &query),
+        (Method::GET, "/traffic") => handle_traffic(req, ctx),
+        (Method::GET, "/logs") => handle_logs(req, ctx, &query),
         _ => json_error(StatusCode::NOT_FOUND, "not found"),
     };
 
@@ -1054,12 +1303,11 @@ fn is_proxy_group(node: &ProxyNode) -> bool {
 
 fn handle_get_groups(state: &ClashApiState) -> Response<ApiBody> {
     let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
-    let groups: Vec<ProxyNode> = proxies
+    let groups: Vec<&ProxyNode> = proxies
         .values()
         .filter(|node| is_proxy_group(node))
-        .cloned()
         .collect();
-    json_response(StatusCode::OK, &serde_json::json!({ "proxies": groups }))
+    json_response(StatusCode::OK, &GroupsResponse { proxies: groups })
 }
 
 fn handle_get_group(state: &ClashApiState, name: &str) -> Response<ApiBody> {
@@ -1150,7 +1398,7 @@ async fn handle_proxy_delay(state: &ClashApiState, name: &str, query: &str) -> R
                     }
                 }
             }
-            json_response(StatusCode::OK, &serde_json::json!({ "delay": delay }))
+            json_response(StatusCode::OK, &DelayResponse { delay })
         }
         Ok(Err(err)) => json_error(
             StatusCode::GATEWAY_TIMEOUT,
@@ -1183,7 +1431,7 @@ async fn handle_dns_query(query: &str) -> Response<ApiBody> {
     let qtype_raw = query_param(query, "type").unwrap_or_else(|| "A".to_owned());
     let qtype = parse_dns_qtype(&qtype_raw);
 
-    let mut answers = Vec::new();
+    let mut answers: Vec<DnsAnswer<'_>> = Vec::new();
     let mut status_code: u16 = 0;
 
     if matches!(qtype, 1 | 28) {
@@ -1197,12 +1445,12 @@ async fn handle_dns_query(query: &str) -> Response<ApiBody> {
                 for addr in addrs {
                     let ip = addr.ip();
                     if (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()) {
-                        answers.push(serde_json::json!({
-                            "name": name,
-                            "type": qtype,
-                            "TTL": 60,
-                            "data": ip.to_string(),
-                        }));
+                        answers.push(DnsAnswer {
+                            name: &name,
+                            kind: qtype,
+                            ttl: 60,
+                            data: DisplayStr(ip),
+                        });
                     }
                 }
             }
@@ -1214,15 +1462,15 @@ async fn handle_dns_query(query: &str) -> Response<ApiBody> {
 
     json_response(
         StatusCode::OK,
-        &serde_json::json!({
-            "Status": status_code,
-            "Question": [{
-                "Name": name,
-                "Qtype": qtype,
-                "Qclass": 1,
+        &DnsQueryResponse {
+            status: status_code,
+            question: [DnsQuestion {
+                name: &name,
+                qtype,
+                qclass: 1,
             }],
-            "Answer": answers,
-        }),
+            answer: answers.as_slice(),
+        },
     )
 }
 
@@ -1247,13 +1495,14 @@ fn cached_resident_memory_bytes() -> u64 {
     bytes
 }
 
-fn handle_memory(req: Request<Incoming>) -> Response<ApiBody> {
+fn handle_memory(req: Request<Incoming>, ctx: &RequestContext) -> Response<ApiBody> {
     if is_websocket_upgrade(&req) {
-        return upgrade_websocket(req, move |mut ws| async move {
+        return upgrade_websocket(req, ctx, move |mut ws, mut shutdown| async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
                     biased;
+                    _ = wait_for_shutdown(&mut shutdown) => break,
                     incoming = ws.next() => {
                         match incoming {
                             None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
@@ -1266,12 +1515,13 @@ fn handle_memory(req: Request<Incoming>) -> Response<ApiBody> {
                         }
                     }
                     _ = ticker.tick() => {
-                        let line = serde_json::json!({
-                            "inuse": cached_resident_memory_bytes(),
-                            "oslimit": 0,
-                        })
-                        .to_string();
-                        if ws.send(Message::Text(line.into())).await.is_err() {
+                        let payload = MemoryResponse {
+                            inuse: cached_resident_memory_bytes(),
+                            oslimit: 0,
+                        };
+                        if let Ok(line) = serde_json::to_string(&payload)
+                            && ws.send(Message::Text(line.into())).await.is_err()
+                        {
                             break;
                         }
                     }
@@ -1282,45 +1532,45 @@ fn handle_memory(req: Request<Incoming>) -> Response<ApiBody> {
 
     json_response(
         StatusCode::OK,
-        &serde_json::json!({
-            "inuse": cached_resident_memory_bytes(),
-            "oslimit": 0,
-        }),
+        &MemoryResponse {
+            inuse: cached_resident_memory_bytes(),
+            oslimit: 0,
+        },
     )
 }
 
 fn handle_get_connections(state: &ClashApiState) -> Response<ApiBody> {
     let (upload_total, download_total) = state.traffic_totals();
-    let mut entries: Vec<(u64, ConnectionInfo)> = Vec::new();
+    let mut snapshots: Vec<ConnectionSnapshot> = Vec::new();
     for shard in &state.connections {
         let guard = shard.read().unwrap_or_else(|e| e.into_inner());
-        entries.reserve(guard.len());
+        snapshots.reserve(guard.len());
         for (&id, conn) in guard.iter() {
-            entries.push((id, conn.to_connection_info(id)));
+            snapshots.push(conn.snapshot(id));
         }
     }
-    entries.sort_unstable_by_key(|(id, _)| *id);
-    let connections: Vec<ConnectionInfo> = entries.into_iter().map(|(_, info)| info).collect();
+    snapshots.sort_unstable_by_key(|snap| snap.id);
     json_response(
         StatusCode::OK,
-        &serde_json::json!({
-            "downloadTotal": download_total,
-            "uploadTotal": upload_total,
-            "connections": connections,
-        }),
+        &ConnectionsResponse {
+            download_total,
+            upload_total,
+            connections: snapshots.as_slice(),
+        },
     )
 }
 
-fn handle_traffic(req: Request<Incoming>, state: &Arc<ClashApiState>) -> Response<ApiBody> {
+fn handle_traffic(req: Request<Incoming>, ctx: &RequestContext) -> Response<ApiBody> {
     if is_websocket_upgrade(&req) {
-        return upgrade_websocket(req, {
-            let state = state.clone();
-            move |mut ws| async move {
+        return upgrade_websocket(req, ctx, {
+            let state = ctx.state.clone();
+            move |mut ws, mut shutdown| async move {
                 let mut prev = state.traffic_totals();
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     tokio::select! {
                         biased;
+                        _ = wait_for_shutdown(&mut shutdown) => break,
                         incoming = ws.next() => {
                             match incoming {
                                 None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
@@ -1337,8 +1587,9 @@ fn handle_traffic(req: Request<Incoming>, state: &Arc<ClashApiState>) -> Respons
                             let up = cur.0.saturating_sub(prev.0);
                             let down = cur.1.saturating_sub(prev.1);
                             prev = cur;
-                            let line = serde_json::json!({ "up": up, "down": down }).to_string();
-                            if ws.send(Message::Text(line.into())).await.is_err() {
+                            if let Ok(line) = serde_json::to_string(&TrafficSample { up, down })
+                                && ws.send(Message::Text(line.into())).await.is_err()
+                            {
                                 break;
                             }
                         }
@@ -1349,22 +1600,26 @@ fn handle_traffic(req: Request<Incoming>, state: &Arc<ClashApiState>) -> Respons
     }
 
     let (tx, rx) = mpsc::channel(16);
-    let state = state.clone();
+    let state = ctx.state.clone();
+    let mut shutdown = ctx.shutdown.clone();
     tokio::spawn(async move {
         let mut prev = state.traffic_totals();
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 biased;
+                _ = wait_for_shutdown(&mut shutdown) => break,
                 _ = tx.closed() => break,
                 _ = ticker.tick() => {
                     let cur = state.traffic_totals();
                     let up = cur.0.saturating_sub(prev.0);
                     let down = cur.1.saturating_sub(prev.1);
                     prev = cur;
-                    let line = format!("{}\n", serde_json::json!({ "up": up, "down": down }));
-                    if tx.send(Bytes::from(line)).await.is_err() {
-                        break;
+                    if let Ok(mut line) = serde_json::to_string(&TrafficSample { up, down }) {
+                        line.push('\n');
+                        if tx.send(Bytes::from(line)).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1378,13 +1633,18 @@ fn handle_traffic(req: Request<Incoming>, state: &Arc<ClashApiState>) -> Respons
         .unwrap()
 }
 
-fn spawn_http_log_stream(state: &ClashApiState, min_level: u8) -> mpsc::Receiver<Bytes> {
+fn spawn_http_log_stream(
+    state: &ClashApiState,
+    min_level: u8,
+    mut shutdown: watch::Receiver<bool>,
+) -> mpsc::Receiver<Bytes> {
     let mut rx_logs = state.log_tx.subscribe();
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
+                _ = wait_for_shutdown(&mut shutdown) => break,
                 _ = tx.closed() => break,
                 recv = rx_logs.recv() => {
                     match recv {
@@ -1409,21 +1669,18 @@ fn spawn_http_log_stream(state: &ClashApiState, min_level: u8) -> mpsc::Receiver
     rx
 }
 
-fn handle_logs(
-    req: Request<Incoming>,
-    state: &Arc<ClashApiState>,
-    query: &str,
-) -> Response<ApiBody> {
+fn handle_logs(req: Request<Incoming>, ctx: &RequestContext, query: &str) -> Response<ApiBody> {
     let min_level = query_param(query, "level")
         .map(|l| log_level_rank(&l))
         .unwrap_or(0);
 
     if is_websocket_upgrade(&req) {
-        let mut rx_logs = state.log_tx.subscribe();
-        return upgrade_websocket(req, move |mut ws| async move {
+        let mut rx_logs = ctx.state.log_tx.subscribe();
+        return upgrade_websocket(req, ctx, move |mut ws, mut shutdown| async move {
             loop {
                 tokio::select! {
                     biased;
+                    _ = wait_for_shutdown(&mut shutdown) => break,
                     incoming = ws.next() => {
                         match incoming {
                             None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
@@ -1456,7 +1713,7 @@ fn handle_logs(
         });
     }
 
-    let rx = spawn_http_log_stream(state, min_level);
+    let rx = spawn_http_log_stream(&ctx.state, min_level, ctx.shutdown.clone());
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
@@ -1471,9 +1728,15 @@ fn is_websocket_upgrade<B>(req: &Request<B>) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }
 
-fn upgrade_websocket<F, Fut>(req: Request<Incoming>, handler: F) -> Response<ApiBody>
+fn upgrade_websocket<F, Fut>(
+    req: Request<Incoming>,
+    ctx: &RequestContext,
+    handler: F,
+) -> Response<ApiBody>
 where
-    F: FnOnce(WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) -> Fut + Send + 'static,
+    F: FnOnce(WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>, watch::Receiver<bool>) -> Fut
+        + Send
+        + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let Some(key) = req
@@ -1485,12 +1748,26 @@ where
         return json_error(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key");
     };
 
+    let Ok(ws_permit) = ctx.slots.clone().try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active connections",
+        );
+    };
+
     let accept = websocket_accept_key(&key);
+    let mut shutdown = ctx.shutdown.clone();
     tokio::spawn(async move {
-        if let Ok(upgraded) = hyper::upgrade::on(req).await {
+        let _ws_permit = ws_permit;
+        let upgraded = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => return,
+            res = hyper::upgrade::on(req) => res,
+        };
+        if let Ok(upgraded) = upgraded {
             let ws =
                 WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
-            handler(ws).await;
+            handler(ws, shutdown).await;
         }
     });
 
@@ -1578,7 +1855,7 @@ fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response<ApiBod
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response<ApiBody> {
-    json_response(status, &serde_json::json!({ "message": message }))
+    json_response(status, &ErrorResponse { message })
 }
 
 fn empty_response(status: StatusCode) -> Response<ApiBody> {
@@ -1657,6 +1934,54 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = tokio::spawn(serve_listener(listener, config, state, stop_rx));
         (addr, stop_tx, handle)
+    }
+
+    async fn read_http_response_no_eof(stream: &mut TcpStream) -> (u16, String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+                .await
+                .expect("timed out reading HTTP response headers")
+                .unwrap();
+            assert!(n > 0, "unexpected EOF before HTTP response headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end - 4]).into_owned();
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let content_length = head
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+                .await
+                .expect("timed out reading HTTP response body")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body_end = header_end + content_length.min(buf.len() - header_end);
+        let body = String::from_utf8_lossy(&buf[header_end..body_end]).into_owned();
+        (status, head, body)
     }
 
     async fn send_raw_http(addr: SocketAddr, raw: &str) -> (u16, String, String) {
@@ -2053,7 +2378,8 @@ mod tests {
         assert_eq!(state.log_tx.receiver_count(), 0);
 
         // 1. HTTP /logs stream drops broadcast receiver immediately when response body drops.
-        let rx = spawn_http_log_stream(&state, 0);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let rx = spawn_http_log_stream(&state, 0, shutdown_rx);
         assert_eq!(state.log_tx.receiver_count(), 1);
         drop(rx);
         for _ in 0..50 {
@@ -2273,5 +2599,352 @@ mod tests {
             "[::1]:9090".parse().unwrap(),
             ""
         ));
+    }
+
+    #[test]
+    fn cache_padded_shards_and_conn_id_alignment() {
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicU64>>(), 128);
+        assert!(std::mem::size_of::<CachePadded<AtomicU64>>() >= 128);
+        assert_eq!(std::mem::align_of::<ConnShard>(), 128);
+        assert_eq!(std::mem::size_of::<ConnShard>() % 128, 0);
+
+        let state = ClashApiState::new(None);
+        let shard0 = (&state.connections[0] as *const ConnShard) as usize;
+        let shard1 = (&state.connections[1] as *const ConnShard) as usize;
+        let conn_id = (&state.next_conn_id as *const CachePadded<AtomicU64>) as usize;
+        assert!(shard1 - shard0 >= 128);
+        assert_eq!((shard1 - shard0) % 128, 0);
+        assert!(conn_id.abs_diff(shard0) >= 128);
+    }
+
+    #[tokio::test]
+    async fn direct_serialization_matches_clash_json_schema() {
+        let state = Arc::new(ClashApiState::new(None));
+        let mut node = ProxyNode::outbound("vless-hk", "VLESS", true);
+        node.history.push(DelayHistory {
+            time: "1700000000".to_owned(),
+            delay: 42,
+        });
+        state.register_proxy(node);
+        state.register_proxy(ProxyNode::selector(
+            "PROXY",
+            vec!["vless-hk".to_owned(), "DIRECT".to_owned()],
+            "vless-hk",
+        ));
+        let expected_rules = vec![
+            ClashRule {
+                kind: "DOMAIN-SUFFIX".to_owned(),
+                payload: "example.com".to_owned(),
+                proxy: "PROXY".to_owned(),
+            },
+            ClashRule {
+                kind: "MATCH".to_owned(),
+                payload: String::new(),
+                proxy: "DIRECT".to_owned(),
+            },
+        ];
+        state.set_rules(expected_rules.clone());
+
+        // Track >10 connections across shards (both Raw with/without dest_ip and Owned)
+        // to verify numeric ID ordering and exact schema equivalence.
+        let source: SocketAddr = "198.51.100.7:41000".parse().unwrap();
+        let dest_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let mut handles = Vec::new();
+        for i in 0..11u16 {
+            let h = state.track_connection_handle(
+                "tcp",
+                "vless-in",
+                source,
+                if i % 2 == 0 { Some(dest_ip) } else { None },
+                443 + i,
+                format!("host-{i}.example.com"),
+                vec![Arc::from("PROXY"), Arc::from("vless-hk")],
+                "DOMAIN-SUFFIX",
+                "example.com",
+            );
+            h.record_traffic(10 * (i as u64 + 1), 20 * (i as u64 + 1));
+            handles.push(h);
+        }
+        let (owned_id, _owned_cancel) = state.track_connection(
+            ConnectionMetadata {
+                network: "udp".to_owned(),
+                kind: "Socks5".to_owned(),
+                source_ip: "127.0.0.1".to_owned(),
+                destination_ip: "1.1.1.1".to_owned(),
+                source_port: "53000".to_owned(),
+                destination_port: "53".to_owned(),
+                host: "dns.example".to_owned(),
+                dns_mode: "normal".to_owned(),
+            },
+            vec!["DIRECT".to_owned()],
+            "MATCH",
+            "",
+        );
+
+        let (addr, stop_tx, server) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+
+        // GET /proxies
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let proxies_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(proxies_json.as_object().unwrap().len(), 1);
+        let decoded_proxies: BTreeMap<String, ProxyNode> =
+            serde_json::from_value(proxies_json["proxies"].clone()).unwrap();
+        assert_eq!(decoded_proxies, *state.proxies.read().unwrap());
+
+        // GET /rules
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /rules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let rules_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rules_json.as_object().unwrap().len(), 1);
+        let decoded_rules: Vec<ClashRule> =
+            serde_json::from_value(rules_json["rules"].clone()).unwrap();
+        assert_eq!(decoded_rules, expected_rules);
+
+        // GET /connections
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /connections HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let conns_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let top = conns_json.as_object().unwrap();
+        assert_eq!(top.len(), 3);
+        let (expected_up, expected_down) = state.traffic_totals();
+        assert_eq!(top["uploadTotal"].as_u64(), Some(expected_up));
+        assert_eq!(top["downloadTotal"].as_u64(), Some(expected_down));
+
+        let decoded_conns: Vec<ConnectionInfo> =
+            serde_json::from_value(conns_json["connections"].clone()).unwrap();
+        assert_eq!(decoded_conns.len(), 12);
+        let ids: Vec<u64> = decoded_conns
+            .iter()
+            .map(|c| c.id.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(ids, (1..=12).collect::<Vec<u64>>());
+        assert_eq!(decoded_conns[0].metadata.source_ip, "198.51.100.7");
+        assert_eq!(decoded_conns[0].metadata.destination_ip, "93.184.216.34");
+        assert_eq!(decoded_conns[0].metadata.source_port, "41000");
+        assert_eq!(decoded_conns[0].metadata.destination_port, "443");
+        assert_eq!(decoded_conns[0].metadata.dns_mode, "normal");
+        assert_eq!(decoded_conns[0].upload, 10);
+        assert_eq!(decoded_conns[0].download, 20);
+        assert_eq!(decoded_conns[1].metadata.destination_ip, "");
+        assert_eq!(decoded_conns[11].id, owned_id);
+        assert_eq!(decoded_conns[11].metadata.network, "udp");
+        assert_eq!(decoded_conns[11].metadata.kind, "Socks5");
+        assert_eq!(decoded_conns[11].metadata.destination_ip, "1.1.1.1");
+
+        // GET /providers/proxies -> exact {"providers":{}}
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /providers/proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"providers":{}}"#);
+
+        drop(handles);
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_enforces_connection_semaphore_and_returns_503() {
+        let state = Arc::new(ClashApiState::new(None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        // Limit to 2 permits total:
+        // - WS #1 holds 1 permit after its HTTP upgrade task finishes.
+        // - WS #2's HTTP task takes the last remaining permit, so upgrade_websocket
+        //   fails try_acquire_owned() and returns 503 Service Unavailable.
+        let server = tokio::spawn(serve_listener_with_limit(
+            listener,
+            ClashApiConfig::default(),
+            state.clone(),
+            stop_rx,
+            2,
+        ));
+
+        let ws_req = b"GET /logs HTTP/1.1\r\n\
+                       Host: localhost\r\n\
+                       Upgrade: websocket\r\n\
+                       Connection: Upgrade\r\n\
+                       Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                       Sec-WebSocket-Version: 13\r\n\r\n";
+
+        let mut client1 = TcpStream::connect(addr).await.unwrap();
+        client1.write_all(ws_req).await.unwrap();
+        let (status1, _, _) = read_http_response_no_eof(&mut client1).await;
+        assert_eq!(status1, 101);
+
+        // Push a log entry and read the resulting WS frame to guarantee hyper's
+        // UpgradeableConnection has finished and released the HTTP handshake permit.
+        state.push_log("info", "handshake-complete");
+        let mut frame_buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), client1.read(&mut frame_buf))
+            .await
+            .expect("timed out waiting for WS frame")
+            .unwrap();
+        assert!(n > 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(state.log_tx.receiver_count(), 1);
+
+        // Second WS upgrade must be rejected with 503 Service Unavailable.
+        let mut client2 = TcpStream::connect(addr).await.unwrap();
+        client2.write_all(ws_req).await.unwrap();
+        let (status2, _, body2) = read_http_response_no_eof(&mut client2).await;
+        assert_eq!(status2, 503);
+        let err_json: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        assert!(err_json["message"].is_string());
+        assert_eq!(state.log_tx.receiver_count(), 1);
+        drop(client2);
+
+        // Closing WS #1 releases its OwnedSemaphorePermit so a new WS upgrade succeeds.
+        drop(client1);
+        for _ in 0..50 {
+            if state.log_tx.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.log_tx.receiver_count(), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut client3 = TcpStream::connect(addr).await.unwrap();
+        client3.write_all(ws_req).await.unwrap();
+        let (status3, _, _) = read_http_response_no_eof(&mut client3).await;
+        assert_eq!(status3, 101);
+        assert_eq!(state.log_tx.receiver_count(), 1);
+        drop(client3);
+
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_websocket_and_http_streaming_tasks() {
+        let state = Arc::new(ClashApiState::new(None));
+
+        // 1. Pre-signaled shutdown immediately terminates HTTP log stream task.
+        let (_done_tx, done_rx) = watch::channel(true);
+        let _pre_rx = spawn_http_log_stream(&state, 0, done_rx);
+        for _ in 0..50 {
+            if state.log_tx.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            state.log_tx.receiver_count(),
+            0,
+            "pre-signaled shutdown must exit HTTP log stream immediately"
+        );
+
+        // 2. Active WS (/logs, /memory, /traffic) and HTTP streaming (/logs, /traffic)
+        //    connections all exit cleanly when shutdown fires without clients disconnecting.
+        let (addr, stop_tx, server) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+
+        let mut ws_logs = TcpStream::connect(addr).await.unwrap();
+        ws_logs
+            .write_all(
+                b"GET /logs HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_http_response_no_eof(&mut ws_logs).await.0, 101);
+
+        let mut ws_memory = TcpStream::connect(addr).await.unwrap();
+        ws_memory
+            .write_all(
+                b"GET /memory HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_http_response_no_eof(&mut ws_memory).await.0, 101);
+
+        let mut ws_traffic = TcpStream::connect(addr).await.unwrap();
+        ws_traffic
+            .write_all(
+                b"GET /traffic HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_http_response_no_eof(&mut ws_traffic).await.0, 101);
+
+        let mut http_logs = TcpStream::connect(addr).await.unwrap();
+        http_logs
+            .write_all(b"GET /logs HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_http_response_no_eof(&mut http_logs).await.0, 200);
+
+        let mut http_traffic = TcpStream::connect(addr).await.unwrap();
+        http_traffic
+            .write_all(b"GET /traffic HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_http_response_no_eof(&mut http_traffic).await.0, 200);
+
+        assert_eq!(state.log_tx.receiver_count(), 2);
+
+        // Trigger server shutdown while all 5 clients remain connected.
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
+
+        for _ in 0..100 {
+            if state.log_tx.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.log_tx.receiver_count(),
+            0,
+            "all WS and HTTP /logs tasks must exit on shutdown"
+        );
+
+        // Drain each remaining socket until EOF to prove WS /memory, WS /traffic,
+        // and HTTP /traffic tasks all terminated and closed their streams.
+        for stream in [
+            &mut ws_logs,
+            &mut ws_memory,
+            &mut ws_traffic,
+            &mut http_logs,
+            &mut http_traffic,
+        ] {
+            let mut sink = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut sink))
+                .await
+                .expect("streaming/WS connection did not close on shutdown")
+                .unwrap();
+        }
     }
 }

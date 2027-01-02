@@ -9,21 +9,45 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
-/// Per-(inbound, transport) lock-free connection counters on a dedicated cache line.
 #[repr(align(128))]
 #[derive(Default)]
-pub struct InboundCounters {
+struct InboundShard {
     active: AtomicI64,
     total: AtomicU64,
 }
 
+/// Per-(inbound, transport) lock-free connection counters sharded across
+/// cache-line-aligned stripes so concurrent accept/close workers never contend.
+pub struct InboundCounters {
+    shards: Box<[InboundShard; BYTE_SHARDS]>,
+}
+
+impl Default for InboundCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InboundCounters {
+    pub fn new() -> Self {
+        Self {
+            shards: Box::new(std::array::from_fn(|_| InboundShard::default())),
+        }
+    }
+
     pub fn active(&self) -> i64 {
-        self.active.load(Ordering::Relaxed)
+        self.shards
+            .iter()
+            .map(|shard| shard.active.load(Ordering::Relaxed))
+            .fold(0_i64, i64::wrapping_add)
+            .max(0)
     }
 
     pub fn total(&self) -> u64 {
-        self.total.load(Ordering::Relaxed)
+        self.shards
+            .iter()
+            .map(|shard| shard.total.load(Ordering::Relaxed))
+            .fold(0_u64, u64::wrapping_add)
     }
 }
 
@@ -37,8 +61,11 @@ pub struct ActiveConnGuard {
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.inbound.active.fetch_sub(1, Ordering::Relaxed);
-        self.registry.active_shards[self.shard as usize]
+        let shard = self.shard as usize;
+        self.inbound.shards[shard]
+            .active
+            .fetch_sub(1, Ordering::Relaxed);
+        self.registry.active_shards[shard]
             .0
             .fetch_sub(1, Ordering::Relaxed);
         if self.registry.draining.0.load(Ordering::Relaxed) != 0 {
@@ -167,9 +194,10 @@ impl MetricsRegistry {
     /// Records a newly accepted connection and returns an RAII guard that decrements
     /// active counts when dropped.
     pub fn track_connection(self: &Arc<Self>, counters: &Arc<InboundCounters>) -> ActiveConnGuard {
-        counters.active.fetch_add(1, Ordering::Relaxed);
-        counters.total.fetch_add(1, Ordering::Relaxed);
         let shard = current_shard() & (BYTE_SHARDS - 1);
+        let inbound_shard = &counters.shards[shard];
+        inbound_shard.active.fetch_add(1, Ordering::Relaxed);
+        inbound_shard.total.fetch_add(1, Ordering::Relaxed);
         self.active_shards[shard].0.fetch_add(1, Ordering::Relaxed);
         ActiveConnGuard {
             inbound: counters.clone(),
@@ -739,5 +767,55 @@ mod tests {
         assert_eq!(reg.total_active_connections(), 0);
         // Repeated drain returns immediately once drained.
         assert!(reg.drain(Duration::from_millis(100)).await);
+    }
+
+    #[test]
+    fn sharded_inbound_counters_sum_accurately_across_threads_and_cross_thread_drops() {
+        assert_eq!(std::mem::align_of::<InboundShard>(), 128);
+        let reg = Arc::new(MetricsRegistry::new());
+        let counters = reg.inbound_counters("vless-in", "reality");
+
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 64;
+        let (tx, rx) = std::sync::mpsc::channel::<ActiveConnGuard>();
+
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let reg = Arc::clone(&reg);
+                let counters = Arc::clone(&counters);
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    for i in 0..PER_THREAD {
+                        let guard = reg.track_connection(&counters);
+                        if i % 2 == 0 {
+                            // Drop on a different thread to exercise cross-thread shard tracking.
+                            tx.send(guard).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        drop(tx);
+
+        let transferred: Vec<ActiveConnGuard> = rx.into_iter().collect();
+        let expected_total = (THREADS * PER_THREAD) as u64;
+        let expected_active = (THREADS * (PER_THREAD / 2)) as i64;
+        assert_eq!(transferred.len() as i64, expected_active);
+        assert_eq!(counters.total(), expected_total);
+        assert_eq!(counters.active(), expected_active);
+        assert_eq!(reg.total_active_connections(), expected_active);
+
+        let rendered = reg.render();
+        assert!(rendered.contains(&format!(
+            "xrust_active_connections{{inbound=\"vless-in\",transport=\"reality\"}} {expected_active}\n"
+        )));
+        assert!(rendered.contains(&format!(
+            "xrust_connections_total{{inbound=\"vless-in\",transport=\"reality\"}} {expected_total}\n"
+        )));
+
+        drop(transferred);
+        assert_eq!(counters.active(), 0);
+        assert_eq!(counters.total(), expected_total);
+        assert_eq!(reg.total_active_connections(), 0);
     }
 }
