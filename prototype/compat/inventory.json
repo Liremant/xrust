@@ -829,11 +829,11 @@
         "src/masque.rs"
       ],
       "rust_tests": [
-        "masque::tests::varint_roundtrip",
-        "masque::tests::h3_datagram_roundtrip",
-        "masque::tests::capsule_roundtrip_all_types",
-        "masque::tests::uri_templates_roundtrip",
-        "masque::tests::masque_connect_udp_and_connect_ip_loopback"
+        "varint_roundtrip",
+        "h3_datagram_roundtrip",
+        "capsule_roundtrip_all_types",
+        "uri_templates_roundtrip",
+        "masque_connect_udp_and_connect_ip_loopback"
       ],
       "go_tests": [],
       "fixtures": []

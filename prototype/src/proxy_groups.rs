@@ -432,7 +432,19 @@ impl ProxyGroupManager {
             for state in &self.groups {
                 if state.config.use_providers.iter().any(|p| p == provider) {
                     let rebuilt = Self::build_candidates(&state.config, &pnodes);
-                    *state.candidates.write().expect("candidates lock poisoned") = rebuilt;
+                    let mut candidates_guard =
+                        state.candidates.write().expect("candidates lock poisoned");
+                    if state.config.kind == ProxyGroupType::Select {
+                        let mut sel = state.selected.write().expect("selected lock poisoned");
+                        let next = sel
+                            .as_ref()
+                            .and_then(|s| {
+                                rebuilt.iter().find(|c| c.as_ref() == s.as_ref()).cloned()
+                            })
+                            .or_else(|| rebuilt.first().cloned());
+                        *sel = next;
+                    }
+                    *candidates_guard = rebuilt;
                 }
             }
         }
@@ -455,7 +467,10 @@ impl ProxyGroupManager {
             );
         }
 
-        let candidates = self.candidates_arc(state);
+        // Hold `candidates.read()` across the `selected.write()` update (matching
+        // `update_provider_nodes`'s `candidates -> selected` lock order) so a concurrent
+        // provider refresh cannot invalidate `chosen` before it is stored.
+        let candidates = state.candidates.read().expect("candidates lock poisoned");
         let chosen = candidates
             .iter()
             .find(|c| c.as_ref() == proxy)
@@ -563,23 +578,11 @@ impl ProxyGroupManager {
 
     fn pick_member(&self, state: &GroupState) -> Option<Arc<str>> {
         match state.config.kind {
-            ProxyGroupType::Select => {
-                let candidates = self.candidates_arc(state);
-                if candidates.is_empty() {
-                    return None;
-                }
-                let sel = state
-                    .selected
-                    .read()
-                    .expect("selected lock poisoned")
-                    .clone();
-                match sel {
-                    Some(ref s) if candidates.iter().any(|c| c.as_ref() == s.as_ref()) => {
-                        Some(Arc::clone(s))
-                    }
-                    _ => candidates.first().cloned(),
-                }
-            }
+            ProxyGroupType::Select => state
+                .selected
+                .read()
+                .expect("selected lock poisoned")
+                .clone(),
             ProxyGroupType::UrlTest => self.pick_url_test(state),
             ProxyGroupType::Fallback => self.pick_fallback(state),
             ProxyGroupType::LoadBalance => self.pick_load_balance(state),
@@ -1123,5 +1126,52 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
         let mgr = ProxyGroupManager::new(groups, vec![]);
         assert_eq!(mgr.resolve_arc("G0").as_deref(), Some("leaf"));
         assert_eq!(mgr.resolve_arc("C1"), None);
+    }
+
+    #[test]
+    fn select_group_revalidates_selected_on_provider_update() {
+        let mut group = make_group("PROV_ONLY", ProxyGroupType::Select, &[], 0);
+        group.use_providers = vec!["sub".to_owned()];
+
+        let provider = ProxyProviderConfig {
+            name: "sub".to_owned(),
+            kind: ProxyProviderKind::Http,
+            url: Some("https://example.com/sub".to_owned()),
+            path: None,
+            interval_secs: 3600,
+        };
+
+        let mgr = ProxyGroupManager::new(vec![group], vec![provider]);
+        // Initially empty -> None.
+        assert_eq!(mgr.resolve_arc("PROV_ONLY"), None);
+
+        // First provider load initializes selected to the first candidate.
+        let nodes1 = parse_subscription(
+            "vless://u@h1.example.com:443#Sub1\nvless://u@h2.example.com:443#Sub2",
+        )
+        .unwrap();
+        mgr.update_provider_nodes("sub", nodes1).unwrap();
+        assert_eq!(mgr.resolve_arc("PROV_ONLY").as_deref(), Some("Sub1"));
+
+        // Switch to Sub2, then refresh keeping Sub2 -> selection preserved.
+        mgr.select("PROV_ONLY", "Sub2").unwrap();
+        let nodes2 = parse_subscription(
+            "vless://u@h2.example.com:443#Sub2\nvless://u@h3.example.com:443#Sub3",
+        )
+        .unwrap();
+        mgr.update_provider_nodes("sub", nodes2).unwrap();
+        assert_eq!(mgr.resolve_arc("PROV_ONLY").as_deref(), Some("Sub2"));
+
+        // Refresh removing Sub2 -> falls back to new first candidate (Sub3).
+        let nodes3 = parse_subscription(
+            "vless://u@h3.example.com:443#Sub3\nvless://u@h4.example.com:443#Sub4",
+        )
+        .unwrap();
+        mgr.update_provider_nodes("sub", nodes3).unwrap();
+        assert_eq!(mgr.resolve_arc("PROV_ONLY").as_deref(), Some("Sub3"));
+
+        // Refresh clearing all candidates -> resets selected to None.
+        mgr.update_provider_nodes("sub", Vec::new()).unwrap();
+        assert_eq!(mgr.resolve_arc("PROV_ONLY"), None);
     }
 }

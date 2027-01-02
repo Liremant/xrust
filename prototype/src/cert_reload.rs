@@ -1,4 +1,7 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::SystemTime;
 
@@ -10,28 +13,48 @@ type FileStamp = (Option<SystemTime>, Option<u64>);
 
 type ConfigBuilder = Arc<dyn Fn() -> Result<Arc<ServerConfig>> + Send + Sync>;
 
+static NEXT_ACCEPTOR_ID: AtomicU64 = AtomicU64::new(1);
+
+const TLS_CFG_CACHE_LIMIT: usize = 16;
+
+thread_local! {
+    static TLS_CFG_CACHE: RefCell<Vec<(u64, u64, Arc<ServerConfig>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
 struct FileReloader {
     paths: Vec<PathBuf>,
     builder: ConfigBuilder,
     last_mtimes: Mutex<Vec<FileStamp>>,
 }
 
+struct ReloadableState {
+    id: u64,
+    generation: AtomicU64,
+    current: RwLock<Arc<ServerConfig>>,
+    reloader: FileReloader,
+    reload_lock: Mutex<()>,
+}
+
+enum AcceptorState {
+    Static(Arc<ServerConfig>),
+    Reloadable(Box<ReloadableState>),
+}
+
 /// Shared, hot-reloadable TLS server configuration holder.
 ///
 /// Existing TLS connections keep using the `Arc<ServerConfig>` they started with,
 /// while new handshakes call [`ReloadableTlsAcceptor::current`] to immediately pick
-/// up rotated certificates.
+/// up rotated certificates without cross-core `RwLock` contention.
 pub struct ReloadableTlsAcceptor {
-    current: RwLock<Arc<ServerConfig>>,
-    reloader: Option<FileReloader>,
+    state: AcceptorState,
 }
 
 impl ReloadableTlsAcceptor {
     /// Wraps a fixed `ServerConfig` (e.g. inline PEM or `oneTimeLoading: true`).
     pub fn static_config(config: Arc<ServerConfig>) -> Self {
         Self {
-            current: RwLock::new(config),
-            reloader: None,
+            state: AcceptorState::Static(config),
         }
     }
 
@@ -51,12 +74,17 @@ impl ReloadableTlsAcceptor {
         let initial_mtimes = paths.iter().map(|p| file_mtime(p)).collect();
         let initial_config = builder().context("load initial TLS certificate")?;
         Ok(Self {
-            current: RwLock::new(initial_config),
-            reloader: Some(FileReloader {
-                paths,
-                builder: Arc::new(builder),
-                last_mtimes: Mutex::new(initial_mtimes),
-            }),
+            state: AcceptorState::Reloadable(Box::new(ReloadableState {
+                id: NEXT_ACCEPTOR_ID.fetch_add(1, Ordering::Relaxed),
+                generation: AtomicU64::new(0),
+                current: RwLock::new(initial_config),
+                reloader: FileReloader {
+                    paths,
+                    builder: Arc::new(builder),
+                    last_mtimes: Mutex::new(initial_mtimes),
+                },
+                reload_lock: Mutex::new(()),
+            })),
         })
     }
 
@@ -74,21 +102,61 @@ impl ReloadableTlsAcceptor {
         let initial_mtimes = paths.iter().map(|p| file_mtime(p)).collect();
         let initial_config = builder().unwrap_or(fallback_config);
         Self {
-            current: RwLock::new(initial_config),
-            reloader: Some(FileReloader {
-                paths,
-                builder: Arc::new(builder),
-                last_mtimes: Mutex::new(initial_mtimes),
-            }),
+            state: AcceptorState::Reloadable(Box::new(ReloadableState {
+                id: NEXT_ACCEPTOR_ID.fetch_add(1, Ordering::Relaxed),
+                generation: AtomicU64::new(0),
+                current: RwLock::new(initial_config),
+                reloader: FileReloader {
+                    paths,
+                    builder: Arc::new(builder),
+                    last_mtimes: Mutex::new(initial_mtimes),
+                },
+                reload_lock: Mutex::new(()),
+            })),
         }
     }
 
     /// Returns the currently active `ServerConfig` for a new TLS handshake.
     pub fn current(&self) -> Arc<ServerConfig> {
-        self.current
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        match &self.state {
+            AcceptorState::Static(cfg) => Arc::clone(cfg),
+            AcceptorState::Reloadable(state) => {
+                let generation = state.generation.load(Ordering::Acquire);
+                let cached = TLS_CFG_CACHE
+                    .try_with(|cache| {
+                        cache
+                            .borrow()
+                            .iter()
+                            .find(|(id, cached_gen, _)| {
+                                *id == state.id && *cached_gen == generation
+                            })
+                            .map(|(_, _, cfg)| Arc::clone(cfg))
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(cfg) = cached {
+                    return cfg;
+                }
+                let cfg = state
+                    .current
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let _ = TLS_CFG_CACHE.try_with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if let Some(entry) = cache.iter_mut().find(|(id, _, _)| *id == state.id) {
+                        entry.1 = generation;
+                        entry.2 = Arc::clone(&cfg);
+                    } else {
+                        if cache.len() >= TLS_CFG_CACHE_LIMIT {
+                            cache.remove(0);
+                        }
+                        cache.push((state.id, generation, Arc::clone(&cfg)));
+                    }
+                });
+                cfg
+            }
+        }
     }
 
     /// Immediately reloads the certificate and key from disk.
@@ -96,14 +164,24 @@ impl ReloadableTlsAcceptor {
     /// If loading or parsing fails (for example, a half-written file during cert copy),
     /// logs a warning, keeps serving the last known good `ServerConfig`, and returns `Err`.
     pub fn reload_now(&self) -> Result<()> {
-        let Some(reloader) = &self.reloader else {
+        let AcceptorState::Reloadable(state) = &self.state else {
             return Ok(());
         };
-        let mtimes: Vec<FileStamp> = reloader.paths.iter().map(|p| file_mtime(p)).collect();
-        match (reloader.builder)() {
+        let mtimes: Vec<FileStamp> = state.reloader.paths.iter().map(|p| file_mtime(p)).collect();
+        self.reload_with_mtimes(mtimes)
+    }
+
+    fn reload_with_mtimes(&self, mtimes: Vec<FileStamp>) -> Result<()> {
+        let AcceptorState::Reloadable(state) = &self.state else {
+            return Ok(());
+        };
+        let _guard = state.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match (state.reloader.builder)() {
             Ok(next) => {
-                *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
-                *reloader
+                *state.current.write().unwrap_or_else(|e| e.into_inner()) = next;
+                state.generation.fetch_add(1, Ordering::Release);
+                *state
+                    .reloader
                     .last_mtimes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = mtimes;
@@ -112,11 +190,13 @@ impl ReloadableTlsAcceptor {
             Err(error) => {
                 // Remember the files that failed, so the periodic check does not
                 // repeat the warning until they change again.
-                *reloader
+                *state
+                    .reloader
                     .last_mtimes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = mtimes;
-                let display_path = reloader
+                let display_path = state
+                    .reloader
                     .paths
                     .first()
                     .map(|p| p.display().to_string())
@@ -133,21 +213,24 @@ impl ReloadableTlsAcceptor {
     }
 
     /// Checks whether any tracked certificate/key file mtime has changed since the last load.
-    /// If changed, triggers [`Self::reload_now`] and returns `true` if the reload succeeded.
+    /// If changed, triggers reload and returns `true` if the reload succeeded.
     pub fn check_mtime_and_reload(&self) -> bool {
-        let Some(reloader) = &self.reloader else {
+        let AcceptorState::Reloadable(state) = &self.state else {
             return false;
         };
-        let current_mtimes: Vec<FileStamp> = reloader.paths.iter().map(|p| file_mtime(p)).collect();
-        let prev = reloader
-            .last_mtimes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if current_mtimes == prev {
-            return false;
+        let current_mtimes: Vec<FileStamp> =
+            state.reloader.paths.iter().map(|p| file_mtime(p)).collect();
+        {
+            let prev = state
+                .reloader
+                .last_mtimes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *prev == current_mtimes {
+                return false;
+            }
         }
-        self.reload_now().is_ok()
+        self.reload_with_mtimes(current_mtimes).is_ok()
     }
 }
 
@@ -171,7 +254,7 @@ impl CertReloader {
     }
 
     pub fn register(&self, acceptor: &Arc<ReloadableTlsAcceptor>) {
-        if acceptor.reloader.is_some() {
+        if matches!(acceptor.state, AcceptorState::Reloadable(_)) {
             self.targets
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -182,9 +265,19 @@ impl CertReloader {
     /// Forces a reload of all registered file-backed TLS acceptors.
     /// Returns the number of acceptors successfully reloaded.
     pub fn reload_all(&self) -> usize {
+        self.reload_all_except(&HashSet::new())
+    }
+
+    /// Forces a reload of all registered file-backed TLS acceptors except those
+    /// whose `Arc::as_ptr` address appears in `skip_ptrs`.
+    /// Returns the number of acceptors successfully reloaded.
+    pub fn reload_all_except(&self, skip_ptrs: &HashSet<usize>) -> usize {
         let live = self.live_targets();
         let mut reloaded = 0;
         for target in live {
+            if skip_ptrs.contains(&(Arc::as_ptr(&target) as usize)) {
+                continue;
+            }
             if target.reload_now().is_ok() {
                 reloaded += 1;
             }
@@ -309,14 +402,10 @@ mod tests {
         // A broken file is reported once; the next tick finds nothing new.
         std::fs::write(&cert_path, b"broken").unwrap();
         assert!(!acceptor.check_mtime_and_reload());
-        let stamp = acceptor
-            .reloader
-            .as_ref()
-            .unwrap()
-            .last_mtimes
-            .lock()
-            .unwrap()
-            .clone();
+        let stamp = match &acceptor.state {
+            AcceptorState::Reloadable(state) => state.reloader.last_mtimes.lock().unwrap().clone(),
+            AcceptorState::Static(_) => panic!("expected reloadable acceptor"),
+        };
         assert_eq!(stamp[0].1, Some(6));
         assert!(!acceptor.check_mtime_and_reload());
         // The same mtime with another size still counts as a change.
@@ -447,6 +536,61 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_all_except_skips_specified_acceptors() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("xrust-cert-skip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert_path, key_path) = (dir.join("s.crt"), dir.join("s.key"));
+        let (cert_pem, key_pem, _) = make_self_signed("skip.example.test");
+        std::fs::write(&cert_path, &cert_pem).unwrap();
+        std::fs::write(&key_path, &key_pem).unwrap();
+
+        let count_a = Arc::new(AtomicUsize::new(0));
+        let count_b = Arc::new(AtomicUsize::new(0));
+
+        let (cp1, kp1, ca) = (cert_path.clone(), key_path.clone(), Arc::clone(&count_a));
+        let acceptor_a = Arc::new(
+            ReloadableTlsAcceptor::from_files(cert_path.clone(), key_path.clone(), move || {
+                ca.fetch_add(1, Ordering::Relaxed);
+                build_server_config(&cp1, &kp1)
+            })
+            .unwrap(),
+        );
+
+        let (cp2, kp2, cb) = (cert_path.clone(), key_path.clone(), Arc::clone(&count_b));
+        let acceptor_b = Arc::new(
+            ReloadableTlsAcceptor::from_files(cert_path, key_path, move || {
+                cb.fetch_add(1, Ordering::Relaxed);
+                build_server_config(&cp2, &kp2)
+            })
+            .unwrap(),
+        );
+
+        let reloader = CertReloader::new();
+        reloader.register(&acceptor_a);
+        reloader.register(&acceptor_b);
+
+        // Warm per-thread cache on both acceptors.
+        let cfg_b_before = acceptor_b.current();
+        assert_eq!(count_a.load(Ordering::Relaxed), 1);
+        assert_eq!(count_b.load(Ordering::Relaxed), 1);
+
+        let mut skip = HashSet::new();
+        skip.insert(Arc::as_ptr(&acceptor_a) as usize);
+        let reloaded = reloader.reload_all_except(&skip);
+        assert_eq!(reloaded, 1);
+        assert_eq!(count_a.load(Ordering::Relaxed), 1);
+        assert_eq!(count_b.load(Ordering::Relaxed), 2);
+
+        // Cached entry on acceptor_b must immediately observe the new generation.
+        let cfg_b_after = acceptor_b.current();
+        assert!(!Arc::ptr_eq(&cfg_b_before, &cfg_b_after));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

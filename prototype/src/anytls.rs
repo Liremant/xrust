@@ -15,7 +15,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -182,32 +182,41 @@ pub async fn write_auth_header<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Reads the AnyTLS authentication header (`[sha256: 32][pad_len: u16 BE][pad: pad_len]`)
+/// in a single 34-byte prefix read and drains padding using a stack buffer (zero heap allocations).
+async fn read_auth_hash<R: AsyncRead + Unpin>(reader: &mut R) -> Result<[u8; 32]> {
+    let mut prefix = [0u8; 34];
+    reader
+        .read_exact(&mut prefix)
+        .await
+        .context("read AnyTLS auth header")?;
+
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&prefix[..32]);
+    let mut remaining = u16::from_be_bytes([prefix[32], prefix[33]]) as usize;
+
+    if remaining > 0 {
+        let mut discard = [0u8; 1024];
+        while remaining > 0 {
+            let chunk = remaining.min(discard.len());
+            reader
+                .read_exact(&mut discard[..chunk])
+                .await
+                .context("read AnyTLS auth padding")?;
+            remaining -= chunk;
+        }
+    }
+
+    Ok(hash)
+}
+
 /// Reads the AnyTLS authentication header from `reader` and verifies the password
 /// hash against `users` in constant time.
 pub async fn read_and_verify_auth<'a, R: AsyncRead + Unpin>(
     reader: &mut R,
     users: &'a [AnyTlsUser],
 ) -> Result<&'a AnyTlsUser> {
-    let mut hash = [0u8; 32];
-    reader
-        .read_exact(&mut hash)
-        .await
-        .context("read AnyTLS password hash")?;
-
-    let mut pad_len_buf = [0u8; 2];
-    reader
-        .read_exact(&mut pad_len_buf)
-        .await
-        .context("read AnyTLS auth padding length")?;
-    let pad_len = u16::from_be_bytes(pad_len_buf) as usize;
-
-    if pad_len > 0 {
-        let mut discard = vec![0u8; pad_len];
-        reader
-            .read_exact(&mut discard)
-            .await
-            .context("read AnyTLS auth padding")?;
-    }
+    let hash = read_auth_hash(reader).await?;
 
     let mut matched: Option<&'a AnyTlsUser> = None;
     for user in users {
@@ -226,26 +235,7 @@ async fn read_and_verify_auth_hashed<'a, R: AsyncRead + Unpin>(
     reader: &mut R,
     users: &'a [([u8; 32], String)],
 ) -> Result<&'a str> {
-    let mut hash = [0u8; 32];
-    reader
-        .read_exact(&mut hash)
-        .await
-        .context("read AnyTLS password hash")?;
-
-    let mut pad_len_buf = [0u8; 2];
-    reader
-        .read_exact(&mut pad_len_buf)
-        .await
-        .context("read AnyTLS auth padding length")?;
-    let pad_len = u16::from_be_bytes(pad_len_buf) as usize;
-
-    if pad_len > 0 {
-        let mut discard = vec![0u8; pad_len];
-        reader
-            .read_exact(&mut discard)
-            .await
-            .context("read AnyTLS auth padding")?;
-    }
+    let hash = read_auth_hash(reader).await?;
 
     let mut matched: Option<&'a str> = None;
     for (expected, name) in users {
@@ -1000,6 +990,7 @@ pub struct AnyTlsStream {
     read_rx: mpsc::Receiver<Bytes>,
     read_buf: Bytes,
     write_tx: ChannelWriter<Frame>,
+    shared: Arc<SessionShared>,
     closed: bool,
 }
 
@@ -1102,6 +1093,9 @@ impl Drop for AnyTlsStream {
         if !self.closed {
             self.closed = true;
             let _ = self.write_tx.try_send(Frame::fin(self.stream_id));
+        }
+        if let Ok(mut streams) = self.shared.streams.lock() {
+            streams.remove(&self.stream_id);
         }
     }
 }
@@ -1336,6 +1330,7 @@ impl AnyTlsSession {
                                     read_rx: rx,
                                     read_buf: Bytes::new(),
                                     write_tx: ChannelWriter::new(strong_tx.clone()),
+                                    shared: Arc::clone(&reader_shared),
                                     closed: false,
                                 };
 
@@ -1510,6 +1505,28 @@ impl AnyTlsSession {
 
     /// Opens a new outbound multiplexed stream to `target` (client-side).
     pub async fn open_stream(&self, target: &Target) -> Result<AnyTlsStream> {
+        struct PendingStreamGuard<'a> {
+            shared: &'a SessionShared,
+            stream_id: u32,
+            has_syn_ack: bool,
+            armed: bool,
+        }
+
+        impl Drop for PendingStreamGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut streams) = self.shared.streams.lock() {
+                        streams.remove(&self.stream_id);
+                    }
+                    if self.has_syn_ack {
+                        if let Ok(mut acks) = self.shared.syn_acks.lock() {
+                            acks.remove(&self.stream_id);
+                        }
+                    }
+                }
+            }
+        }
+
         ensure!(
             self.is_client,
             "open_stream is only valid on client sessions"
@@ -1519,15 +1536,28 @@ impl AnyTlsSession {
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let addr_bytes = encode_socks_addr(target)?;
 
+        let wait_syn_ack = self.shared.peer_version.load(Ordering::Relaxed) >= 2;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
         self.shared.streams.lock().unwrap().insert(stream_id, tx);
 
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.shared
-            .syn_acks
-            .lock()
-            .unwrap()
-            .insert(stream_id, ack_tx);
+        let ack_rx = if wait_syn_ack {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            self.shared
+                .syn_acks
+                .lock()
+                .unwrap()
+                .insert(stream_id, ack_tx);
+            Some(ack_rx)
+        } else {
+            None
+        };
+
+        let mut guard = PendingStreamGuard {
+            shared: &self.shared,
+            stream_id,
+            has_syn_ack: wait_syn_ack,
+            armed: true,
+        };
 
         if self
             .write_tx
@@ -1535,31 +1565,30 @@ impl AnyTlsSession {
             .await
             .is_err()
         {
-            self.shared.streams.lock().unwrap().remove(&stream_id);
-            self.shared.syn_acks.lock().unwrap().remove(&stream_id);
             bail!("AnyTLS session closed before SYN could be sent");
         }
 
         // Wait for SYNACK when talking to a v2+ server.
-        if self.shared.peer_version.load(Ordering::Relaxed) >= 2 {
-            match ack_rx.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    self.shared.streams.lock().unwrap().remove(&stream_id);
-                    return Err(e);
+        if let Some(ack_rx) = ack_rx {
+            if self.shared.peer_version.load(Ordering::Relaxed) >= 2 {
+                match ack_rx.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => bail!("AnyTLS session closed while waiting for SYNACK"),
                 }
-                Err(_) => {
-                    self.shared.streams.lock().unwrap().remove(&stream_id);
-                    bail!("AnyTLS session closed while waiting for SYNACK");
-                }
+            } else {
+                // Peer downgraded to v1 while SYN was queued; remove unused entry.
+                self.shared.syn_acks.lock().unwrap().remove(&stream_id);
             }
         }
 
+        guard.armed = false;
         Ok(AnyTlsStream {
             stream_id,
             read_rx: rx,
             read_buf: Bytes::new(),
             write_tx: ChannelWriter::new(self.write_tx.clone()),
+            shared: Arc::clone(&self.shared),
             closed: false,
         })
     }
@@ -1648,32 +1677,16 @@ impl AnyTlsInbound {
 // Outbound client session pool
 // ---------------------------------------------------------------------------
 
-/// Reusable AnyTLS client session pool with idle timeout & eviction.
-pub struct AnyTlsClientPool {
+struct PoolInner {
     config: AnyTlsOutboundConfig,
-    padding: Arc<PaddingScheme>,
     sessions: Mutex<Vec<Arc<AnyTlsSession>>>,
+    reaper_running: AtomicBool,
 }
 
-impl AnyTlsClientPool {
-    pub fn new(config: AnyTlsOutboundConfig) -> Self {
-        Self {
-            config,
-            padding: Arc::new(PaddingScheme::default_scheme()),
-            sessions: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn config(&self) -> &AnyTlsOutboundConfig {
-        &self.config
-    }
-
-    /// Evicts closed sessions and idle sessions older than `idle_session_timeout`,
-    /// preserving at least `min_idle_session` healthy idle sessions.
-    pub fn cleanup_idle(&self) {
-        let timeout = self.config.idle_timeout();
-        let min_idle = self.config.min_idle_session;
-        let mut sessions = self.sessions.lock().unwrap();
+impl PoolInner {
+    fn cleanup_locked(config: &AnyTlsOutboundConfig, sessions: &mut Vec<Arc<AnyTlsSession>>) {
+        let timeout = config.idle_timeout();
+        let min_idle = config.min_idle_session;
 
         // First drop all closed sessions.
         sessions.retain(|s| !s.is_closed());
@@ -1693,9 +1706,86 @@ impl AnyTlsClientPool {
         });
     }
 
+    fn cleanup_idle(&self) {
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::cleanup_locked(&self.config, &mut sessions);
+    }
+
+    /// Runs idle cleanup under `sessions.lock()` and clears `reaper_running`
+    /// atomically under the same lock when the pool becomes empty, preventing
+    /// any lost-wakeup race with concurrent `acquire_or_dial()` insertions.
+    fn cleanup_idle_and_stop_if_empty(&self) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::cleanup_locked(&self.config, &mut sessions);
+        if sessions.is_empty() {
+            self.reaper_running.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pick_best_session(&self) -> Option<Arc<AnyTlsSession>> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .iter()
+            .filter(|s| !s.is_closed())
+            .min_by_key(|s| s.active_streams())
+            .cloned()
+    }
+}
+
+/// Reusable AnyTLS client session pool with idle timeout & eviction.
+pub struct AnyTlsClientPool {
+    inner: Arc<PoolInner>,
+    padding: Arc<PaddingScheme>,
+    dial_lock: tokio::sync::Mutex<()>,
+}
+
+impl AnyTlsClientPool {
+    pub fn new(config: AnyTlsOutboundConfig) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                config,
+                sessions: Mutex::new(Vec::new()),
+                reaper_running: AtomicBool::new(false),
+            }),
+            padding: Arc::new(PaddingScheme::default_scheme()),
+            dial_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn config(&self) -> &AnyTlsOutboundConfig {
+        &self.inner.config
+    }
+
+    fn spawn_reaper_on(weak: Weak<PoolInner>, period: Duration, handle: &tokio::runtime::Handle) {
+        handle.spawn(async move {
+            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let empty = inner.cleanup_idle_and_stop_if_empty();
+                drop(inner);
+                if empty {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Evicts closed sessions and idle sessions older than `idle_session_timeout`,
+    /// preserving at least `min_idle_session` healthy idle sessions.
+    pub fn cleanup_idle(&self) {
+        self.inner.cleanup_idle();
+    }
+
     /// Returns the number of live sessions currently held in the pool.
     pub fn pool_size(&self) -> usize {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.inner.sessions.lock().unwrap();
         sessions.retain(|s| !s.is_closed());
         sessions.len()
     }
@@ -1711,28 +1801,45 @@ impl AnyTlsClientPool {
         self.cleanup_idle();
 
         // Prefer an existing healthy session with the fewest active streams.
-        {
-            let sessions = self.sessions.lock().unwrap();
-            if let Some(best) = sessions
-                .iter()
-                .filter(|s| !s.is_closed())
-                .min_by_key(|s| s.active_streams())
-            {
-                return Ok(best.clone());
-            }
+        if let Some(best) = self.inner.pick_best_session() {
+            return Ok(best);
+        }
+
+        // Single-flight cold-start dial gate so N concurrent callers on an empty
+        // pool do not stampede N separate TLS connections.
+        let _dial_guard = self.dial_lock.lock().await;
+
+        // Re-check after acquiring the dial gate in case another caller just
+        // established a healthy session.
+        if let Some(best) = self.inner.pick_best_session() {
+            return Ok(best);
         }
 
         // Dial a fresh TLS transport and perform the AnyTLS handshake.
         let mut transport = dial().await?;
         let mut rng = FastRng::from_entropy();
         let pad_len = rng.range_inclusive(30, 60) as u16;
-        write_auth_header(&mut transport, &self.config.password, pad_len).await?;
+        write_auth_header(&mut transport, &self.inner.config.password, pad_len).await?;
         transport.flush().await?;
 
         let session = Arc::new(AnyTlsSession::new_client(transport, self.padding.clone()));
         session.send_client_settings().await?;
 
-        self.sessions.lock().unwrap().push(session.clone());
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let should_spawn_reaper = {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            sessions.push(session.clone());
+            handle.is_some() && !self.inner.reaper_running.swap(true, Ordering::AcqRel)
+        };
+        if should_spawn_reaper {
+            if let Some(handle) = handle {
+                Self::spawn_reaper_on(
+                    Arc::downgrade(&self.inner),
+                    self.inner.config.idle_check_interval(),
+                    &handle,
+                );
+            }
+        }
         Ok(session)
     }
 
@@ -2024,5 +2131,155 @@ mod tests {
         stream.write_all(&payload).await.unwrap();
         stream.shutdown().await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_header_stack_drain_handles_zero_and_large_padding() {
+        let users = vec![AnyTlsUser {
+            name: "alice".into(),
+            password: "pad-password".into(),
+        }];
+
+        // Zero padding.
+        let zero = encode_auth_header("pad-password", 0);
+        let mut cursor = io::Cursor::new(zero);
+        assert_eq!(
+            read_and_verify_auth(&mut cursor, &users)
+                .await
+                .unwrap()
+                .name,
+            "alice"
+        );
+
+        // Large padding (> 1024-byte stack chunk) exercises the multi-chunk loop.
+        let large = encode_auth_header("pad-password", 4096);
+        assert_eq!(large.len(), 34 + 4096);
+        let mut cursor = io::Cursor::new(large);
+        assert_eq!(
+            read_and_verify_auth(&mut cursor, &users)
+                .await
+                .unwrap()
+                .name,
+            "alice"
+        );
+
+        // Truncated padding fails cleanly.
+        let mut truncated = encode_auth_header("pad-password", 2048);
+        truncated.truncate(34 + 1500);
+        let mut cursor = io::Cursor::new(truncated);
+        assert!(read_and_verify_auth(&mut cursor, &users).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stream_drop_cleans_session_streams_without_peer_fin() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let client_session =
+            AnyTlsSession::new_client(client_io, Arc::new(PaddingScheme::default_scheme()));
+        let server_session =
+            AnyTlsSession::new_server(server_io, Arc::new(PaddingScheme::default_scheme()));
+        let mut accept_rx = server_session.take_accept_rx().unwrap();
+
+        let target = Target {
+            host: Host::Name("drop-test.example".into()),
+            port: 443,
+        };
+        let stream = client_session.open_stream(&target).await.unwrap();
+        let (_t, _server_stream) = accept_rx.recv().await.unwrap();
+        assert_eq!(client_session.active_streams(), 1);
+
+        // Dropping client stream must remove its entry immediately even before
+        // any peer FIN arrives.
+        drop(stream);
+        assert_eq!(client_session.active_streams(), 0);
+    }
+
+    #[tokio::test]
+    async fn open_stream_v1_no_syn_ack_leak_and_v2_cancellation_cleans_maps() {
+        // v1 peer: open_stream must never insert into syn_acks.
+        let (client_io, _server_io) = tokio::io::duplex(16 * 1024);
+        let v1_session =
+            AnyTlsSession::new_client(client_io, Arc::new(PaddingScheme::default_scheme()));
+        v1_session.shared.peer_version.store(1, Ordering::Relaxed);
+        let target = Target {
+            host: Host::Name("v1.example".into()),
+            port: 80,
+        };
+        let stream = v1_session.open_stream(&target).await.unwrap();
+        assert!(v1_session.shared.syn_acks.lock().unwrap().is_empty());
+        assert_eq!(v1_session.active_streams(), 1);
+        drop(stream);
+        assert_eq!(v1_session.active_streams(), 0);
+
+        // v2 peer that never replies with SYNACK: cancelling open_stream must
+        // clean both `streams` and `syn_acks`.
+        let (client_io2, _silent_server_io) = tokio::io::duplex(16 * 1024);
+        let v2_session =
+            AnyTlsSession::new_client(client_io2, Arc::new(PaddingScheme::default_scheme()));
+        let res =
+            tokio::time::timeout(Duration::from_millis(25), v2_session.open_stream(&target)).await;
+        assert!(
+            res.is_err(),
+            "open_stream should time out waiting for SYNACK"
+        );
+        assert_eq!(v2_session.active_streams(), 0);
+        assert!(v2_session.shared.syn_acks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pool_reaper_evicts_idle_sessions_and_single_flight_dials() {
+        let pool = Arc::new(AnyTlsClientPool::new(AnyTlsOutboundConfig {
+            server: "127.0.0.1".into(),
+            port: 443,
+            password: "pool-password".into(),
+            idle_session_check_interval: 5,
+            idle_session_timeout: 10,
+            min_idle_session: 0,
+        }));
+
+        let dial_count = Arc::new(AtomicU32::new(0));
+        let peer_holders = Arc::new(Mutex::new(Vec::new()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+
+        // Concurrent cold-start callers should coalesce into a single dial.
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let p = Arc::clone(&pool);
+            let count = Arc::clone(&dial_count);
+            let peers = Arc::clone(&peer_holders);
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                p.acquire_or_dial(|| async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+                    peers.lock().unwrap().push(server_io);
+                    Ok(client_io)
+                })
+                .await
+                .unwrap()
+            }));
+        }
+
+        let mut sessions = Vec::with_capacity(4);
+        for task in tasks {
+            sessions.push(task.await.unwrap());
+        }
+        assert_eq!(dial_count.load(Ordering::Relaxed), 1);
+        for s in &sessions[1..] {
+            assert!(Arc::ptr_eq(&sessions[0], s));
+        }
+        drop(sessions);
+        assert_eq!(pool.pool_size(), 1);
+        assert!(pool.inner.reaper_running.load(Ordering::Acquire));
+
+        // Advance past idle_session_timeout + reaper tick without calling cleanup_idle().
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(pool.pool_size(), 0);
+        assert!(!pool.inner.reaper_running.load(Ordering::Acquire));
+
+        // Keep peer halves alive until the end so the session wasn't closed by EOF.
+        drop(peer_holders);
     }
 }

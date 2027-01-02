@@ -2,7 +2,7 @@
 //! with optional per-inbound overrides (`inbounds`).
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
@@ -139,8 +139,10 @@ const LOG_BUF_CAPACITY: usize = 32 * 1024;
 static LOG_SENDER: OnceLock<mpsc::SyncSender<LogCommand>> = OnceLock::new();
 static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
 
+type SharedLogFile = Arc<Mutex<BufWriter<std::fs::File>>>;
+
 enum LogCommand {
-    Write { sink: Arc<Sink>, line: String },
+    WriteFile { file: SharedLogFile, line: String },
     WriteStdout(String),
     WriteStderr(String),
     Flush(mpsc::SyncSender<()>),
@@ -161,13 +163,13 @@ fn run_log_writer(rx: mpsc::Receiver<LogCommand>) {
     let mut stderr = BufWriter::with_capacity(LOG_BUF_CAPACITY, std::io::stderr());
     let mut stdout_dirty = false;
     let mut stderr_dirty = false;
-    let mut dirty_files: Vec<Arc<Sink>> = Vec::with_capacity(8);
+    let mut dirty_files: Vec<SharedLogFile> = Vec::with_capacity(8);
 
     let flush_all = |stdout: &mut BufWriter<std::io::Stdout>,
                      stderr: &mut BufWriter<std::io::Stderr>,
                      stdout_dirty: &mut bool,
                      stderr_dirty: &mut bool,
-                     dirty_files: &mut Vec<Arc<Sink>>| {
+                     dirty_files: &mut Vec<SharedLogFile>| {
         if *stdout_dirty {
             let _ = stdout.flush();
             *stdout_dirty = false;
@@ -176,11 +178,9 @@ fn run_log_writer(rx: mpsc::Receiver<LogCommand>) {
             let _ = stderr.flush();
             *stderr_dirty = false;
         }
-        for sink in dirty_files.drain(..) {
-            if let Sink::File(file) = &*sink {
-                let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = guard.flush();
-            }
+        for file in dirty_files.drain(..) {
+            let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.flush();
         }
     };
 
@@ -189,29 +189,18 @@ fn run_log_writer(rx: mpsc::Receiver<LogCommand>) {
                    stderr: &mut BufWriter<std::io::Stderr>,
                    stdout_dirty: &mut bool,
                    stderr_dirty: &mut bool,
-                   dirty_files: &mut Vec<Arc<Sink>>| match cmd {
-        LogCommand::Write { sink, line } => match &*sink {
-            Sink::Disabled => {}
-            // `println!` panics on a broken pipe; a log line must never do that.
-            Sink::Stdout => {
-                let _ = stdout.write_all(line.as_bytes());
-                *stdout_dirty = true;
+                   dirty_files: &mut Vec<SharedLogFile>| match cmd {
+        LogCommand::WriteFile { file, line } => {
+            {
+                let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.write_all(line.as_bytes());
             }
-            Sink::Stderr => {
-                let _ = stderr.write_all(line.as_bytes());
-                *stderr_dirty = true;
+            let ptr = Arc::as_ptr(&file);
+            if !dirty_files.iter().any(|f| Arc::as_ptr(f) == ptr) {
+                dirty_files.push(file);
             }
-            Sink::File(file) => {
-                {
-                    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = guard.write_all(line.as_bytes());
-                }
-                let ptr = Arc::as_ptr(&sink);
-                if !dirty_files.iter().any(|s| Arc::as_ptr(s) == ptr) {
-                    dirty_files.push(sink);
-                }
-            }
-        },
+        }
+        // `println!` panics on a broken pipe; a log line must never do that.
         LogCommand::WriteStdout(line) => {
             let _ = stdout.write_all(line.as_bytes());
             *stdout_dirty = true;
@@ -291,37 +280,38 @@ pub fn dropped_lines() -> u64 {
     DROPPED_LINES.load(Ordering::Relaxed)
 }
 
+#[derive(Clone)]
 enum Sink {
     Disabled,
     Stdout,
     Stderr,
-    File(Mutex<BufWriter<std::fs::File>>),
+    File(SharedLogFile),
 }
 
 impl Sink {
     fn open(
         path: &str,
         default_stdout: bool,
-        files: &mut HashMap<String, Arc<Self>>,
-    ) -> Result<Arc<Self>> {
+        files: &mut HashMap<String, SharedLogFile>,
+    ) -> Result<Self> {
         if path.eq_ignore_ascii_case("none") {
-            return Ok(Arc::new(Self::Disabled));
+            return Ok(Self::Disabled);
         }
         if path.eq_ignore_ascii_case("stdout") {
-            return Ok(Arc::new(Self::Stdout));
+            return Ok(Self::Stdout);
         }
         if path.eq_ignore_ascii_case("stderr") {
-            return Ok(Arc::new(Self::Stderr));
+            return Ok(Self::Stderr);
         }
         if path.is_empty() {
-            return Ok(Arc::new(if default_stdout {
+            return Ok(if default_stdout {
                 Self::Stdout
             } else {
                 Self::Stderr
-            }));
+            });
         }
         if let Some(existing) = files.get(path) {
-            return Ok(existing.clone());
+            return Ok(Self::File(existing.clone()));
         }
         if let Some(parent) = std::path::Path::new(path).parent()
             && !parent.as_os_str().is_empty()
@@ -336,20 +326,17 @@ impl Sink {
             .mode(0o600)
             .open(path)
             .with_context(|| format!("open log file {path:?}"))?;
-        let sink = Arc::new(Self::File(Mutex::new(BufWriter::with_capacity(
-            LOG_BUF_CAPACITY,
-            file,
-        ))));
-        files.insert(path.to_owned(), sink.clone());
-        Ok(sink)
+        let shared = Arc::new(Mutex::new(BufWriter::with_capacity(LOG_BUF_CAPACITY, file)));
+        files.insert(path.to_owned(), shared.clone());
+        Ok(Self::File(shared))
     }
 
-    fn enqueue_line(self: Arc<Self>, line: String) {
-        match &*self {
+    fn enqueue_line(self, line: String) {
+        match self {
             Self::Disabled => {}
             Self::Stdout => enqueue_cmd(LogCommand::WriteStdout(line)),
             Self::Stderr => enqueue_cmd(LogCommand::WriteStderr(line)),
-            Self::File(_) => enqueue_cmd(LogCommand::Write { sink: self, line }),
+            Self::File(file) => enqueue_cmd(LogCommand::WriteFile { file, line }),
         }
     }
 
@@ -372,8 +359,8 @@ impl Sink {
 }
 
 struct TargetLog {
-    access: Arc<Sink>,
-    error: Arc<Sink>,
+    access: Sink,
+    error: Sink,
     level: Level,
     mask: MaskAddress,
 }
@@ -385,10 +372,27 @@ struct Logger {
     dns_log: bool,
 }
 
+const FAST_SLOW_PATH: u8 = 0;
+const FAST_STDOUT: u8 = 1;
+const FAST_STDERR: u8 = 2;
+
+#[inline]
+const fn encode_error_fast_path(sink: u8, level: u8) -> u8 {
+    (sink << 4) | (level & 0x0f)
+}
+
 static LOGGER: RwLock<Option<Logger>> = RwLock::new(None);
 static LAST_CONFIG: RwLock<Option<LogConfig>> = RwLock::new(None);
 static ACCESS_ENABLED: AtomicBool = AtomicBool::new(false);
 static MAX_ERROR_LEVEL: AtomicU8 = AtomicU8::new(Level::Warning as u8);
+/// Lock-free fast-path cache for global-only, unmasked stdout/stderr access logging.
+/// `FAST_SLOW_PATH` means callers must acquire `LOGGER.read()`.
+static ACCESS_FAST_PATH: AtomicU8 = AtomicU8::new(FAST_SLOW_PATH);
+/// Lock-free fast-path cache for global-only, unmasked stdout/stderr error logging:
+/// high nibble encodes `FAST_SLOW_PATH` / `FAST_STDOUT` / `FAST_STDERR`, low nibble
+/// encodes the global `Level as u8`. Starts at default unconfigured stderr warnings.
+static ERROR_FAST_PATH: AtomicU8 =
+    AtomicU8::new(encode_error_fast_path(FAST_STDERR, Level::Warning as u8));
 
 /// Fast lock-free check for whether any configured error sink (global or per-inbound)
 /// may accept a message at `level`.
@@ -500,6 +504,8 @@ pub struct PreparedLog {
     config: LogConfig,
     any_access: bool,
     max_error_level: u8,
+    access_fast_path: u8,
+    error_fast_path: u8,
 }
 
 /// Validates a `LogConfig` and opens all configured log file sinks without
@@ -513,7 +519,7 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
     //   (Xray `CreateStdoutLogWriter`), which Remnanode captures in `xlogs`.
     // - `"none"` disables that stream; `loglevel: "none"` disables both global streams.
     let (access, error) = if level == Level::None {
-        (Arc::new(Sink::Disabled), Arc::new(Sink::Disabled))
+        (Sink::Disabled, Sink::Disabled)
     } else {
         (
             Sink::open(&config.access, true, &mut files)?,
@@ -564,20 +570,39 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
         }
     }
 
-    let any_access = !matches!(*global.access, Sink::Disabled)
+    let any_access = !matches!(global.access, Sink::Disabled)
         || inbounds
             .values()
-            .any(|cfg| !matches!(*cfg.access, Sink::Disabled));
-    let mut max_error_level = if matches!(*global.error, Sink::Disabled) {
+            .any(|cfg| !matches!(cfg.access, Sink::Disabled));
+    let mut max_error_level = if matches!(global.error, Sink::Disabled) {
         Level::None as u8
     } else {
         global.level as u8
     };
     for cfg in inbounds.values() {
-        if !matches!(*cfg.error, Sink::Disabled) {
+        if !matches!(cfg.error, Sink::Disabled) {
             max_error_level = max_error_level.max(cfg.level as u8);
         }
     }
+    let (access_fast_path, error_fast_path) = if inbounds.is_empty() && !global.mask.enabled {
+        let access_fast = match global.access {
+            Sink::Stdout => FAST_STDOUT,
+            Sink::Stderr => FAST_STDERR,
+            Sink::Disabled | Sink::File(_) => FAST_SLOW_PATH,
+        };
+        let error_fast = if global.level == Level::None {
+            FAST_SLOW_PATH
+        } else {
+            match global.error {
+                Sink::Stdout => encode_error_fast_path(FAST_STDOUT, global.level as u8),
+                Sink::Stderr => encode_error_fast_path(FAST_STDERR, global.level as u8),
+                Sink::Disabled | Sink::File(_) => FAST_SLOW_PATH,
+            }
+        };
+        (access_fast, error_fast)
+    } else {
+        (FAST_SLOW_PATH, FAST_SLOW_PATH)
+    };
     Ok(PreparedLog {
         logger: Logger {
             global,
@@ -587,24 +612,42 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
         config: config.clone(),
         any_access,
         max_error_level,
+        access_fast_path,
+        error_fast_path,
     })
 }
 
 /// Atomically installs a previously prepared logger configuration.
 pub fn apply(prepared: PreparedLog) {
-    *LOGGER.write().unwrap_or_else(|e| e.into_inner()) = Some(prepared.logger);
+    let mut guard = LOGGER.write().unwrap_or_else(|e| e.into_inner());
+    // Route concurrent readers through the read lock while swapping state so no
+    // reader observes a fast-path sink paired with the previous logger config.
+    ACCESS_FAST_PATH.store(FAST_SLOW_PATH, Ordering::Release);
+    ERROR_FAST_PATH.store(FAST_SLOW_PATH, Ordering::Release);
+    *guard = Some(prepared.logger);
     *LAST_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(prepared.config);
     ACCESS_ENABLED.store(prepared.any_access, Ordering::Release);
     MAX_ERROR_LEVEL.store(prepared.max_error_level, Ordering::Release);
+    ACCESS_FAST_PATH.store(prepared.access_fast_path, Ordering::Release);
+    ERROR_FAST_PATH.store(prepared.error_fast_path, Ordering::Release);
+    drop(guard);
     flush();
 }
 
 /// Resets the global logger back to unconfigured defaults (stderr warnings only).
 pub fn clear() {
-    *LOGGER.write().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut guard = LOGGER.write().unwrap_or_else(|e| e.into_inner());
+    ACCESS_FAST_PATH.store(FAST_SLOW_PATH, Ordering::Release);
+    ERROR_FAST_PATH.store(FAST_SLOW_PATH, Ordering::Release);
+    *guard = None;
     *LAST_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = None;
     ACCESS_ENABLED.store(false, Ordering::Release);
     MAX_ERROR_LEVEL.store(Level::Warning as u8, Ordering::Release);
+    ERROR_FAST_PATH.store(
+        encode_error_fast_path(FAST_STDERR, Level::Warning as u8),
+        Ordering::Release,
+    );
+    drop(guard);
     flush();
 }
 
@@ -613,27 +656,119 @@ pub fn init(config: &LogConfig) -> Result<()> {
     Ok(())
 }
 
+const SCRATCH_MAX_CAPACITY: usize = 4096;
+
+thread_local! {
+    static MASK_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+    static SESSION_LEVEL_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
 fn mask_regexes() -> &'static (regex::Regex, regex::Regex) {
     static RE: OnceLock<(regex::Regex, regex::Regex)> = OnceLock::new();
     RE.get_or_init(|| {
         (
-            regex::Regex::new(r"(\d{1,3}\.){3}\d{1,3}").expect("ipv4 regex"),
+            regex::Regex::new(r"(?:\d{1,3}\.){3}\d{1,3}").expect("ipv4 regex"),
             regex::Regex::new(r"(?:[\da-fA-F]{0,4}:[\da-fA-F]{0,4}){2,7}").expect("ipv6 regex"),
         )
     })
 }
 
-fn mask_v6_capture(caps: &regex::Captures<'_>, m6: u8) -> String {
-    if m6 == 0 {
-        return "Masked IPv6".to_owned();
-    }
-    match caps[0].parse::<std::net::Ipv6Addr>() {
-        Ok(ip) => {
-            let bits = u128::from(ip) & (!0u128 << (128 - u32::from(m6)));
-            format!("{}/{}", std::net::Ipv6Addr::from(bits), m6)
+#[inline]
+fn has_ipv6_candidate(text: &str) -> bool {
+    text.bytes().filter(|&b| b == b':').take(2).count() >= 2
+}
+
+struct Ipv4MaskReplacer {
+    keep_octets: usize,
+}
+
+impl Ipv4MaskReplacer {
+    #[inline]
+    fn write_match(&self, matched: &str, dst: &mut String) {
+        if self.keep_octets == 0 {
+            dst.push_str("[Masked IPv4]");
+            return;
         }
-        Err(_) => caps[0].to_owned(),
+        for (idx, part) in matched.split('.').enumerate() {
+            if idx > 0 {
+                dst.push('.');
+            }
+            if idx < self.keep_octets {
+                dst.push_str(part);
+            } else {
+                dst.push('*');
+            }
+        }
     }
+}
+
+impl regex::Replacer for Ipv4MaskReplacer {
+    fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
+        self.write_match(&caps[0], dst);
+    }
+
+    fn no_expansion(&mut self) -> Option<Cow<'_, str>> {
+        (self.keep_octets == 0).then_some(Cow::Borrowed("[Masked IPv4]"))
+    }
+}
+
+struct Ipv6MaskReplacer {
+    m6: u8,
+}
+
+impl Ipv6MaskReplacer {
+    #[inline]
+    fn write_match(&self, matched: &str, dst: &mut String) {
+        if self.m6 == 0 {
+            dst.push_str("Masked IPv6");
+            return;
+        }
+        match matched.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => {
+                let bits = u128::from(ip) & (!0u128 << (128 - u32::from(self.m6)));
+                let _ = std::fmt::Write::write_fmt(
+                    dst,
+                    format_args!("{}/{}", std::net::Ipv6Addr::from(bits), self.m6),
+                );
+            }
+            Err(_) => dst.push_str(matched),
+        }
+    }
+}
+
+impl regex::Replacer for Ipv6MaskReplacer {
+    fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
+        self.write_match(&caps[0], dst);
+    }
+
+    fn no_expansion(&mut self) -> Option<Cow<'_, str>> {
+        (self.m6 == 0).then_some(Cow::Borrowed("Masked IPv6"))
+    }
+}
+
+/// Appends `text` with every match of `re` replaced via `write_match` into `dst`.
+/// Returns `false` without modifying `dst` when `re` does not match `text`.
+fn replace_all_append(
+    re: &regex::Regex,
+    text: &str,
+    dst: &mut String,
+    mut write_match: impl FnMut(&str, &mut String),
+) -> bool {
+    let mut iter = re.find_iter(text);
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    dst.reserve(text.len());
+    dst.push_str(&text[..first.start()]);
+    write_match(first.as_str(), dst);
+    let mut last = first.end();
+    for m in iter {
+        dst.push_str(&text[last..m.start()]);
+        write_match(m.as_str(), dst);
+        last = m.end();
+    }
+    dst.push_str(&text[last..]);
+    true
 }
 
 /// Masks every IPv4/IPv6 address inside `text` as Xray's `MaskedMsgWrapper`:
@@ -643,32 +778,33 @@ pub fn mask_text<'a>(text: &'a str, mask: MaskAddress) -> Cow<'a, str> {
     if !mask.enabled {
         return Cow::Borrowed(text);
     }
+    let need_v4 = mask.m4 < 32 && text.contains('.');
+    let need_v6 = mask.m6 < 128 && has_ipv6_candidate(text);
+    if !need_v4 && !need_v6 {
+        return Cow::Borrowed(text);
+    }
     let (v4, v6) = mask_regexes();
-    let masked: Cow<'a, str> = if mask.m4 == 32 {
-        Cow::Borrowed(text)
+    let masked: Cow<'a, str> = if need_v4 {
+        v4.replace_all(
+            text,
+            Ipv4MaskReplacer {
+                keep_octets: usize::from(mask.m4 / 8),
+            },
+        )
     } else {
-        v4.replace_all(text, |caps: &regex::Captures<'_>| {
-            if mask.m4 == 0 {
-                return "[Masked IPv4]".to_owned();
-            }
-            let mut parts: Vec<&str> = caps[0].split('.').collect();
-            for part in parts.iter_mut().skip(usize::from(mask.m4 / 8)) {
-                *part = "*";
-            }
-            parts.join(".")
-        })
+        Cow::Borrowed(text)
     };
-    if mask.m6 == 128 {
+    if !need_v6 {
         return masked;
     }
+    let v6_rep = Ipv6MaskReplacer { m6: mask.m6 };
     match masked {
-        Cow::Borrowed(s) => v6.replace_all(s, |caps: &regex::Captures<'_>| {
-            mask_v6_capture(caps, mask.m6)
-        }),
+        Cow::Borrowed(s) => v6.replace_all(s, v6_rep),
         Cow::Owned(s) => {
-            let replaced = match v6.replace_all(&s, |caps: &regex::Captures<'_>| {
-                mask_v6_capture(caps, mask.m6)
-            }) {
+            if !has_ipv6_candidate(&s) {
+                return Cow::Owned(s);
+            }
+            let replaced = match v6.replace_all(&s, v6_rep) {
                 Cow::Borrowed(_) => None,
                 Cow::Owned(replaced) => Some(replaced),
             };
@@ -681,14 +817,54 @@ fn apply_mask_suffix(buf: &mut String, start: usize, mask: MaskAddress) {
     if !mask.enabled {
         return;
     }
-    let replaced = match mask_text(&buf[start..], mask) {
-        Cow::Borrowed(_) => None,
-        Cow::Owned(masked) => Some(masked),
-    };
-    if let Some(masked) = replaced {
-        buf.truncate(start);
-        buf.push_str(&masked);
+    let slice = &buf[start..];
+    let need_v4 = mask.m4 < 32 && slice.contains('.');
+    let need_v6 = mask.m6 < 128 && has_ipv6_candidate(slice);
+    if !need_v4 && !need_v6 {
+        return;
     }
+    let (v4, v6) = mask_regexes();
+    let v4_rep = Ipv4MaskReplacer {
+        keep_octets: usize::from(mask.m4 / 8),
+    };
+    let v6_rep = Ipv6MaskReplacer { m6: mask.m6 };
+
+    MASK_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        let v4_changed = if need_v4 {
+            replace_all_append(v4, &buf[start..], &mut scratch, |m, dst| {
+                v4_rep.write_match(m, dst);
+            })
+        } else {
+            false
+        };
+
+        if v4_changed {
+            buf.truncate(start);
+            if need_v6 && has_ipv6_candidate(&scratch) {
+                if !replace_all_append(v6, &scratch, buf, |m, dst| {
+                    v6_rep.write_match(m, dst);
+                }) {
+                    buf.push_str(&scratch);
+                }
+            } else {
+                buf.push_str(&scratch);
+            }
+        } else if need_v6
+            && replace_all_append(v6, &buf[start..], &mut scratch, |m, dst| {
+                v6_rep.write_match(m, dst);
+            })
+        {
+            buf.truncate(start);
+            buf.push_str(&scratch);
+        }
+
+        scratch.clear();
+        if scratch.capacity() > SCRATCH_MAX_CAPACITY {
+            scratch.shrink_to(SCRATCH_MAX_CAPACITY);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -815,17 +991,22 @@ pub fn access(
     }
     // Untagged inbounds have a private map key; Xray logs an empty tag.
     let inbound = crate::state::display_tag(inbound);
-    // Only pick the sink under the lock; formatting and I/O happen after it.
-    let (sink, mask) = {
-        let guard = logger_read();
-        let Some(logger) = guard.as_ref() else {
-            return;
-        };
-        let cfg = logger.inbounds.get(inbound).unwrap_or(&logger.global);
-        if matches!(*cfg.access, Sink::Disabled) {
-            return;
+    // Fast path for global-only unmasked stdout/stderr avoids `LOGGER.read()`.
+    let (sink, mask) = match ACCESS_FAST_PATH.load(Ordering::Acquire) {
+        FAST_STDOUT => (Sink::Stdout, MaskAddress::NONE),
+        FAST_STDERR => (Sink::Stderr, MaskAddress::NONE),
+        _ => {
+            // Only pick the sink under the lock; formatting and I/O happen after it.
+            let guard = logger_read();
+            let Some(logger) = guard.as_ref() else {
+                return;
+            };
+            let cfg = logger.inbounds.get(inbound).unwrap_or(&logger.global);
+            if matches!(cfg.access, Sink::Disabled) {
+                return;
+            }
+            (cfg.access.clone(), cfg.mask)
         }
-        (cfg.access.clone(), cfg.mask)
     };
     let status = if blocked { "rejected" } else { "accepted" };
     let extra_email = if email.is_empty() { 0 } else { 8 + email.len() };
@@ -886,11 +1067,15 @@ pub fn enabled_for(inbound: &str, level: Level) -> bool {
     if !max_level_enabled(level) {
         return false;
     }
+    let fast = ERROR_FAST_PATH.load(Ordering::Acquire);
+    if (fast >> 4) != FAST_SLOW_PATH {
+        return (level as u8) <= (fast & 0x0f);
+    }
     let inbound = crate::state::display_tag(inbound);
     match logger_read().as_ref() {
         Some(logger) => {
             let cfg = logger.inbounds.get(inbound).unwrap_or(&logger.global);
-            level <= cfg.level && !matches!(*cfg.error, Sink::Disabled)
+            level <= cfg.level && !matches!(cfg.error, Sink::Disabled)
         }
         None => level <= Level::Warning,
     }
@@ -986,18 +1171,30 @@ tokio::task_local! { pub(crate) static CHECK_ONLY: (); }
 
 enum ErrorTarget {
     Skip,
-    Sink(Arc<Sink>, MaskAddress),
-    DefaultStderr,
+    Sink(Sink, MaskAddress),
 }
 
 fn resolve_error_target(inbound: Option<&str>, level: Level) -> ErrorTarget {
+    let fast = ERROR_FAST_PATH.load(Ordering::Acquire);
+    let fast_sink = fast >> 4;
+    if fast_sink != FAST_SLOW_PATH {
+        if (level as u8) <= (fast & 0x0f) {
+            let sink = if fast_sink == FAST_STDOUT {
+                Sink::Stdout
+            } else {
+                Sink::Stderr
+            };
+            return ErrorTarget::Sink(sink, MaskAddress::NONE);
+        }
+        return ErrorTarget::Skip;
+    }
     let guard = logger_read();
     match guard.as_ref() {
         Some(logger) => {
             let cfg = inbound
                 .and_then(|tag| logger.inbounds.get(tag))
                 .unwrap_or(&logger.global);
-            if level <= cfg.level && !matches!(*cfg.error, Sink::Disabled) {
+            if level <= cfg.level && !matches!(cfg.error, Sink::Disabled) {
                 ErrorTarget::Sink(cfg.error.clone(), cfg.mask)
             } else {
                 ErrorTarget::Skip
@@ -1005,7 +1202,8 @@ fn resolve_error_target(inbound: Option<&str>, level: Level) -> ErrorTarget {
         }
         None => {
             if level <= Level::Warning {
-                ErrorTarget::DefaultStderr
+                // No `log` block in the config: warnings and errors go to stderr, as in Xray's default.
+                ErrorTarget::Sink(Sink::Stderr, MaskAddress::NONE)
             } else {
                 ErrorTarget::Skip
             }
@@ -1031,12 +1229,6 @@ fn emit_for(inbound: Option<&str>, level: Level, module: &str, message: &str) {
             let masked = mask_text(message, mask);
             sink.enqueue_line(format_error_line_nl(tag, module, &masked));
         }
-        // No `log` block in the config: warnings and errors go to stderr, as in Xray's default.
-        ErrorTarget::DefaultStderr => {
-            enqueue_cmd(LogCommand::WriteStderr(format_error_line_nl(
-                tag, module, message,
-            )));
-        }
     }
 }
 
@@ -1056,14 +1248,6 @@ fn emit_fmt_for(inbound: Option<&str>, level: Level, module: &str, args: std::fm
         ErrorTarget::Skip => {}
         ErrorTarget::Sink(sink, mask) => {
             sink.enqueue_line(format_error_args_nl(tag, module, args, mask));
-        }
-        ErrorTarget::DefaultStderr => {
-            enqueue_cmd(LogCommand::WriteStderr(format_error_args_nl(
-                tag,
-                module,
-                args,
-                MaskAddress::NONE,
-            )));
         }
     }
 }
@@ -1146,7 +1330,7 @@ pub fn started() {
             .map(|logger| (logger.global.error.clone(), logger.global.mask))
     };
     match sink {
-        Some((sink, mask)) if !matches!(*sink, Sink::Disabled) => {
+        Some((sink, mask)) if !matches!(sink, Sink::Disabled) => {
             let masked = mask_text(&message, mask);
             sink.enqueue_line(format_error_line_nl("Warning", "core", &masked));
         }
@@ -1167,7 +1351,8 @@ pub fn dns_log_enabled() -> bool {
 /// connection are normal operation and belong to the debug log. Anything else
 /// stays a warning so real failures are not hidden by the configured level.
 pub fn session_level(error: &anyhow::Error) -> Level {
-    // Most closures are I/O errors: judged by kind, nothing is formatted.
+    // Most closures are I/O, timeout, or benign HTTP/2 errors: judged by type,
+    // nothing is formatted.
     for cause in error.chain() {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             match io.kind() {
@@ -1178,9 +1363,23 @@ pub fn session_level(error: &anyhow::Error) -> Level {
                 | std::io::ErrorKind::BrokenPipe => return Level::Debug,
                 _ => {}
             }
+            continue;
+        }
+        if cause
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some()
+        {
+            return Level::Debug;
+        }
+        if let Some(h2_err) = cause.downcast_ref::<h2::Error>()
+            && matches!(
+                h2_err.reason(),
+                Some(h2::Reason::NO_ERROR | h2::Reason::CANCEL)
+            )
+        {
+            return Level::Debug;
         }
     }
-    let text = format!("{error:#}").to_ascii_lowercase();
     const NORMAL: [&str; 9] = [
         "stream no longer needed",
         "routing blocked the destination",
@@ -1192,11 +1391,22 @@ pub fn session_level(error: &anyhow::Error) -> Level {
         "stopped by peer",
         "deadline has elapsed",
     ];
-    if NORMAL.iter().any(|needle| text.contains(needle)) {
-        Level::Debug
-    } else {
-        Level::Warning
-    }
+    SESSION_LEVEL_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        let _ = std::fmt::Write::write_fmt(&mut *buf, format_args!("{error:#}"));
+        buf.make_ascii_lowercase();
+        let is_normal = NORMAL.iter().any(|needle| buf.contains(needle));
+        buf.clear();
+        if buf.capacity() > SCRATCH_MAX_CAPACITY {
+            buf.shrink_to(SCRATCH_MAX_CAPACITY);
+        }
+        if is_normal {
+            Level::Debug
+        } else {
+            Level::Warning
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1620,5 +1830,185 @@ mod tests {
                 "line {i}: {line}"
             );
         }
+    }
+
+    #[test]
+    fn mask_replacers_and_apply_mask_suffix_match_all_forms_and_edge_cases() {
+        let masks = [
+            MaskAddress::NONE,
+            parse_mask("quarter").unwrap(),
+            parse_mask("half").unwrap(),
+            parse_mask("full").unwrap(),
+            parse_mask("/24+/64").unwrap(),
+            parse_mask("/32+/64").unwrap(),
+            parse_mask("/16+/128").unwrap(),
+        ];
+        let cases = [
+            "plain text without separators",
+            "host example.com:443 accepted",
+            "from 203.0.113.42:55 accepted tcp:198.51.100.7:443",
+            "from [2001:db8:1:2:3:4:5:6]:443 accepted tcp:2001:db8:abcd::1:8443",
+            "mixed 203.0.113.42 and 2001:db8:1:2:3:4:5:6 and 10.0.0.1",
+            "timestamp 12:34:56 with ipv4 192.0.2.9",
+            "only timestamp 12:34:56 here",
+        ];
+
+        for mask in masks {
+            for body in cases {
+                let expected = mask_text(body, mask);
+                let prefix = "2026/01/02 12:34:56.789012 ";
+                let mut buf = format!("{prefix}{body}");
+                apply_mask_suffix(&mut buf, prefix.len(), mask);
+                assert_eq!(
+                    buf,
+                    format!("{prefix}{expected}"),
+                    "mask={mask:?} body={body:?}"
+                );
+            }
+        }
+
+        let half = parse_mask("half").unwrap();
+        let quarter = parse_mask("quarter").unwrap();
+        let full = parse_mask("full").unwrap();
+        // False-match timestamp must remain intact under non-full IPv6 masks.
+        assert_eq!(
+            mask_text("at 12:34:56 from 203.0.113.42", half),
+            "at 12:34:56 from 203.0.*.*"
+        );
+        assert_eq!(
+            mask_text("at 12:34:56 from 2001:db8:1:2::1", quarter),
+            "at 12:34:56 from 2001::/16"
+        );
+        // Combined IPv4 + IPv6 masking in one pass.
+        assert_eq!(
+            mask_text("from 1.2.3.4 to 2001:db8:1:2:3:4:5:6", full),
+            "from [Masked IPv4] to Masked IPv6"
+        );
+        // Single colon short-circuits IPv6 regex without allocation.
+        let single_colon = "example:443";
+        assert!(matches!(
+            mask_text(single_colon, half),
+            Cow::Borrowed(s) if s == single_colon
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_level_downcasts_elapsed_and_h2_without_formatting() {
+        let elapsed = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert_eq!(session_level(&anyhow::Error::from(elapsed)), Level::Debug);
+
+        let elapsed_wrapped =
+            tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
+                .await
+                .unwrap_err();
+        assert_eq!(
+            session_level(&anyhow::Error::from(elapsed_wrapped).context("dial timed out")),
+            Level::Debug
+        );
+
+        let h2_no_err = h2::Error::from(h2::Reason::NO_ERROR);
+        assert_eq!(
+            session_level(&anyhow::Error::from(h2_no_err).context("h2 stream")),
+            Level::Debug
+        );
+        let h2_cancel = h2::Error::from(h2::Reason::CANCEL);
+        assert_eq!(session_level(&anyhow::Error::from(h2_cancel)), Level::Debug);
+
+        let h2_proto = h2::Error::from(h2::Reason::PROTOCOL_ERROR);
+        assert_eq!(
+            session_level(&anyhow::Error::from(h2_proto)),
+            Level::Warning
+        );
+
+        // Oversized message exercises the thread-local scratch shrink cap.
+        let huge = "x".repeat(SCRATCH_MAX_CAPACITY * 2);
+        assert_eq!(session_level(&anyhow::anyhow!("{huge}")), Level::Warning);
+        SESSION_LEVEL_SCRATCH.with(|cell| {
+            assert!(cell.borrow().capacity() <= SCRATCH_MAX_CAPACITY);
+        });
+    }
+
+    #[test]
+    fn fast_path_caches_track_apply_and_clear_accurately() {
+        let _log = crate::log::test_log_guard();
+
+        clear();
+        assert_eq!(ACCESS_FAST_PATH.load(Ordering::Acquire), FAST_SLOW_PATH);
+        assert_eq!(
+            ERROR_FAST_PATH.load(Ordering::Acquire),
+            encode_error_fast_path(FAST_STDERR, Level::Warning as u8)
+        );
+        assert!(enabled_for("any", Level::Warning));
+        assert!(!enabled_for("any", Level::Info));
+
+        // Global-only unmasked stdout access + stderr error.
+        let cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "stdout",
+            "error": "stderr",
+            "loglevel": "info",
+        }))
+        .unwrap();
+        init(&cfg).unwrap();
+        assert_eq!(ACCESS_FAST_PATH.load(Ordering::Acquire), FAST_STDOUT);
+        assert_eq!(
+            ERROR_FAST_PATH.load(Ordering::Acquire),
+            encode_error_fast_path(FAST_STDERR, Level::Info as u8)
+        );
+        assert!(enabled_for("vless-in", Level::Info));
+        assert!(!enabled_for("vless-in", Level::Debug));
+
+        // Masking disables both fast paths.
+        let masked_cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "stdout",
+            "error": "stdout",
+            "loglevel": "info",
+            "maskAddress": "half",
+        }))
+        .unwrap();
+        init(&masked_cfg).unwrap();
+        assert_eq!(ACCESS_FAST_PATH.load(Ordering::Acquire), FAST_SLOW_PATH);
+        assert_eq!(ERROR_FAST_PATH.load(Ordering::Acquire), FAST_SLOW_PATH);
+
+        // Per-inbound overrides disable both fast paths.
+        let override_cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "stdout",
+            "error": "stdout",
+            "loglevel": "warning",
+            "inbounds": [{
+                "inboundTag": ["edge"],
+                "loglevel": "debug"
+            }]
+        }))
+        .unwrap();
+        init(&override_cfg).unwrap();
+        assert_eq!(ACCESS_FAST_PATH.load(Ordering::Acquire), FAST_SLOW_PATH);
+        assert_eq!(ERROR_FAST_PATH.load(Ordering::Acquire), FAST_SLOW_PATH);
+        assert!(enabled_for("edge", Level::Debug));
+        assert!(!enabled_for("other", Level::Debug));
+
+        // File access + unmasked stdout error keeps error fast path enabled.
+        let file =
+            std::env::temp_dir().join(format!("xrust-log-fast-{}.log", uuid::Uuid::new_v4()));
+        let mixed_cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": file.to_str().unwrap(),
+            "error": "stdout",
+            "loglevel": "debug",
+        }))
+        .unwrap();
+        init(&mixed_cfg).unwrap();
+        assert_eq!(ACCESS_FAST_PATH.load(Ordering::Acquire), FAST_SLOW_PATH);
+        assert_eq!(
+            ERROR_FAST_PATH.load(Ordering::Acquire),
+            encode_error_fast_path(FAST_STDOUT, Level::Debug as u8)
+        );
+        clear();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(ACCESS_FAST_PATH.load(Ordering::Acquire), FAST_SLOW_PATH);
+        assert_eq!(
+            ERROR_FAST_PATH.load(Ordering::Acquire),
+            encode_error_fast_path(FAST_STDERR, Level::Warning as u8)
+        );
     }
 }

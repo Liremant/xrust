@@ -21,6 +21,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use bytes::BytesMut;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Semaphore, mpsc};
@@ -32,7 +33,7 @@ use crate::backend::Backend;
 use crate::routing::Target;
 use crate::{half_close, mux, udp};
 use engine::{Session, Stream};
-pub(crate) use wire::{carrier_target, datagram, packet, sentinel};
+pub(crate) use wire::{carrier_target, datagram, datagram_into, packet, sentinel};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -366,7 +367,8 @@ where
     let (replies, mut down) = mpsc::channel::<udp::Packet>(16);
     let activity = udp::Activity::new();
     let upload = async {
-        while let Ok(packet) = wire::packet(&mut read, fixed.as_ref()).await {
+        let mut slab = BytesMut::new();
+        while let Ok(packet) = wire::packet_with_slab(&mut read, fixed.as_ref(), &mut slab).await {
             activity.touch();
             if tx.send(packet).await.is_err() {
                 break;
@@ -379,15 +381,15 @@ where
         result
     };
     let download = async {
+        let mut buf = Vec::new();
         while let Some(packet) = down.recv().await {
             activity.touch();
-            write
-                .write_all(&wire::datagram(
-                    fixed.is_none().then_some(&packet.target),
-                    &packet.data,
-                )?)
-                .await
-                .context("SMUX UDP reply")?;
+            wire::datagram_into(
+                fixed.is_none().then_some(&packet.target),
+                &packet.data,
+                &mut buf,
+            )?;
+            write.write_all(&buf).await.context("SMUX UDP reply")?;
         }
         Ok(())
     };

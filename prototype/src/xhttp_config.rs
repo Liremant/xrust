@@ -310,6 +310,10 @@ pub struct Config {
     pub seq_key: String,
     pub data_place: Place,
     pub data_key: String,
+    data_header_0: Option<HeaderName>,
+    data_header_1: Option<HeaderName>,
+    data_cookie_0: String,
+    data_cookie_1: String,
     pub no_sse_header: bool,
     pub max_post: usize,
     pub max_buffered: usize,
@@ -410,6 +414,19 @@ impl Config {
                 _ => "X-Data",
             },
         );
+        let (data_header_0, data_header_1) = if matches!(data_place, Auto | Header) {
+            (
+                format!("{data_key}-0").parse::<HeaderName>().ok(),
+                format!("{data_key}-1").parse::<HeaderName>().ok(),
+            )
+        } else {
+            (None, None)
+        };
+        let (data_cookie_0, data_cookie_1) = if matches!(data_place, Auto | Cookie) {
+            (format!("{data_key}_0"), format!("{data_key}_1"))
+        } else {
+            (String::new(), String::new())
+        };
         let (path, query) = raw.path.split_once('?').unwrap_or((&raw.path, ""));
         let query = query.to_owned();
         let mut path = path.to_owned();
@@ -502,6 +519,10 @@ impl Config {
             seq_key,
             data_place,
             data_key,
+            data_header_0,
+            data_header_1,
+            data_cookie_0,
+            data_cookie_1,
             no_sse_header: raw.no_sse_header,
             download_server: raw
                 .download_settings
@@ -651,49 +672,123 @@ impl Config {
         }
         const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         // Huffman shrinks base62 by about a fifth.
-        let mut random = vec![0; (length * 5).div_ceil(4).max(1)];
-        let _ = aws_lc_rs::rand::fill(&mut random);
-        let mut value: String = random
-            .iter()
-            .map(|&byte| char::from(BASE62[usize::from(byte) % BASE62.len()]))
-            .collect();
+        let initial_len = (length * 5).div_ceil(4).max(1);
+        let mut buf = Vec::with_capacity(initial_len);
+        let mut bits = 0usize;
+        let mut remaining = initial_len;
+        while remaining > 0 {
+            let bytes = fast_rand_u64().to_le_bytes();
+            let take = remaining.min(bytes.len());
+            for &byte in &bytes[..take] {
+                let ch = BASE62[usize::from(byte) % BASE62.len()];
+                buf.push(ch);
+                bits += huffman_bits(ch);
+            }
+            remaining -= take;
+        }
         // Trim or extend until the encoded length is within the server's tolerance,
-        // as Xray does.
-        let mut filler = ['X', 'Z'].into_iter().cycle();
+        // as Xray does, updating the running Huffman bit count incrementally.
+        let mut filler = [b'X', b'Z'].into_iter().cycle();
         for _ in 0..150 {
-            let encoded = huffman_length(value.as_bytes());
+            let encoded = bits.div_ceil(8);
             if encoded.abs_diff(length) <= 2 {
                 break;
             }
             if encoded < length {
-                value.extend(filler.next());
-            } else if value.len() > 1 {
-                value.pop();
+                if let Some(ch) = filler.next() {
+                    buf.push(ch);
+                    bits += huffman_bits(ch);
+                }
+            } else if buf.len() > 1 {
+                if let Some(ch) = buf.pop() {
+                    bits -= huffman_bits(ch);
+                }
             } else {
                 break;
             }
         }
-        value
+        debug_assert_eq!(bits.div_ceil(8), huffman_length(&buf));
+        String::from_utf8(buf).expect("ASCII base62 padding")
     }
 
     /// Uplink data a packet request carries outside its body.
     pub fn header_payload(&self, headers: &HeaderMap) -> Result<Vec<u8>> {
         use base64::Engine;
+        use std::fmt::Write as _;
+
         let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let mut data = Vec::new();
-        let chunks = |read: &dyn Fn(usize) -> String| -> String {
-            (0..)
-                .map(read)
-                .take_while(|chunk| !chunk.is_empty())
-                .collect()
-        };
-        if matches!(self.data_place, Place::Auto | Place::Header) {
-            let text = chunks(&|i| header_value(headers, &format!("{}-{i}", self.data_key)));
-            data = engine.decode(text).context("invalid uplink header data")?;
+        if matches!(self.data_place, Place::Auto | Place::Header)
+            && let Some(h0) = &self.data_header_0
+            && let Some(first) = headers
+                .get(h0)
+                .and_then(|value| value.to_str().ok())
+                .filter(|chunk| !chunk.is_empty())
+        {
+            let second = self
+                .data_header_1
+                .as_ref()
+                .and_then(|h1| headers.get(h1))
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if second.is_empty() {
+                engine
+                    .decode_vec(first, &mut data)
+                    .context("invalid uplink header data")?;
+            } else {
+                let mut key = String::with_capacity(self.data_key.len() + 12);
+                key.push_str(&self.data_key);
+                key.push('-');
+                let prefix_len = key.len();
+                let mut text = String::with_capacity(first.len() + second.len());
+                text.push_str(first);
+                text.push_str(second);
+                for i in 2usize.. {
+                    key.truncate(prefix_len);
+                    let _ = write!(key, "{i}");
+                    let chunk = header_str(headers, &key);
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    text.push_str(chunk);
+                }
+                engine
+                    .decode_vec(&text, &mut data)
+                    .context("invalid uplink header data")?;
+            }
         }
-        if matches!(self.data_place, Place::Auto | Place::Cookie) {
-            let text = chunks(&|i| cookie_value(headers, &format!("{}_{i}", self.data_key)));
-            data.extend(engine.decode(text).context("invalid uplink cookie data")?);
+        if matches!(self.data_place, Place::Auto | Place::Cookie)
+            && headers.contains_key(http::header::COOKIE)
+        {
+            let first = cookie_str(headers, &self.data_cookie_0);
+            if !first.is_empty() {
+                let second = cookie_str(headers, &self.data_cookie_1);
+                if second.is_empty() {
+                    engine
+                        .decode_vec(first, &mut data)
+                        .context("invalid uplink cookie data")?;
+                } else {
+                    let mut key = String::with_capacity(self.data_key.len() + 12);
+                    key.push_str(&self.data_key);
+                    key.push('_');
+                    let prefix_len = key.len();
+                    let mut text = String::with_capacity(first.len() + second.len());
+                    text.push_str(first);
+                    text.push_str(second);
+                    for i in 2usize.. {
+                        key.truncate(prefix_len);
+                        let _ = write!(key, "{i}");
+                        let chunk = cookie_str(headers, &key);
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        text.push_str(chunk);
+                    }
+                    engine
+                        .decode_vec(&text, &mut data)
+                        .context("invalid uplink cookie data")?;
+                }
+            }
         }
         Ok(data)
     }
@@ -718,8 +813,9 @@ fn predefined_table(name: &str) -> String {
     }
 }
 
-/// Bytes of `text` in HPACK's static Huffman code (RFC 7541, appendix B).
-fn huffman_length(text: &[u8]) -> usize {
+/// Bits of `byte` in HPACK's static Huffman code (RFC 7541, appendix B).
+#[inline]
+fn huffman_bits(byte: u8) -> usize {
     // Code lengths of the printable ASCII range, space to tilde.
     const BITS: [u8; 95] = [
         6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8,
@@ -727,10 +823,12 @@ fn huffman_length(text: &[u8]) -> usize {
         7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6,
         7, 7, 7, 7, 7, 15, 11, 14, 13,
     ];
-    let bits: usize = text
-        .iter()
-        .map(|&byte| usize::from(*BITS.get(usize::from(byte).wrapping_sub(32)).unwrap_or(&28)))
-        .sum();
+    usize::from(*BITS.get(usize::from(byte).wrapping_sub(32)).unwrap_or(&28))
+}
+
+/// Bytes of `text` in HPACK's static Huffman code (RFC 7541, appendix B).
+fn huffman_length(text: &[u8]) -> usize {
+    let bits: usize = text.iter().map(|&byte| huffman_bits(byte)).sum();
     bits.div_ceil(8)
 }
 
@@ -784,10 +882,6 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn header_value(headers: &HeaderMap, name: &str) -> String {
-    header_str(headers, name).to_owned()
-}
-
 fn cookie_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers
         .get_all(http::header::COOKIE)
@@ -798,10 +892,6 @@ fn cookie_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
         .find(|(key, _)| *key == name)
         .map(|(_, value)| value)
         .unwrap_or_default()
-}
-
-fn cookie_value(headers: &HeaderMap, name: &str) -> String {
-    cookie_str(headers, name).to_owned()
 }
 
 #[cfg(test)]
@@ -941,5 +1031,56 @@ mod tests {
     fn unknown_settings_are_ignored_like_xray() {
         let config = Config::parse(json!({"path": "/p", "futureOption": 1})).unwrap();
         assert_eq!(config.path, "/p/");
+    }
+
+    #[test]
+    fn header_payload_handles_empty_single_and_multi_chunk_sources() {
+        use base64::Engine;
+        let enc = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+
+        // Auto mode with no data headers or cookies returns empty.
+        let auto = Config::parse(json!({})).unwrap();
+        assert!(auto.header_payload(&HeaderMap::new()).unwrap().is_empty());
+
+        // Single-chunk header.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-data-0", enc(b"hello").parse().unwrap());
+        assert_eq!(auto.header_payload(&headers).unwrap(), b"hello");
+
+        // Multi-chunk header + multi-chunk cookie in Auto mode.
+        let full = enc(b"hello world from header");
+        let (h0, rest) = full.split_at(8);
+        let (h1, h2) = rest.split_at(8);
+        let cfull = enc(b" and cookie");
+        let (c0, c1) = cfull.split_at(6);
+        let mut both = HeaderMap::new();
+        both.insert("x-data-0", h0.parse().unwrap());
+        both.insert("x-data-1", h1.parse().unwrap());
+        both.insert("x-data-2", h2.parse().unwrap());
+        both.insert(
+            http::header::COOKIE,
+            format!("other=1; X-Data_0={c0}; X-Data_1={c1}")
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            auto.header_payload(&both).unwrap(),
+            b"hello world from header and cookie"
+        );
+
+        // Cookie placement with single chunk.
+        let cookie_cfg =
+            Config::parse(json!({"mode": "packet-up", "uplinkDataPlacement": "cookie"})).unwrap();
+        let mut ch = HeaderMap::new();
+        ch.insert(
+            http::header::COOKIE,
+            format!("x_data_0={}", enc(b"single")).parse().unwrap(),
+        );
+        assert_eq!(cookie_cfg.header_payload(&ch).unwrap(), b"single");
+
+        // Invalid base64 still returns an error.
+        let mut bad = HeaderMap::new();
+        bad.insert("x-data-0", "!!!".parse().unwrap());
+        assert!(auto.header_payload(&bad).is_err());
     }
 }

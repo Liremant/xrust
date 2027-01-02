@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::hmac::{self, HMAC_SHA1_FOR_LEGACY_USE_ONLY};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -72,6 +72,109 @@ const MAX_WIRE_RECORD_LEN: usize = MAX_TLS_RECORD_PAYLOAD + 256;
 
 /// Read-ahead buffer capacity for `ShadowTlsStream` (holds multiple 16 KiB TLS records per read).
 const READ_AHEAD_CAPACITY: usize = 64 * 1024;
+
+/// Initial write buffer capacity for `ShadowTlsStream` (one max-sized TLS record).
+const WRITE_BUF_CAPACITY: usize = TLS_RECORD_HEADER_LEN + MAX_TLS_RECORD_PAYLOAD;
+
+/// Thread-local buffer pool bounds for `ShadowTlsStream` read/write buffers.
+const BUF_POOL_LIMIT: usize = 32;
+const MAX_POOLED_READ_CAP: usize = 128 * 1024;
+const MAX_POOLED_WRITE_CAP: usize = 64 * 1024;
+
+thread_local! {
+    static READ_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static WRITE_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_read_buf(min_cap: usize) -> Vec<u8> {
+    let target = min_cap.max(READ_AHEAD_CAPACITY);
+    let reused = READ_BUF_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(idx) = pool.iter().position(|b| b.capacity() >= target) {
+            Some(pool.swap_remove(idx))
+        } else {
+            pool.pop()
+        }
+    });
+    if let Some(mut buf) = reused {
+        buf.clear();
+        if buf.capacity() < target {
+            buf.reserve(target - buf.capacity());
+        }
+        return buf;
+    }
+    Vec::with_capacity(target)
+}
+
+fn release_read_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    let mut old = std::mem::take(buf);
+    if old.capacity() >= READ_AHEAD_CAPACITY && old.capacity() <= MAX_POOLED_READ_CAP {
+        old.clear();
+        let _ = READ_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < BUF_POOL_LIMIT {
+                pool.push(old);
+            }
+        });
+    }
+}
+
+fn take_write_buf(min_cap: usize) -> Vec<u8> {
+    let target = min_cap.max(WRITE_BUF_CAPACITY);
+    let reused = WRITE_BUF_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(idx) = pool.iter().position(|b| b.capacity() >= target) {
+            Some(pool.swap_remove(idx))
+        } else {
+            pool.pop()
+        }
+    });
+    if let Some(mut buf) = reused {
+        buf.clear();
+        if buf.capacity() < target {
+            buf.reserve(target - buf.capacity());
+        }
+        return buf;
+    }
+    Vec::with_capacity(target)
+}
+
+fn release_write_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    let mut old = std::mem::take(buf);
+    if old.capacity() >= WRITE_BUF_CAPACITY && old.capacity() <= MAX_POOLED_WRITE_CAP {
+        old.clear();
+        let _ = WRITE_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < BUF_POOL_LIMIT {
+                pool.push(old);
+            }
+        });
+    }
+}
+
+struct PooledReadBuf(Vec<u8>);
+
+impl Drop for PooledReadBuf {
+    fn drop(&mut self) {
+        release_read_buf(&mut self.0);
+    }
+}
+
+struct PooledWriteBuf(Vec<u8>);
+
+impl Drop for PooledWriteBuf {
+    fn drop(&mut self) {
+        release_write_buf(&mut self.0);
+    }
+}
 
 /// Default timeout for the initial ShadowTLS v3 handshake.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -401,6 +504,34 @@ pub async fn read_tls_record<R: AsyncRead + Unpin>(
     Ok((content_type, version, body))
 }
 
+/// Reads a single raw TLS record into a contiguous `buf` (`buf[..5]` header,
+/// `buf[5..]` body) so handshake relays can forward `&buf` with zero extra
+/// allocation or copy.
+async fn read_tls_record_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    let mut header = [0u8; TLS_RECORD_HEADER_LEN];
+    reader
+        .read_exact(&mut header)
+        .await
+        .context("read TLS record header")?;
+    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    ensure!(
+        len <= MAX_WIRE_RECORD_LEN,
+        "TLS record length {len} exceeds maximum {MAX_WIRE_RECORD_LEN}"
+    );
+    let total = TLS_RECORD_HEADER_LEN + len;
+    buf.clear();
+    buf.resize(total, 0);
+    buf[..TLS_RECORD_HEADER_LEN].copy_from_slice(&header);
+    reader
+        .read_exact(&mut buf[TLS_RECORD_HEADER_LEN..])
+        .await
+        .context("read TLS record body")?;
+    Ok(())
+}
+
 /// Encodes a raw TLS record into `dst`.
 pub fn encode_tls_record(content_type: u8, version: [u8; 2], payload: &[u8], dst: &mut BytesMut) {
     dst.put_u8(content_type);
@@ -678,6 +809,28 @@ pub fn frame_app_data_record(
     Ok(())
 }
 
+fn frame_app_data_record_vec(
+    hmac: &mut ShadowTlsHmac,
+    payload: &[u8],
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(
+        payload.len() <= MAX_APP_DATA_CHUNK,
+        "ApplicationData payload {} exceeds max chunk {}",
+        payload.len(),
+        MAX_APP_DATA_CHUNK
+    );
+    let tag = hmac.sign_and_advance(payload);
+    let record_len = (HMAC_TAG_LEN + payload.len()) as u16;
+    dst.reserve(TLS_RECORD_HEADER_LEN + HMAC_TAG_LEN + payload.len());
+    dst.push(TLS_CONTENT_APPLICATION_DATA);
+    dst.extend_from_slice(&TLS_RECORD_VERSION);
+    dst.extend_from_slice(&record_len.to_be_bytes());
+    dst.extend_from_slice(&tag);
+    dst.extend_from_slice(payload);
+    Ok(())
+}
+
 /// Verifies and unwraps a ShadowTLS v3 ApplicationData record body (`[hmac_tag[4], payload]`).
 pub fn unframe_app_data_body<'a>(
     hmac: &mut ShadowTlsHmac,
@@ -714,13 +867,15 @@ pub struct ShadowTlsStream<S> {
     /// - `[plain_pos..plain_end]`: verified plaintext awaiting delivery to the caller
     /// - `[wire_pos..wire_end]`: unread raw TLS wire bytes fetched from `inner`
     ///
-    /// Invariant: `0 <= plain_pos <= plain_end <= wire_pos <= wire_end == read_buf.len()`.
-    read_buf: Vec<u8>,
+    /// Invariant: `0 <= plain_pos <= plain_end <= wire_pos <= wire_end == read_buf.0.len()`.
+    read_buf: PooledReadBuf,
     plain_pos: usize,
     plain_end: usize,
     wire_pos: usize,
     wire_end: usize,
-    encoded_write_buf: BytesMut,
+    encoded_write_buf: PooledWriteBuf,
+    write_pos: usize,
+    pending_err: Option<io::Error>,
     eof: bool,
 }
 
@@ -737,12 +892,43 @@ impl<S> ShadowTlsStream<S> {
             inner,
             read_hmac,
             write_hmac,
-            read_buf: initial_read_data,
+            read_buf: PooledReadBuf(initial_read_data),
             plain_pos: 0,
             plain_end: initial_len,
             wire_pos: initial_len,
             wire_end: initial_len,
-            encoded_write_buf: BytesMut::new(),
+            encoded_write_buf: PooledWriteBuf(Vec::new()),
+            write_pos: 0,
+            pending_err: None,
+            eof: false,
+        }
+    }
+
+    /// Creates a `ShadowTlsStream` reusing an already-read raw TLS record buffer whose
+    /// verified plaintext starts at `plain_start`.
+    fn from_raw_initial(
+        inner: S,
+        read_hmac: ShadowTlsHmac,
+        write_hmac: ShadowTlsHmac,
+        raw: Vec<u8>,
+        plain_start: usize,
+    ) -> Self {
+        let total_len = raw.len();
+        if plain_start >= total_len {
+            return Self::new(inner, read_hmac, write_hmac, Vec::new());
+        }
+        Self {
+            inner,
+            read_hmac,
+            write_hmac,
+            read_buf: PooledReadBuf(raw),
+            plain_pos: plain_start,
+            plain_end: total_len,
+            wire_pos: total_len,
+            wire_end: total_len,
+            encoded_write_buf: PooledWriteBuf(Vec::new()),
+            write_pos: 0,
+            pending_err: None,
             eof: false,
         }
     }
@@ -777,132 +963,182 @@ impl<S: AsyncRead + Unpin + Send> AsyncRead for ShadowTlsStream<S> {
             return Poll::Ready(Ok(()));
         }
 
+        if let Some(err) = this.pending_err.take() {
+            return Poll::Ready(Err(err));
+        }
+
+        let mut bytes_read = 0usize;
+
         loop {
             // 1. Serve any already-verified plaintext directly from `read_buf[plain_pos..plain_end]`.
             if this.plain_pos < this.plain_end {
                 let avail = this.plain_end - this.plain_pos;
                 let to_copy = avail.min(buf.remaining());
-                buf.put_slice(&this.read_buf[this.plain_pos..this.plain_pos + to_copy]);
+                buf.put_slice(&this.read_buf.0[this.plain_pos..this.plain_pos + to_copy]);
                 this.plain_pos += to_copy;
+                bytes_read += to_copy;
                 if this.plain_pos == this.plain_end {
                     if this.wire_pos == this.wire_end {
                         this.plain_pos = 0;
                         this.plain_end = 0;
                         this.wire_pos = 0;
                         this.wire_end = 0;
-                        this.read_buf.clear();
+                        this.read_buf.0.clear();
                     } else {
                         this.plain_pos = this.wire_pos;
                         this.plain_end = this.wire_pos;
                     }
                 }
-                return Poll::Ready(Ok(()));
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
             }
 
             if this.eof {
+                if bytes_read == 0 && this.wire_pos == this.wire_end {
+                    release_read_buf(&mut this.read_buf.0);
+                    this.plain_pos = 0;
+                    this.plain_end = 0;
+                    this.wire_pos = 0;
+                    this.wire_end = 0;
+                }
                 return Poll::Ready(Ok(()));
             }
 
-            // 2. Try to parse and verify a complete TLS record from buffered wire bytes.
-            let buffered = this.wire_end - this.wire_pos;
-            if buffered >= TLS_RECORD_HEADER_LEN {
-                let hdr = &this.read_buf[this.wire_pos..this.wire_pos + TLS_RECORD_HEADER_LEN];
+            // 2. Consume all complete buffered TLS records while `buf.remaining() > 0`.
+            while buf.remaining() > 0 {
+                let buffered = this.wire_end - this.wire_pos;
+                if buffered < TLS_RECORD_HEADER_LEN {
+                    break;
+                }
+                let hdr = &this.read_buf.0[this.wire_pos..this.wire_pos + TLS_RECORD_HEADER_LEN];
                 let content_type = hdr[0];
                 let record_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
                 if record_len > MAX_WIRE_RECORD_LEN {
-                    return Poll::Ready(Err(io::Error::new(
+                    let err = io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("ShadowTLS record length {record_len} exceeds limit"),
-                    )));
+                    );
+                    if bytes_read > 0 {
+                        this.pending_err = Some(err);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(err));
                 }
                 let total_len = TLS_RECORD_HEADER_LEN + record_len;
-                if buffered >= total_len {
-                    let body_start = this.wire_pos + TLS_RECORD_HEADER_LEN;
-                    let body_end = this.wire_pos + total_len;
-                    this.wire_pos = body_end;
+                if buffered < total_len {
+                    break;
+                }
 
-                    match content_type {
-                        TLS_CONTENT_APPLICATION_DATA => {
-                            if record_len < HMAC_TAG_LEN {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "ShadowTLS ApplicationData record too short for HMAC tag",
-                                )));
-                            }
-                            let mut tag = [0u8; HMAC_TAG_LEN];
-                            tag.copy_from_slice(
-                                &this.read_buf[body_start..body_start + HMAC_TAG_LEN],
+                let body_start = this.wire_pos + TLS_RECORD_HEADER_LEN;
+                let body_end = this.wire_pos + total_len;
+                this.wire_pos = body_end;
+
+                match content_type {
+                    TLS_CONTENT_APPLICATION_DATA => {
+                        if record_len < HMAC_TAG_LEN {
+                            let err = io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "ShadowTLS ApplicationData record too short for HMAC tag",
                             );
-                            let payload_start = body_start + HMAC_TAG_LEN;
-                            let payload = &this.read_buf[payload_start..body_end];
-                            if !this.read_hmac.verify_and_advance_in_place(&tag, payload) {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "ShadowTLS ApplicationData HMAC-SHA1 verification failed",
-                                )));
+                            if bytes_read > 0 {
+                                this.pending_err = Some(err);
+                                return Poll::Ready(Ok(()));
                             }
-
-                            // Empty ApplicationData payload: valid HMAC, keep reading.
-                            if payload_start == body_end {
-                                if this.wire_pos == this.wire_end {
-                                    this.plain_pos = 0;
-                                    this.plain_end = 0;
-                                    this.wire_pos = 0;
-                                    this.wire_end = 0;
-                                    this.read_buf.clear();
-                                } else {
-                                    this.plain_pos = this.wire_pos;
-                                    this.plain_end = this.wire_pos;
-                                }
-                                continue;
-                            }
-
-                            let avail = body_end - payload_start;
-                            let to_copy = avail.min(buf.remaining());
-                            buf.put_slice(&this.read_buf[payload_start..payload_start + to_copy]);
-                            if to_copy < avail {
-                                this.plain_pos = payload_start + to_copy;
-                                this.plain_end = body_end;
-                            } else if this.wire_pos == this.wire_end {
-                                this.plain_pos = 0;
-                                this.plain_end = 0;
-                                this.wire_pos = 0;
-                                this.wire_end = 0;
-                                this.read_buf.clear();
-                            } else {
-                                this.plain_pos = this.wire_pos;
-                                this.plain_end = this.wire_pos;
-                            }
-                            return Poll::Ready(Ok(()));
+                            return Poll::Ready(Err(err));
                         }
-                        TLS_CONTENT_CHANGE_CIPHER_SPEC => {
-                            // Ignore middlebox compatibility ChangeCipherSpec records.
+                        let mut tag = [0u8; HMAC_TAG_LEN];
+                        tag.copy_from_slice(
+                            &this.read_buf.0[body_start..body_start + HMAC_TAG_LEN],
+                        );
+                        let payload_start = body_start + HMAC_TAG_LEN;
+                        let payload = &this.read_buf.0[payload_start..body_end];
+                        if !this.read_hmac.verify_and_advance_in_place(&tag, payload) {
+                            let err = io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "ShadowTLS ApplicationData HMAC-SHA1 verification failed",
+                            );
+                            if bytes_read > 0 {
+                                this.pending_err = Some(err);
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(err));
+                        }
+
+                        // Empty ApplicationData payload: valid HMAC, keep reading.
+                        if payload_start == body_end {
                             if this.wire_pos == this.wire_end {
                                 this.plain_pos = 0;
                                 this.plain_end = 0;
                                 this.wire_pos = 0;
                                 this.wire_end = 0;
-                                this.read_buf.clear();
+                                this.read_buf.0.clear();
                             } else {
                                 this.plain_pos = this.wire_pos;
                                 this.plain_end = this.wire_pos;
                             }
                             continue;
                         }
-                        TLS_CONTENT_ALERT => {
-                            this.eof = true;
+
+                        let avail = body_end - payload_start;
+                        let to_copy = avail.min(buf.remaining());
+                        buf.put_slice(&this.read_buf.0[payload_start..payload_start + to_copy]);
+                        bytes_read += to_copy;
+                        if to_copy < avail {
+                            this.plain_pos = payload_start + to_copy;
+                            this.plain_end = body_end;
                             return Poll::Ready(Ok(()));
-                        }
-                        other => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "unexpected TLS record type 0x{other:02x} in ShadowTLS stream"
-                                ),
-                            )));
+                        } else if this.wire_pos == this.wire_end {
+                            this.plain_pos = 0;
+                            this.plain_end = 0;
+                            this.wire_pos = 0;
+                            this.wire_end = 0;
+                            this.read_buf.0.clear();
+                        } else {
+                            this.plain_pos = this.wire_pos;
+                            this.plain_end = this.wire_pos;
                         }
                     }
+                    TLS_CONTENT_CHANGE_CIPHER_SPEC => {
+                        // Ignore middlebox compatibility ChangeCipherSpec records.
+                        if this.wire_pos == this.wire_end {
+                            this.plain_pos = 0;
+                            this.plain_end = 0;
+                            this.wire_pos = 0;
+                            this.wire_end = 0;
+                            this.read_buf.0.clear();
+                        } else {
+                            this.plain_pos = this.wire_pos;
+                            this.plain_end = this.wire_pos;
+                        }
+                    }
+                    TLS_CONTENT_ALERT => {
+                        this.eof = true;
+                        release_read_buf(&mut this.read_buf.0);
+                        this.plain_pos = 0;
+                        this.plain_end = 0;
+                        this.wire_pos = 0;
+                        this.wire_end = 0;
+                        return Poll::Ready(Ok(()));
+                    }
+                    other => {
+                        let err = io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unexpected TLS record type 0x{other:02x} in ShadowTLS stream"),
+                        );
+                        if bytes_read > 0 {
+                            this.pending_err = Some(err);
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(err));
+                    }
                 }
+            }
+
+            // If any plaintext was already delivered to `buf`, return immediately
+            // rather than polling `inner` (which could return `Poll::Pending` or EOF).
+            if bytes_read > 0 {
+                return Poll::Ready(Ok(()));
             }
 
             // 3. Need more wire bytes from `inner` to complete the next TLS record.
@@ -912,23 +1148,23 @@ impl<S: AsyncRead + Unpin + Send> AsyncRead for ShadowTlsStream<S> {
                 this.plain_end = 0;
                 this.wire_pos = 0;
                 this.wire_end = 0;
-                this.read_buf.clear();
+                this.read_buf.0.clear();
             } else if this.wire_pos > 0 {
                 let rem = this.wire_end - this.wire_pos;
                 let needed_total = if rem >= TLS_RECORD_HEADER_LEN {
                     let record_len = u16::from_be_bytes([
-                        this.read_buf[this.wire_pos + 3],
-                        this.read_buf[this.wire_pos + 4],
+                        this.read_buf.0[this.wire_pos + 3],
+                        this.read_buf.0[this.wire_pos + 4],
                     ]) as usize;
                     TLS_RECORD_HEADER_LEN + record_len
                 } else {
                     TLS_RECORD_HEADER_LEN
                 };
-                let tail_space = this.read_buf.capacity() - this.wire_end;
+                let tail_space = this.read_buf.0.capacity() - this.wire_end;
                 let still_needed = needed_total.saturating_sub(rem);
                 if tail_space < still_needed || tail_space < 4096 {
-                    this.read_buf.copy_within(this.wire_pos..this.wire_end, 0);
-                    this.read_buf.truncate(rem);
+                    this.read_buf.0.copy_within(this.wire_pos..this.wire_end, 0);
+                    this.read_buf.0.truncate(rem);
                     this.plain_pos = 0;
                     this.plain_end = 0;
                     this.wire_pos = 0;
@@ -936,22 +1172,49 @@ impl<S: AsyncRead + Unpin + Send> AsyncRead for ShadowTlsStream<S> {
                 }
             }
 
-            if this.read_buf.capacity() < READ_AHEAD_CAPACITY {
-                this.read_buf
-                    .reserve(READ_AHEAD_CAPACITY - this.read_buf.len());
+            if this.read_buf.0.capacity() < READ_AHEAD_CAPACITY {
+                if this.read_buf.0.is_empty() {
+                    this.read_buf.0 = take_read_buf(READ_AHEAD_CAPACITY);
+                } else {
+                    let needed = READ_AHEAD_CAPACITY - this.read_buf.0.len();
+                    this.read_buf.0.reserve(needed);
+                }
             }
 
-            let spare = this.read_buf.spare_capacity_mut();
+            let spare = this.read_buf.0.spare_capacity_mut();
             let mut rb = ReadBuf::uninit(spare);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    if this.wire_pos == this.wire_end {
+                        release_read_buf(&mut this.read_buf.0);
+                        this.plain_pos = 0;
+                        this.plain_end = 0;
+                        this.wire_pos = 0;
+                        this.wire_end = 0;
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    if this.wire_pos == this.wire_end {
+                        release_read_buf(&mut this.read_buf.0);
+                        this.plain_pos = 0;
+                        this.plain_end = 0;
+                        this.wire_pos = 0;
+                        this.wire_end = 0;
+                    }
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {
                     let n = rb.filled().len();
                     if n == 0 {
                         let rem = this.wire_end - this.wire_pos;
                         if rem == 0 {
                             this.eof = true;
+                            release_read_buf(&mut this.read_buf.0);
+                            this.plain_pos = 0;
+                            this.plain_end = 0;
+                            this.wire_pos = 0;
+                            this.wire_end = 0;
                             return Poll::Ready(Ok(()));
                         }
                         let msg = if rem < TLS_RECORD_HEADER_LEN {
@@ -962,9 +1225,9 @@ impl<S: AsyncRead + Unpin + Send> AsyncRead for ShadowTlsStream<S> {
                         return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg)));
                     }
                     // SAFETY: `poll_read` initialized `n` bytes at the start of `spare`,
-                    // and `this.read_buf.len() == this.wire_end`.
+                    // and `this.read_buf.0.len() == this.wire_end`.
                     unsafe {
-                        this.read_buf.set_len(this.wire_end + n);
+                        this.read_buf.0.set_len(this.wire_end + n);
                     }
                     this.wire_end += n;
                 }
@@ -982,8 +1245,10 @@ impl<S: AsyncWrite + Unpin + Send> AsyncWrite for ShadowTlsStream<S> {
         let this = self.get_mut();
 
         // Flush any pending encoded bytes first to avoid unbounded buffering.
-        while !this.encoded_write_buf.is_empty() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.encoded_write_buf) {
+        while this.write_pos < this.encoded_write_buf.0.len() {
+            match Pin::new(&mut this.inner)
+                .poll_write(cx, &this.encoded_write_buf.0[this.write_pos..])
+            {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
@@ -993,9 +1258,13 @@ impl<S: AsyncWrite + Unpin + Send> AsyncWrite for ShadowTlsStream<S> {
                     )));
                 }
                 Poll::Ready(Ok(n)) => {
-                    this.encoded_write_buf.advance(n);
+                    this.write_pos += n;
                 }
             }
+        }
+        if this.write_pos > 0 {
+            this.encoded_write_buf.0.clear();
+            this.write_pos = 0;
         }
 
         if buf.is_empty() {
@@ -1004,12 +1273,18 @@ impl<S: AsyncWrite + Unpin + Send> AsyncWrite for ShadowTlsStream<S> {
 
         let chunk_len = buf.len().min(MAX_APP_DATA_CHUNK);
         let chunk = &buf[..chunk_len];
-        frame_app_data_record(&mut this.write_hmac, chunk, &mut this.encoded_write_buf)
+        let needed = TLS_RECORD_HEADER_LEN + HMAC_TAG_LEN + chunk_len;
+        if this.encoded_write_buf.0.capacity() < needed {
+            this.encoded_write_buf.0 = take_write_buf(needed);
+        }
+        frame_app_data_record_vec(&mut this.write_hmac, chunk, &mut this.encoded_write_buf.0)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
         // Best-effort immediate write of the newly framed record.
-        while !this.encoded_write_buf.is_empty() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.encoded_write_buf) {
+        while this.write_pos < this.encoded_write_buf.0.len() {
+            match Pin::new(&mut this.inner)
+                .poll_write(cx, &this.encoded_write_buf.0[this.write_pos..])
+            {
                 Poll::Pending => break,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
@@ -1019,9 +1294,13 @@ impl<S: AsyncWrite + Unpin + Send> AsyncWrite for ShadowTlsStream<S> {
                     )));
                 }
                 Poll::Ready(Ok(n)) => {
-                    this.encoded_write_buf.advance(n);
+                    this.write_pos += n;
                 }
             }
+        }
+        if this.write_pos == this.encoded_write_buf.0.len() {
+            this.encoded_write_buf.0.clear();
+            this.write_pos = 0;
         }
 
         Poll::Ready(Ok(chunk_len))
@@ -1029,8 +1308,10 @@ impl<S: AsyncWrite + Unpin + Send> AsyncWrite for ShadowTlsStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        while !this.encoded_write_buf.is_empty() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.encoded_write_buf) {
+        while this.write_pos < this.encoded_write_buf.0.len() {
+            match Pin::new(&mut this.inner)
+                .poll_write(cx, &this.encoded_write_buf.0[this.write_pos..])
+            {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
@@ -1040,10 +1321,12 @@ impl<S: AsyncWrite + Unpin + Send> AsyncWrite for ShadowTlsStream<S> {
                     )));
                 }
                 Poll::Ready(Ok(n)) => {
-                    this.encoded_write_buf.advance(n);
+                    this.write_pos += n;
                 }
             }
         }
+        this.write_pos = 0;
+        release_write_buf(&mut this.encoded_write_buf.0);
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -1167,16 +1450,18 @@ impl ShadowTlsInbound {
         Fut: std::future::Future<Output = Result<H>>,
     {
         let deadline = tokio::time::Instant::now() + handshake_timeout;
+        let mut raw_rec = Vec::new();
 
-        // 1. Read initial TLS record (expected ClientHello).
-        let (ct, ver, ch_body) = tokio::time::timeout_at(deadline, read_tls_record(&mut client))
+        // 1. Read initial TLS record (expected ClientHello) into a single contiguous
+        //    buffer (`[..5]` header, `[5..]` body) so forwarding writes `&raw_rec` directly.
+        tokio::time::timeout_at(deadline, read_tls_record_into(&mut client, &mut raw_rec))
             .await
             .map_err(|_| anyhow::anyhow!("ShadowTLS handshake timed out reading ClientHello"))??;
-        let mut raw_ch = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + ch_body.len());
-        encode_tls_record(ct, ver, &ch_body, &mut raw_ch);
+        let ct = raw_rec[0];
+        let ch_body = &raw_rec[TLS_RECORD_HEADER_LEN..];
 
         let parsed_ch = if ct == TLS_CONTENT_HANDSHAKE {
-            parse_client_hello(&ch_body).ok()
+            parse_client_hello(ch_body).ok()
         } else {
             None
         };
@@ -1196,7 +1481,7 @@ impl ShadowTlsInbound {
             .map_err(|_| {
                 anyhow::anyhow!("ShadowTLS handshake timed out connecting to handshake server")
             })??;
-        tokio::time::timeout_at(deadline, hs_stream.write_all(&raw_ch))
+        tokio::time::timeout_at(deadline, hs_stream.write_all(&raw_rec))
             .await
             .map_err(|_| anyhow::anyhow!("ShadowTLS handshake timed out forwarding ClientHello"))?
             .context("forward ClientHello to handshake server")?;
@@ -1204,6 +1489,7 @@ impl ShadowTlsInbound {
 
         // 3. If unauthenticated, transparently proxy everything to handshake_server.
         let Some(user_idx) = matched_idx else {
+            drop(raw_rec);
             let _ = tokio::io::copy_bidirectional(&mut client, &mut hs_stream).await;
             return Ok(ShadowTlsAcceptResult::FallbackCompleted);
         };
@@ -1211,37 +1497,32 @@ impl ShadowTlsInbound {
         let user_key = &self.user_keys[user_idx];
 
         // 4. Relay handshake from handshake_server -> client to capture ServerHello & ServerRandom.
-        let mut server_random: Option<[u8; SERVER_RANDOM_LEN]> = None;
-        loop {
-            let (s_ct, s_ver, s_body) =
-                tokio::time::timeout_at(deadline, read_tls_record(&mut hs_stream))
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("ShadowTLS handshake timed out reading ServerHello")
-                    })??;
-            let mut raw_rec = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + s_body.len());
-            encode_tls_record(s_ct, s_ver, &s_body, &mut raw_rec);
+        let server_random = loop {
+            tokio::time::timeout_at(deadline, read_tls_record_into(&mut hs_stream, &mut raw_rec))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("ShadowTLS handshake timed out reading ServerHello")
+                })??;
             tokio::time::timeout_at(deadline, client.write_all(&raw_rec))
                 .await
                 .map_err(|_| anyhow::anyhow!("ShadowTLS handshake timed out relaying ServerHello"))?
                 .context("relay handshake server record to client")?;
             client.flush().await.ok();
 
+            let s_ct = raw_rec[0];
+            let s_body = &raw_rec[TLS_RECORD_HEADER_LEN..];
             if s_ct == TLS_CONTENT_HANDSHAKE && s_body.first() == Some(&TLS_HANDSHAKE_SERVER_HELLO)
             {
-                let sh = parse_server_hello(&s_body)?;
+                let sh = parse_server_hello(s_body)?;
                 if self.config.strict_mode && !sh.is_tls13 {
                     // Strict mode requires TLS 1.3; fall back transparently.
+                    drop(raw_rec);
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut hs_stream).await;
                     return Ok(ShadowTlsAcceptResult::FallbackCompleted);
                 }
-                server_random = Some(sh.server_random);
-                break;
+                break sh.server_random;
             }
-        }
-
-        let server_random = server_random
-            .ok_or_else(|| anyhow::anyhow!("handshake server did not send ServerHello"))?;
+        };
 
         // 5. Initialize rolling HMACs from precomputed user key + ServerRandom.
         let mut read_hmac = ShadowTlsHmac::with_key(user_key, &server_random);
@@ -1250,31 +1531,34 @@ impl ShadowTlsInbound {
         // 6. Wait for client's first ApplicationData record carrying a valid ShadowTLS HMAC tag.
         //    Any non-ApplicationData records (e.g. ChangeCipherSpec) are forwarded to hs_stream.
         loop {
-            let (c_ct, c_ver, c_body) =
-                tokio::time::timeout_at(deadline, read_tls_record(&mut client))
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "ShadowTLS handshake timed out waiting for client ApplicationData"
-                        )
-                    })??;
+            tokio::time::timeout_at(deadline, read_tls_record_into(&mut client, &mut raw_rec))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "ShadowTLS handshake timed out waiting for client ApplicationData"
+                    )
+                })??;
+            let c_ct = raw_rec[0];
+            let c_body = &raw_rec[TLS_RECORD_HEADER_LEN..];
             if c_ct == TLS_CONTENT_APPLICATION_DATA {
-                if let Ok(payload) = unframe_app_data_body(&mut read_hmac, &c_body) {
-                    let initial_data = payload.to_vec();
+                if unframe_app_data_body(&mut read_hmac, c_body).is_ok() {
                     drop(hs_stream);
-                    let stream = ShadowTlsStream::new(client, read_hmac, write_hmac, initial_data);
+                    let stream = ShadowTlsStream::from_raw_initial(
+                        client,
+                        read_hmac,
+                        write_hmac,
+                        raw_rec,
+                        TLS_RECORD_HEADER_LEN + HMAC_TAG_LEN,
+                    );
                     return Ok(ShadowTlsAcceptResult::Authenticated { user, stream });
                 } else {
                     // HMAC mismatch -> active probe / replay; fall back transparently.
-                    let mut raw_rec = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + c_body.len());
-                    encode_tls_record(c_ct, c_ver, &c_body, &mut raw_rec);
                     let _ = hs_stream.write_all(&raw_rec).await;
+                    drop(raw_rec);
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut hs_stream).await;
                     return Ok(ShadowTlsAcceptResult::FallbackCompleted);
                 }
             } else {
-                let mut raw_rec = BytesMut::with_capacity(TLS_RECORD_HEADER_LEN + c_body.len());
-                encode_tls_record(c_ct, c_ver, &c_body, &mut raw_rec);
                 hs_stream
                     .write_all(&raw_rec)
                     .await
@@ -1334,10 +1618,13 @@ impl ShadowTlsOutbound {
             .context("flush ShadowTLS ClientHello")?;
 
         // Read ServerHello to obtain ServerRandom.
+        let mut raw_rec = Vec::new();
         let server_random = loop {
-            let (ct, _ver, body) = read_tls_record(&mut stream).await?;
+            read_tls_record_into(&mut stream, &mut raw_rec).await?;
+            let ct = raw_rec[0];
+            let body = &raw_rec[TLS_RECORD_HEADER_LEN..];
             if ct == TLS_CONTENT_HANDSHAKE && body.first() == Some(&TLS_HANDSHAKE_SERVER_HELLO) {
-                let sh = parse_server_hello(&body)?;
+                let sh = parse_server_hello(body)?;
                 if self.config.strict_mode && !sh.is_tls13 {
                     bail!("ShadowTLS strict mode: server did not negotiate TLS 1.3");
                 }

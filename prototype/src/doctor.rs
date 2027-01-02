@@ -8,13 +8,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::process::Command;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
+use tokio::process::Command;
 use tokio::time::timeout;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -140,6 +142,13 @@ impl DoctorReport {
     pub fn format_json(&self) -> Result<String> {
         serde_json::to_string_pretty(self).context("failed to serialize doctor report")
     }
+
+    fn merge(&mut self, other: DoctorReport) {
+        self.errors += other.errors;
+        self.warnings += other.warnings;
+        self.infos += other.infos;
+        self.findings.extend(other.findings);
+    }
 }
 
 impl Default for DoctorReport {
@@ -254,9 +263,9 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
 
     let mut config_meta = ConfigMeta::default();
 
-    // 1. Config diagnostics
+    // 1. Config static diagnostics (populates `config_meta` for downstream checks)
     if let Some(path) = &opts.config_path {
-        check_config_file(path, opts, io_timeout, &mut config_meta, &mut report).await;
+        load_and_analyze_config_file(path, opts.lang, &mut config_meta, &mut report).await;
     } else {
         report.push(
             Severity::Info,
@@ -269,20 +278,56 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
         );
     }
 
+    // Run independent async config network, system, firewall, and web-server checks
+    // concurrently, then merge findings in deterministic section order.
+    let config_net_fut = async {
+        let mut sub = DoctorReport::new();
+        if !opts.offline {
+            check_config_network_targets(&config_meta, io_timeout, opts.lang, &mut sub).await;
+        }
+        sub
+    };
+    let ntp_fut = async {
+        let mut sub = DoctorReport::new();
+        check_ntp_sync(io_timeout, opts.lang, &mut sub).await;
+        sub
+    };
+    let dns_fut = async {
+        let mut sub = DoctorReport::new();
+        if !opts.offline {
+            check_dns_resolution(io_timeout, opts.lang, &mut sub).await;
+        }
+        sub
+    };
+    let fw_fut = async {
+        let mut sub = DoctorReport::new();
+        let fw_active = check_firewall(io_timeout, opts.lang, &mut sub).await;
+        check_listening_exposure(&config_meta, fw_active, opts.lang, &mut sub);
+        sub
+    };
+    let web_fut = async {
+        let mut sub = DoctorReport::new();
+        check_web_servers(&config_meta, io_timeout, opts.lang, &mut sub).await;
+        sub
+    };
+
+    let (config_net_report, ntp_report, dns_report, fw_report, web_report) =
+        tokio::join!(config_net_fut, ntp_fut, dns_fut, fw_fut, web_fut);
+
+    // 1b. Config network diagnostics (REALITY & fallback targets)
+    report.merge(config_net_report);
+
     // 2. System / OS diagnostics
     check_sysctl(config_meta.uses_tun_or_tproxy, opts.lang, &mut report);
     check_fd_limits(opts.lang, &mut report);
-    check_ntp_sync(opts.lang, &mut report);
-    if !opts.offline {
-        check_dns_resolution(io_timeout, opts.lang, &mut report).await;
-    }
+    report.merge(ntp_report);
+    report.merge(dns_report);
 
     // 3. Firewall diagnostics
-    let fw_active = check_firewall(opts.lang, &mut report);
-    check_listening_exposure(&config_meta, fw_active, opts.lang, &mut report);
+    report.merge(fw_report);
 
     // 4. Web-server / reverse proxy diagnostics
-    check_web_servers(&config_meta, opts.lang, &mut report);
+    report.merge(web_report);
 
     report
 }
@@ -296,18 +341,17 @@ struct ConfigMeta {
     uses_tun_or_tproxy: bool,
     inbound_ports: Vec<(String, u16, String)>, // (listen, port, protocol)
     exposed_unauth_ports: Vec<(String, u16, String)>,
-    reality_targets: Vec<(String, String)>, // (tag, dest)
+    reality_targets: Vec<(String, String)>,  // (tag, dest)
     fallback_targets: Vec<(String, String)>, // (tag, dest)
 }
 
-async fn check_config_file(
+async fn load_and_analyze_config_file(
     path: &str,
-    opts: &DoctorOptions,
-    io_timeout: Duration,
+    lang: Lang,
     meta: &mut ConfigMeta,
     report: &mut DoctorReport,
 ) {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match tokio::fs::read_to_string(path).await {
         Ok(s) => s,
         Err(e) => {
             report.push(
@@ -316,7 +360,7 @@ async fn check_config_file(
                 "config.read_failed",
                 format!(
                     "{}: {path} ({e})",
-                    opts.lang.pick("failed to read config", "ошибка чтения конфигурации")
+                    lang.pick("failed to read config", "ошибка чтения конфигурации")
                 ),
             );
             return;
@@ -332,7 +376,7 @@ async fn check_config_file(
                 "config.parse_failed",
                 format!(
                     "{}: {path} ({e})",
-                    opts.lang.pick("invalid JSON syntax", "ошибка синтаксиса JSON")
+                    lang.pick("invalid JSON syntax", "ошибка синтаксиса JSON")
                 ),
             );
             return;
@@ -345,19 +389,36 @@ async fn check_config_file(
         "config.loaded",
         format!(
             "{}: {path}",
-            opts.lang.pick("loaded config", "конфигурация загружена")
+            lang.pick("loaded config", "конфигурация загружена")
         ),
     );
 
-    analyze_config_value(&root, opts.lang, meta, report);
+    analyze_config_value(&root, lang, meta, report);
+}
 
-    if !opts.offline {
-        for (tag, dest) in &meta.reality_targets {
-            probe_reality_target(tag, dest, io_timeout, opts.lang, report).await;
-        }
-        for (tag, dest) in &meta.fallback_targets {
-            check_fallback_target(tag, dest, io_timeout, opts.lang, report).await;
-        }
+async fn check_config_network_targets(
+    meta: &ConfigMeta,
+    io_timeout: Duration,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    let reality_futs = meta.reality_targets.iter().map(|(tag, dest)| async move {
+        let mut sub = DoctorReport::new();
+        probe_reality_target(tag, dest, io_timeout, lang, &mut sub).await;
+        sub
+    });
+    let fallback_futs = meta.fallback_targets.iter().map(|(tag, dest)| async move {
+        let mut sub = DoctorReport::new();
+        check_fallback_target(tag, dest, io_timeout, lang, &mut sub).await;
+        sub
+    });
+    let (reality_reports, fallback_reports) =
+        tokio::join!(join_all(reality_futs), join_all(fallback_futs));
+    for sub in reality_reports {
+        report.merge(sub);
+    }
+    for sub in fallback_reports {
+        report.merge(sub);
     }
 }
 
@@ -406,7 +467,13 @@ fn analyze_config_value(
                         .push((listen.clone(), port, protocol.clone()));
                     let proto_family = if matches!(
                         protocol.as_str(),
-                        "hysteria" | "hysteria2" | "tuic" | "wireguard"
+                        "hysteria"
+                            | "hysteria2"
+                            | "tuic"
+                            | "tuic5"
+                            | "wireguard"
+                            | "masque"
+                            | "shadowquic"
                     ) {
                         "udp"
                     } else {
@@ -424,7 +491,26 @@ fn analyze_config_value(
                                 lang.pick("port conflict", "конфликт порта")
                             ),
                         );
-                    } else if norm_listen != "0.0.0.0" {
+                    } else if norm_listen == "0.0.0.0" {
+                        for ((existing_listen, existing_port, existing_proto), prev_tag) in
+                            &bound_ports
+                        {
+                            if existing_listen != "0.0.0.0"
+                                && *existing_port == port
+                                && existing_proto == proto_family
+                            {
+                                report.push(
+                                    Severity::Error,
+                                    "config",
+                                    "config.port_conflict",
+                                    format!(
+                                        "{}: {norm_listen}:{port}/{proto_family} overlaps {existing_listen}:{port}/{proto_family} ({prev_tag}, {tag})",
+                                        lang.pick("port conflict", "конфликт порта")
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
                         let wild_key = ("0.0.0.0".to_owned(), port, proto_family.to_owned());
                         if let Some(prev_tag) = bound_ports.get(&wild_key) {
                             report.push(
@@ -452,8 +538,11 @@ fn analyze_config_value(
                                 .and_then(Value::as_str)
                                 .is_some_and(|a| a == "password");
                         if !has_auth && protocol != "dokodemo-door" {
-                            meta.exposed_unauth_ports
-                                .push((listen.clone(), port, protocol.clone()));
+                            meta.exposed_unauth_ports.push((
+                                listen.clone(),
+                                port,
+                                protocol.clone(),
+                            ));
                         }
                     }
                 }
@@ -545,10 +634,7 @@ fn analyze_config_value(
 
             // Shadowsocks weak cipher check
             if protocol == "shadowsocks" {
-                if let Some(method) = inbound
-                    .pointer("/settings/method")
-                    .and_then(Value::as_str)
-                {
+                if let Some(method) = inbound.pointer("/settings/method").and_then(Value::as_str) {
                     check_ss_cipher(&tag, method, lang, report);
                 }
                 if let Some(clients) = inbound
@@ -621,13 +707,18 @@ fn analyze_config_value(
 
 fn extract_ports(v: &Value) -> Vec<u16> {
     match v {
-        Value::Number(n) => n.as_u64().and_then(|p| u16::try_from(p).ok()).into_iter().collect(),
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .into_iter()
+            .collect(),
         Value::String(s) => {
             let mut ports = Vec::new();
             for part in s.split(',') {
                 let part = part.trim();
                 if let Some((a, b)) = part.split_once('-') {
-                    if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                    if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+                    {
                         for p in start..=end.min(start.saturating_add(64)) {
                             ports.push(p);
                         }
@@ -650,16 +741,24 @@ fn normalize_listen(listen: &str) -> String {
 }
 
 pub(crate) fn is_loopback_addr(addr: &str) -> bool {
-    let host = addr
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(addr)
-        .trim()
-        .trim_matches(['[', ']']);
-    if host.eq_ignore_ascii_case("localhost") {
+    let trimmed = addr.trim();
+    if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    if let Some((host, _)) = trimmed.rsplit_once(':') {
+        let host = host.trim().trim_matches(['[', ']']);
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        return host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    false
 }
 
 fn check_tls_settings(tag: &str, tls: &Value, lang: Lang, report: &mut DoctorReport) {
@@ -678,7 +777,9 @@ fn check_tls_settings(tag: &str, tls: &Value, lang: Lang, report: &mut DoctorRep
     }
     if let Some(ciphers) = tls.get("cipherSuites").and_then(Value::as_str) {
         let upper = ciphers.to_ascii_uppercase();
-        for weak in ["RC4", "3DES", "DES", "NULL", "EXPORT", "MD5", "SHA1", "_CBC_"] {
+        for weak in [
+            "RC4", "3DES", "DES", "NULL", "EXPORT", "MD5", "SHA1", "_CBC_",
+        ] {
             if upper.contains(weak) {
                 report.push(
                     Severity::Warning,
@@ -727,7 +828,10 @@ fn check_cert_file(tag: &str, cert_file: &str, lang: Lang, report: &mut DoctorRe
                 "config.tls_cert_missing",
                 format!(
                     "{tag}: {} ({cert_file}: {e})",
-                    lang.pick("TLS certificateFile unreadable", "не удалось прочитать сертификат TLS")
+                    lang.pick(
+                        "TLS certificateFile unreadable",
+                        "не удалось прочитать сертификат TLS"
+                    )
                 ),
             );
             return;
@@ -767,7 +871,10 @@ fn check_cert_der_validity(
             "config.tls_cert_invalid",
             format!(
                 "{tag}: {} ({label})",
-                lang.pick("failed to parse X.509 certificate", "ошибка разбора сертификата X.509")
+                lang.pick(
+                    "failed to parse X.509 certificate",
+                    "ошибка разбора сертификата X.509"
+                )
             ),
         );
         return;
@@ -782,7 +889,10 @@ fn check_cert_der_validity(
             "config.tls_cert_expired",
             format!(
                 "{tag}: {} ({label}, notAfter={})",
-                lang.pick("TLS certificate expired", "срок действия сертификата TLS истёк"),
+                lang.pick(
+                    "TLS certificate expired",
+                    "срок действия сертификата TLS истёк"
+                ),
                 cert.validity().not_after
             ),
         );
@@ -880,7 +990,10 @@ fn check_reality_settings(
             "config.reality_missing_dest",
             format!(
                 "{tag}: {}",
-                lang.pick("REALITY dest/target is empty", "REALITY dest/target не задан")
+                lang.pick(
+                    "REALITY dest/target is empty",
+                    "REALITY dest/target не задан"
+                )
             ),
         );
     } else {
@@ -897,7 +1010,10 @@ fn check_ss_cipher(tag: &str, method: &str, lang: Lang, report: &mut DoctorRepor
             "config.ss_cipher_none",
             format!(
                 "{tag}: {} ({method})",
-                lang.pick("unencrypted Shadowsocks cipher", "нешифрованный метод Shadowsocks")
+                lang.pick(
+                    "unencrypted Shadowsocks cipher",
+                    "нешифрованный метод Shadowsocks"
+                )
             ),
         );
     } else if matches!(
@@ -984,22 +1100,37 @@ fn check_clash_api(
             );
         }
     }
-    if let Some((_, port_str)) = controller.rsplit_once(':') {
-        if let Ok(port) = port_str.parse::<u16>() {
-            let norm = normalize_listen(controller.rsplit_once(':').map(|(h, _)| h).unwrap_or(""));
-            if let Some(prev) = bound_ports
-                .get(&(norm, port, "tcp".to_owned()))
-                .or_else(|| bound_ports.get(&("0.0.0.0".to_owned(), port, "tcp".to_owned())))
-            {
-                report.push(
-                    Severity::Error,
-                    "config",
-                    "config.port_conflict",
-                    format!(
-                        "{}: clash_api {controller} conflicts with {prev}",
-                        lang.pick("port conflict", "конфликт порта")
-                    ),
-                );
+    if controller
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_err()
+    {
+        if let Some((host, port_str)) = controller.rsplit_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                let norm = normalize_listen(host);
+                let conflict_prev = if norm == "0.0.0.0" {
+                    bound_ports.iter().find_map(|((_, p, proto), prev)| {
+                        (*p == port && proto == "tcp").then_some(prev)
+                    })
+                } else {
+                    bound_ports
+                        .get(&(norm, port, "tcp".to_owned()))
+                        .or_else(|| {
+                            bound_ports.get(&("0.0.0.0".to_owned(), port, "tcp".to_owned()))
+                        })
+                };
+                if let Some(prev) = conflict_prev {
+                    report.push(
+                        Severity::Error,
+                        "config",
+                        "config.port_conflict",
+                        format!(
+                            "{}: clash_api {controller} conflicts with {prev}",
+                            lang.pick("port conflict", "конфликт порта")
+                        ),
+                    );
+                }
             }
         }
     }
@@ -1114,7 +1245,10 @@ async fn probe_reality_target(
                 "config.reality_dest_timeout",
                 format!(
                     "{tag}: {} ({dest})",
-                    lang.pick("REALITY target DNS timed out", "таймаут DNS для REALITY target")
+                    lang.pick(
+                        "REALITY target DNS timed out",
+                        "таймаут DNS для REALITY target"
+                    )
                 ),
             );
             return;
@@ -1178,7 +1312,10 @@ fn evaluate_reality_ping(
             "config.reality_no_h2",
             format!(
                 "{tag}: {dest} {} (alpn={})",
-                lang.pick("does not negotiate HTTP/2 (h2)", "не поддерживает HTTP/2 (h2)"),
+                lang.pick(
+                    "does not negotiate HTTP/2 (h2)",
+                    "не поддерживает HTTP/2 (h2)"
+                ),
                 outcome.alpn
             ),
         );
@@ -1205,7 +1342,10 @@ fn evaluate_reality_ping(
             "config.reality_high_latency",
             format!(
                 "{tag}: {dest} {} ({rtt_ms}ms > {REALITY_LATENCY_WARN_MS}ms)",
-                lang.pick("high REALITY target latency", "высокая задержка до REALITY target")
+                lang.pick(
+                    "high REALITY target latency",
+                    "высокая задержка до REALITY target"
+                )
             ),
         );
     }
@@ -1286,7 +1426,10 @@ async fn check_fallback_target(
                 "fallback.tcp_timeout",
                 format!(
                     "{tag}: {} ({addr})",
-                    lang.pick("fallback target timed out", "таймаут подключения к fallback")
+                    lang.pick(
+                        "fallback target timed out",
+                        "таймаут подключения к fallback"
+                    )
                 ),
             );
         }
@@ -1309,7 +1452,9 @@ struct SysctlSnapshot {
 }
 
 fn read_proc_sys(path: &str) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
 }
 
 fn check_sysctl(uses_tun_or_tproxy: bool, lang: Lang, report: &mut DoctorReport) {
@@ -1385,9 +1530,7 @@ fn evaluate_sysctl(
                 Severity::Warning,
                 "system",
                 "system.rmem_max",
-                format!(
-                    "net.core.rmem_max={rmem} (< {MIN_RMEM_WMEM_BYTES})"
-                ),
+                format!("net.core.rmem_max={rmem} (< {MIN_RMEM_WMEM_BYTES})"),
             );
         }
     }
@@ -1397,9 +1540,7 @@ fn evaluate_sysctl(
                 Severity::Warning,
                 "system",
                 "system.wmem_max",
-                format!(
-                    "net.core.wmem_max={wmem} (< {MIN_RMEM_WMEM_BYTES})"
-                ),
+                format!("net.core.wmem_max={wmem} (< {MIN_RMEM_WMEM_BYTES})"),
             );
         }
     }
@@ -1493,15 +1634,26 @@ fn evaluate_fd_limit(soft: u64, hard: u64, lang: Lang, report: &mut DoctorReport
     }
 }
 
-fn check_ntp_sync(lang: Lang, report: &mut DoctorReport) {
-    if let Some(out) = run_cmd_capture("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]) {
+async fn check_ntp_sync(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
+    let (timedatectl_out, chronyc_out) = tokio::join!(
+        run_cmd_capture(
+            "timedatectl",
+            &["show", "-p", "NTPSynchronized", "--value"],
+            io_timeout,
+        ),
+        run_cmd_capture("chronyc", &["tracking"], io_timeout),
+    );
+    if let Some(out) = timedatectl_out {
         let val = out.trim();
         if val == "yes" {
             report.push(
                 Severity::Info,
                 "system",
                 "system.ntp_synced",
-                lang.pick("NTP clock synchronized", "системные часы синхронизированы по NTP"),
+                lang.pick(
+                    "NTP clock synchronized",
+                    "системные часы синхронизированы по NTP",
+                ),
             );
         } else if val == "no" {
             report.push(
@@ -1516,7 +1668,7 @@ fn check_ntp_sync(lang: Lang, report: &mut DoctorReport) {
         }
         return;
     }
-    if let Some(out) = run_cmd_capture("chronyc", &["tracking"]) {
+    if let Some(out) = chronyc_out {
         if out.contains("Leap status     : Normal") || out.contains("Stratum") {
             report.push(
                 Severity::Info,
@@ -1633,25 +1785,32 @@ impl FirewallState {
     }
 }
 
-fn detect_firewall() -> FirewallState {
+async fn detect_firewall(io_timeout: Duration) -> FirewallState {
+    let (ufw_out, fwd_out, nft_out, ipt_out) = tokio::join!(
+        run_cmd_capture("ufw", &["status"], io_timeout),
+        run_cmd_capture("firewall-cmd", &["--state"], io_timeout),
+        run_cmd_capture("nft", &["list", "ruleset"], io_timeout),
+        run_cmd_capture("iptables", &["-S"], io_timeout),
+    );
+
     let mut st = FirewallState::default();
 
-    if let Some(out) = run_cmd_capture("ufw", &["status"]) {
+    if let Some(out) = ufw_out {
         if out.to_ascii_lowercase().contains("status: active") {
             st.ufw_active = true;
         }
     }
-    if let Some(out) = run_cmd_capture("firewall-cmd", &["--state"]) {
+    if let Some(out) = fwd_out {
         if out.trim().eq_ignore_ascii_case("running") {
             st.firewalld_active = true;
         }
     }
-    if let Some(out) = run_cmd_capture("nft", &["list", "ruleset"]) {
+    if let Some(out) = nft_out {
         if out.contains("chain ") {
             st.nftables_active = true;
         }
     }
-    if let Some(out) = run_cmd_capture("iptables", &["-S"]) {
+    if let Some(out) = ipt_out {
         let non_default = out
             .lines()
             .any(|l| l.starts_with("-A ") || (l.starts_with("-P ") && !l.ends_with("ACCEPT")));
@@ -1663,8 +1822,8 @@ fn detect_firewall() -> FirewallState {
     st
 }
 
-fn check_firewall(lang: Lang, report: &mut DoctorReport) -> bool {
-    let st = detect_firewall();
+async fn check_firewall(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) -> bool {
+    let st = detect_firewall(io_timeout).await;
     evaluate_firewall(&st, lang, report);
     st.any_active()
 }
@@ -1725,8 +1884,16 @@ fn check_listening_exposure(
 // Web-server / reverse proxy diagnostics
 // ---------------------------------------------------------------------------
 
-fn check_web_servers(meta: &ConfigMeta, lang: Lang, report: &mut DoctorReport) {
-    let detected = detect_web_server_processes();
+async fn check_web_servers(
+    meta: &ConfigMeta,
+    io_timeout: Duration,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    let (detected, occupied_ports) = tokio::join!(
+        detect_web_server_processes(io_timeout),
+        detect_listening_web_ports(io_timeout),
+    );
     if detected.is_empty() {
         report.push(
             Severity::Info,
@@ -1744,14 +1911,16 @@ fn check_web_servers(meta: &ConfigMeta, lang: Lang, report: &mut DoctorReport) {
             "webserver.detected",
             format!(
                 "{}: {}",
-                lang.pick("detected web-server processes", "обнаружены процессы веб-серверов"),
+                lang.pick(
+                    "detected web-server processes",
+                    "обнаружены процессы веб-серверов"
+                ),
                 detected.join(", ")
             ),
         );
     }
 
     // Check port 80/443 bindings via ss or lsof
-    let occupied_ports = detect_listening_web_ports();
     for (listen, port, proto) in &meta.inbound_ports {
         if (*port == 80 || *port == 443) && occupied_ports.contains(port) {
             report.push(
@@ -1770,13 +1939,18 @@ fn check_web_servers(meta: &ConfigMeta, lang: Lang, report: &mut DoctorReport) {
     }
 }
 
-fn detect_web_server_processes() -> Vec<String> {
+async fn detect_web_server_processes(io_timeout: Duration) -> Vec<String> {
     let targets = ["nginx", "caddy", "apache2", "httpd", "haproxy"];
     let mut found = HashSet::new();
 
-    if let Some(out) = run_cmd_capture("ps", &["-eo", "comm="]) {
+    if let Some(out) = run_cmd_capture("ps", &["-eo", "comm="], io_timeout).await {
         for line in out.lines() {
-            let name = line.trim().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            let name = line
+                .trim()
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
             for &t in &targets {
                 if name == t {
                     found.insert(t.to_owned());
@@ -1790,9 +1964,9 @@ fn detect_web_server_processes() -> Vec<String> {
     list
 }
 
-fn detect_listening_web_ports() -> HashSet<u16> {
+async fn detect_listening_web_ports(io_timeout: Duration) -> HashSet<u16> {
     let mut ports = HashSet::new();
-    if let Some(out) = run_cmd_capture("ss", &["-tlnH"]) {
+    if let Some(out) = run_cmd_capture("ss", &["-tlnH"], io_timeout).await {
         for line in out.lines() {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if let Some(local) = cols.get(3) {
@@ -1809,8 +1983,10 @@ fn detect_listening_web_ports() -> HashSet<u16> {
     ports
 }
 
-fn run_cmd_capture(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+async fn run_cmd_capture(program: &str, args: &[&str], io_timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    let output = timeout(io_timeout, cmd.output()).await.ok()?.ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if output.status.success() || !stdout.is_empty() {
         Some(stdout)
@@ -1874,9 +2050,15 @@ pub fn parse_probe_args(args: &[String]) -> Result<ProbeOptions> {
                 lang = Lang::parse(val)?;
             }
             _ => {
-                if let Some(val) = arg.strip_prefix("--sni=").or_else(|| arg.strip_prefix("-sni=")) {
+                if let Some(val) = arg
+                    .strip_prefix("--sni=")
+                    .or_else(|| arg.strip_prefix("-sni="))
+                {
                     sni = Some(val.to_owned());
-                } else if let Some(val) = arg.strip_prefix("--lang=").or_else(|| arg.strip_prefix("-lang=")) {
+                } else if let Some(val) = arg
+                    .strip_prefix("--lang=")
+                    .or_else(|| arg.strip_prefix("-lang="))
+                {
                     lang = Lang::parse(val)?;
                 } else if let Some(val) = arg
                     .strip_prefix("--timeout=")
@@ -1955,7 +2137,8 @@ pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
 
     // 1. DNS
     let t_dns = Instant::now();
-    let addrs: Vec<SocketAddr> = match timeout(io_timeout, tokio::net::lookup_host(&addr_str)).await {
+    let addrs: Vec<SocketAddr> = match timeout(io_timeout, tokio::net::lookup_host(&addr_str)).await
+    {
         Ok(Ok(iter)) => iter.collect(),
         Ok(Err(e)) => {
             report.findings.push(Finding {
@@ -1964,7 +2147,8 @@ pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
                 code: "probe.dns_failed".to_owned(),
                 message: format!(
                     "{}: {addr_str} ({e})",
-                    opts.lang.pick("DNS resolution failed", "ошибка DNS-разрешения")
+                    opts.lang
+                        .pick("DNS resolution failed", "ошибка DNS-разрешения")
                 ),
             });
             return report;
@@ -1976,7 +2160,8 @@ pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
                 code: "probe.dns_timeout".to_owned(),
                 message: format!(
                     "{}: {addr_str}",
-                    opts.lang.pick("DNS resolution timed out", "таймаут DNS-разрешения")
+                    opts.lang
+                        .pick("DNS resolution timed out", "таймаут DNS-разрешения")
                 ),
             });
             return report;
@@ -1992,7 +2177,8 @@ pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
             code: "probe.dns_empty".to_owned(),
             message: format!(
                 "{}: {addr_str}",
-                opts.lang.pick("DNS returned no addresses", "DNS не вернул адресов")
+                opts.lang
+                    .pick("DNS returned no addresses", "DNS не вернул адресов")
             ),
         });
         return report;
@@ -2035,7 +2221,8 @@ pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
                 code: "probe.tcp_failed".to_owned(),
                 message: format!(
                     "{}: {connect_addr} ({e})",
-                    opts.lang.pick("TCP connect failed", "ошибка подключения TCP")
+                    opts.lang
+                        .pick("TCP connect failed", "ошибка подключения TCP")
                 ),
             });
             return report;
@@ -2047,7 +2234,8 @@ pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
                 code: "probe.tcp_timeout".to_owned(),
                 message: format!(
                     "{}: {connect_addr}",
-                    opts.lang.pick("TCP connect timed out", "таймаут подключения TCP")
+                    opts.lang
+                        .pick("TCP connect timed out", "таймаут подключения TCP")
                 ),
             });
             return report;
@@ -2106,7 +2294,8 @@ pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
                     code: "probe.no_h2".to_owned(),
                     message: format!(
                         "{} (alpn={})",
-                        opts.lang.pick("HTTP/2 (h2) not negotiated", "HTTP/2 (h2) не согласован"),
+                        opts.lang
+                            .pick("HTTP/2 (h2) not negotiated", "HTTP/2 (h2) не согласован"),
                         outcome.alpn
                     ),
                 });
@@ -2134,7 +2323,8 @@ pub async fn execute_probe(opts: &ProbeOptions) -> ProbeReport {
                 code: "probe.tls_failed".to_owned(),
                 message: format!(
                     "{}: {e}",
-                    opts.lang.pick("TLS handshake failed", "ошибка TLS-рукопожатия")
+                    opts.lang
+                        .pick("TLS handshake failed", "ошибка TLS-рукопожатия")
                 ),
             });
         }
@@ -2159,7 +2349,11 @@ fn format_probe_text(report: &ProbeReport, lang: Lang) -> String {
     } else {
         lang.pick("reality_suitable=false", "reality_suitable=false")
     };
-    let _ = writeln!(&mut out, "[Info] [probe] target={} {verdict}", report.target);
+    let _ = writeln!(
+        &mut out,
+        "[Info] [probe] target={} {verdict}",
+        report.target
+    );
     out
 }
 
@@ -2251,17 +2445,29 @@ mod tests {
         assert!(codes.contains("config.port_conflict"), "{codes:?}");
         assert!(codes.contains("config.vless_missing_vision"), "{codes:?}");
         assert!(codes.contains("config.vless_missing_sniffing"), "{codes:?}");
-        assert!(codes.contains("config.reality_missing_private_key"), "{codes:?}");
-        assert!(codes.contains("config.reality_empty_short_ids"), "{codes:?}");
+        assert!(
+            codes.contains("config.reality_missing_private_key"),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains("config.reality_empty_short_ids"),
+            "{codes:?}"
+        );
         assert!(codes.contains("config.reality_max_time_diff"), "{codes:?}");
         assert!(codes.contains("config.ss_weak_cipher"), "{codes:?}");
-        assert!(codes.contains("config.clash_api_unauthenticated"), "{codes:?}");
+        assert!(
+            codes.contains("config.clash_api_unauthenticated"),
+            "{codes:?}"
+        );
         assert!(codes.contains("config.timeout_handshake"), "{codes:?}");
         assert!(codes.contains("config.timeout_conn_idle"), "{codes:?}");
         assert!(codes.contains("config.timeout_half_close"), "{codes:?}");
 
         let text = report.format_text(Lang::En);
-        assert!(!has_cyrillic(&text), "English output must not contain Cyrillic: {text}");
+        assert!(
+            !has_cyrillic(&text),
+            "English output must not contain Cyrillic: {text}"
+        );
         assert!(text.contains("[Error]"));
         assert!(text.contains("[Warning]"));
         assert!(text.contains("[Info]"));
@@ -2339,13 +2545,198 @@ mod tests {
 
     #[test]
     fn doctor_split_host_port_and_loopback() {
-        assert_eq!(split_host_port("example.com", 443), ("example.com".to_owned(), 443));
-        assert_eq!(split_host_port("example.com:8443", 443), ("example.com".to_owned(), 8443));
+        assert_eq!(
+            split_host_port("example.com", 443),
+            ("example.com".to_owned(), 443)
+        );
+        assert_eq!(
+            split_host_port("example.com:8443", 443),
+            ("example.com".to_owned(), 8443)
+        );
         assert_eq!(split_host_port("[::1]:443", 443), ("::1".to_owned(), 443));
-        assert!(is_loopback_addr("127.0.0.1:9090"));
+        assert!(is_loopback_addr("::1"));
+        assert!(is_loopback_addr("[::1]"));
+        assert!(is_loopback_addr("[::1]:443"));
         assert!(is_loopback_addr("[::1]:9090"));
-        assert!(is_loopback_addr("localhost:9090"));
+        assert!(is_loopback_addr("127.0.0.1"));
+        assert!(is_loopback_addr("127.0.0.1:443"));
+        assert!(is_loopback_addr("127.0.0.1:9090"));
+        assert!(is_loopback_addr("localhost"));
+        assert!(is_loopback_addr("localhost:443"));
+        assert!(is_loopback_addr("LOCALHOST:9090"));
+        assert!(!is_loopback_addr("0.0.0.0"));
         assert!(!is_loopback_addr("0.0.0.0:9090"));
+        assert!(!is_loopback_addr("::"));
+        assert!(!is_loopback_addr("[::]:443"));
+    }
+
+    #[test]
+    fn doctor_symmetric_wildcard_port_conflict() {
+        // Specific listen before wildcard must be detected just like wildcard before specific.
+        let cfg_specific_first = json!({
+            "inbounds": [
+                {
+                    "tag": "local-in",
+                    "listen": "127.0.0.1",
+                    "port": 443,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true }
+                },
+                {
+                    "tag": "wild-in",
+                    "listen": "0.0.0.0",
+                    "port": 443,
+                    "protocol": "trojan"
+                }
+            ]
+        });
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg_specific_first, Lang::En, &mut meta, &mut report);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "config.port_conflict"),
+            "expected symmetric wildcard port conflict, got: {:?}",
+            report.findings
+        );
+
+        let cfg_wild_first = json!({
+            "inbounds": [
+                {
+                    "tag": "wild-in",
+                    "listen": "0.0.0.0",
+                    "port": 443,
+                    "protocol": "trojan"
+                },
+                {
+                    "tag": "local-in",
+                    "listen": "127.0.0.1",
+                    "port": 443,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true }
+                }
+            ]
+        });
+        let mut meta2 = ConfigMeta::default();
+        let mut report2 = DoctorReport::new();
+        analyze_config_value(&cfg_wild_first, Lang::En, &mut meta2, &mut report2);
+        assert!(
+            report2
+                .findings
+                .iter()
+                .any(|f| f.code == "config.port_conflict"),
+            "expected wildcard-first port conflict, got: {:?}",
+            report2.findings
+        );
+
+        // IPv6 loopback followed by IPv6 wildcard (:: normalizes to 0.0.0.0)
+        let cfg_v6_symmetric = json!({
+            "inbounds": [
+                {
+                    "tag": "v6-local",
+                    "listen": "::1",
+                    "port": 8443,
+                    "protocol": "trojan"
+                },
+                {
+                    "tag": "v6-wild",
+                    "listen": "::",
+                    "port": 8443,
+                    "protocol": "trojan"
+                }
+            ]
+        });
+        let mut meta3 = ConfigMeta::default();
+        let mut report3 = DoctorReport::new();
+        analyze_config_value(&cfg_v6_symmetric, Lang::En, &mut meta3, &mut report3);
+        assert!(
+            report3
+                .findings
+                .iter()
+                .any(|f| f.code == "config.port_conflict"),
+            "expected IPv6 symmetric wildcard conflict, got: {:?}",
+            report3.findings
+        );
+    }
+
+    #[test]
+    fn doctor_udp_protocol_family_classification() {
+        // TCP 443 + MASQUE/TUIC5/ShadowQUIC UDP 443 should NOT conflict with TCP.
+        for udp_proto in ["masque", "tuic5", "shadowquic"] {
+            let cfg_ok = json!({
+                "inbounds": [
+                    {
+                        "tag": "tcp-in",
+                        "listen": "0.0.0.0",
+                        "port": 443,
+                        "protocol": "trojan"
+                    },
+                    {
+                        "tag": "udp-in",
+                        "listen": "0.0.0.0",
+                        "port": 443,
+                        "protocol": udp_proto
+                    }
+                ]
+            });
+            let mut meta = ConfigMeta::default();
+            let mut report = DoctorReport::new();
+            analyze_config_value(&cfg_ok, Lang::En, &mut meta, &mut report);
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "config.port_conflict"),
+                "TCP 443 + {udp_proto} UDP 443 must not conflict, got: {:?}",
+                report.findings
+            );
+        }
+
+        // Hysteria2 UDP 443 + MASQUE/TUIC5/ShadowQUIC UDP 443 MUST conflict.
+        for udp_proto in ["masque", "tuic5", "shadowquic"] {
+            let cfg_conflict = json!({
+                "inbounds": [
+                    {
+                        "tag": "hy2-in",
+                        "listen": "0.0.0.0",
+                        "port": 443,
+                        "protocol": "hysteria2"
+                    },
+                    {
+                        "tag": "udp-in",
+                        "listen": "0.0.0.0",
+                        "port": 443,
+                        "protocol": udp_proto
+                    }
+                ]
+            });
+            let mut meta = ConfigMeta::default();
+            let mut report = DoctorReport::new();
+            analyze_config_value(&cfg_conflict, Lang::En, &mut meta, &mut report);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "config.port_conflict"),
+                "hysteria2 UDP 443 + {udp_proto} UDP 443 must conflict, got: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_run_cmd_capture_enforces_timeout() {
+        let start = Instant::now();
+        let out = run_cmd_capture("sleep", &["10"], Duration::from_millis(100)).await;
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "run_cmd_capture did not respect timeout: {:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]

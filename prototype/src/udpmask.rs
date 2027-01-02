@@ -407,17 +407,86 @@ impl Obfs {
 /// The fragments of one gecko handshake packet.
 struct Partial {
     chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+    total_len: usize,
     deadline: Instant,
+    generation: u64,
 }
 
 #[derive(Default)]
 struct Reassembly {
     packets: HashMap<(SocketAddr, u8), Partial>,
+    per_source: HashMap<SocketAddr, u8>,
+    /// FIFO expiry/eviction queue ordered by insertion deadline. `generation`
+    /// disambiguates a reused `(SocketAddr, u8)` key after completion/expiry.
+    expiry: VecDeque<(Instant, (SocketAddr, u8), u64)>,
+    next_gen: u64,
 }
 
 impl Reassembly {
+    fn remove_packet(&mut self, key: &(SocketAddr, u8)) -> Option<Partial> {
+        let removed = self.packets.remove(key)?;
+        if let std::collections::hash_map::Entry::Occupied(mut count) = self.per_source.entry(key.0)
+        {
+            let value = count.get_mut();
+            *value = value.saturating_sub(1);
+            if *value == 0 {
+                count.remove();
+            }
+        }
+        Some(removed)
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some(&(deadline, key, generation)) = self.expiry.front() {
+            if deadline > now {
+                break;
+            }
+            self.expiry.pop_front();
+            if self
+                .packets
+                .get(&key)
+                .is_some_and(|p| p.generation == generation)
+            {
+                self.remove_packet(&key);
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((_, key, generation)) = self.expiry.pop_front() {
+            if self
+                .packets
+                .get(&key)
+                .is_some_and(|p| p.generation == generation)
+            {
+                self.remove_packet(&key);
+                return;
+            }
+        }
+        if let Some(&key) = self.packets.keys().next() {
+            self.remove_packet(&key);
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        let limit = self.packets.len().saturating_mul(2).max(64);
+        if self.expiry.len() <= limit {
+            return;
+        }
+        self.expiry.retain(|&(_, key, generation)| {
+            self.packets
+                .get(&key)
+                .is_some_and(|p| p.generation == generation)
+        });
+    }
+
     /// Takes one frame; the whole packet once its last fragment is in.
     fn push(&mut self, from: SocketAddr, frame: &[u8]) -> Option<Vec<u8>> {
+        self.push_at(from, frame, Instant::now())
+    }
+
+    fn push_at(&mut self, from: SocketAddr, frame: &[u8], now: Instant) -> Option<Vec<u8>> {
         let gecko::Frame {
             msg_id: id,
             index,
@@ -426,31 +495,33 @@ impl Reassembly {
         } = gecko::parse_frame(frame)?;
         let key = (from, id);
         // An expired partial must not be completed by a later message reusing the id.
-        if self
-            .packets
-            .get(&key)
-            .is_some_and(|p| p.deadline <= Instant::now())
-        {
-            self.packets.remove(&key);
+        if self.packets.get(&key).is_some_and(|p| p.deadline <= now) {
+            self.remove_packet(&key);
         }
         if !self.packets.contains_key(&key) {
-            let now = Instant::now();
-            self.packets.retain(|_, partial| partial.deadline > now);
-            if self.packets.keys().filter(|key| key.0 == from).count() >= MAX_PER_SOURCE {
+            self.purge_expired(now);
+            if usize::from(self.per_source.get(&from).copied().unwrap_or(0)) >= MAX_PER_SOURCE {
                 return None;
             }
-            if self.packets.len() >= MAX_REASSEMBLY {
-                let oldest = self.packets.iter().min_by_key(|entry| entry.1.deadline)?;
-                let oldest = *oldest.0;
-                self.packets.remove(&oldest);
+            while self.packets.len() >= MAX_REASSEMBLY {
+                self.evict_oldest();
             }
+            self.next_gen = self.next_gen.wrapping_add(1);
+            let generation = self.next_gen;
+            let deadline = now + gecko::REASSEMBLY_TTL;
             self.packets.insert(
                 key,
                 Partial {
                     chunks: vec![None; usize::from(total)],
-                    deadline: now + gecko::REASSEMBLY_TTL,
+                    received: 0,
+                    total_len: 0,
+                    deadline,
+                    generation,
                 },
             );
+            *self.per_source.entry(from).or_insert(0) += 1;
+            self.expiry.push_back((deadline, key, generation));
+            self.maybe_compact();
         }
         let partial = self.packets.get_mut(&key)?;
         if partial.chunks.len() != usize::from(total) {
@@ -461,11 +532,18 @@ impl Reassembly {
             return None;
         }
         *slot = Some(data.to_vec());
-        if partial.chunks.iter().any(Option::is_none) {
+        partial.received += 1;
+        partial.total_len += data.len();
+        if partial.received < partial.chunks.len() {
             return None;
         }
-        let whole = self.packets.remove(&key)?;
-        Some(whole.chunks.into_iter().flatten().flatten().collect())
+        let whole = self.remove_packet(&key)?;
+        self.maybe_compact();
+        let mut out = Vec::with_capacity(whole.total_len);
+        for chunk in whole.chunks.into_iter().flatten() {
+            out.extend_from_slice(&chunk);
+        }
+        Some(out)
     }
 }
 
@@ -1164,6 +1242,76 @@ mod tests {
             b"hello world"
         );
         assert!(reassembly.packets.is_empty());
+        assert!(reassembly.per_source.is_empty());
+    }
+
+    #[test]
+    fn gecko_reassembly_enforces_per_source_limit_expiry_and_eviction() {
+        let mut reassembly = Reassembly::default();
+        let from: SocketAddr = "127.0.0.1:42".parse().unwrap();
+        let t0 = Instant::now();
+        let make_frame = |id: u8, index: u8, data: &[u8]| {
+            let mut frame = vec![0x80, id, index << 4 | 2, 0, 0];
+            frame.extend_from_slice(data);
+            frame
+        };
+        // Fill up to MAX_PER_SOURCE partials for `from`.
+        for id in 0..MAX_PER_SOURCE as u8 {
+            assert!(
+                reassembly
+                    .push_at(from, &make_frame(id, 0, b"a"), t0)
+                    .is_none()
+            );
+        }
+        assert_eq!(reassembly.packets.len(), MAX_PER_SOURCE);
+        assert_eq!(
+            reassembly.per_source.get(&from),
+            Some(&(MAX_PER_SOURCE as u8))
+        );
+
+        // An extra message from the same source is rejected while others are live.
+        assert!(
+            reassembly
+                .push_at(from, &make_frame(99, 0, b"x"), t0)
+                .is_none()
+        );
+        assert!(!reassembly.packets.contains_key(&(from, 99)));
+
+        // Completing one message frees its per-source slot immediately.
+        assert_eq!(
+            reassembly
+                .push_at(from, &make_frame(0, 1, b"b"), t0)
+                .unwrap(),
+            b"ab"
+        );
+        assert_eq!(
+            reassembly.per_source.get(&from),
+            Some(&((MAX_PER_SOURCE - 1) as u8))
+        );
+        assert!(
+            reassembly
+                .push_at(from, &make_frame(99, 0, b"x"), t0)
+                .is_none()
+        );
+        assert!(reassembly.packets.contains_key(&(from, 99)));
+
+        // After TTL, expired partials are purged in O(1) amortized and new ids succeed.
+        let t1 = t0 + gecko::REASSEMBLY_TTL + Duration::from_secs(1);
+        assert!(
+            reassembly
+                .push_at(from, &make_frame(1, 0, b"new-"), t1)
+                .is_none()
+        );
+        assert_eq!(reassembly.packets.len(), 1);
+        assert_eq!(reassembly.per_source.get(&from), Some(&1));
+        assert_eq!(
+            reassembly
+                .push_at(from, &make_frame(1, 1, b"msg"), t1)
+                .unwrap(),
+            b"new-msg"
+        );
+        assert!(reassembly.packets.is_empty());
+        assert!(reassembly.per_source.is_empty());
     }
 
     #[test]

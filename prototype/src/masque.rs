@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::routing::{Host, Target};
-use crate::state::Traffic;
+use crate::state::{Meter, Traffic};
 
 // ---------------------------------------------------------------------------
 // Protocol Constants (RFC 9297, RFC 9298, RFC 9484)
@@ -58,12 +58,27 @@ pub const CONTEXT_ID_DEFAULT: u64 = 0;
 pub const MAX_VARINT: u64 = (1 << 62) - 1;
 
 const MAX_CAPSULE_LEN: usize = 65_536;
+const MAX_CAPSULE_BUF_LEN: usize = MAX_CAPSULE_LEN + 16;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_MTU: u16 = 1280;
 
 // ---------------------------------------------------------------------------
 // QUIC Variable-Length Integer Encoding (RFC 9000 §16)
 // ---------------------------------------------------------------------------
+
+/// Encoded byte length of a QUIC variable-length integer (RFC 9000 §16).
+#[inline]
+pub fn varint_len(v: u64) -> usize {
+    if v < (1 << 6) {
+        1
+    } else if v < (1 << 14) {
+        2
+    } else if v < (1 << 30) {
+        4
+    } else {
+        8
+    }
+}
 
 /// Encode a QUIC variable-length integer into `buf`.
 pub fn encode_varint(val: u64, buf: &mut BytesMut) -> Result<()> {
@@ -103,8 +118,13 @@ pub fn decode_varint(src: &[u8]) -> Result<Option<(u64, usize)>> {
 // ---------------------------------------------------------------------------
 
 /// Encode an HTTP/3 Datagram payload: `Quarter Stream ID (varint) || Context ID (varint) || payload`.
-pub fn encode_h3_datagram(quarter_stream_id: u64, context_id: u64, payload: &[u8]) -> Result<Bytes> {
-    let mut buf = BytesMut::with_capacity(16 + payload.len());
+pub fn encode_h3_datagram(
+    quarter_stream_id: u64,
+    context_id: u64,
+    payload: &[u8],
+) -> Result<Bytes> {
+    let cap = varint_len(quarter_stream_id) + varint_len(context_id) + payload.len();
+    let mut buf = BytesMut::with_capacity(cap);
     encode_varint(quarter_stream_id, &mut buf)?;
     encode_varint(context_id, &mut buf)?;
     buf.put_slice(payload);
@@ -118,6 +138,42 @@ pub fn decode_h3_datagram(data: &[u8]) -> Result<(u64, u64, &[u8])> {
     let (ctx_id, n2) = decode_varint(&data[n1..])?
         .ok_or_else(|| anyhow!("truncated HTTP/3 datagram context id"))?;
     Ok((qsid, ctx_id, &data[n1 + n2..]))
+}
+
+/// Zero-copy decode of an HTTP/3 Datagram payload from `Bytes`, returning
+/// `(quarter_stream_id, context_id, payload)` where `payload` slices `raw` directly.
+pub fn decode_h3_datagram_bytes(raw: Bytes) -> Result<(u64, u64, Bytes)> {
+    let (qsid, n1) = decode_varint(&raw)?
+        .ok_or_else(|| anyhow!("truncated HTTP/3 datagram quarter stream id"))?;
+    let (ctx_id, n2) = decode_varint(&raw[n1..])?
+        .ok_or_else(|| anyhow!("truncated HTTP/3 datagram context id"))?;
+    Ok((qsid, ctx_id, raw.slice(n1 + n2..)))
+}
+
+/// Encode an RFC 9297 `DATAGRAM` capsule (`type = 0x00`) into a single exact-sized allocation.
+pub fn encode_datagram_capsule(context_id: u64, payload: &[u8]) -> Bytes {
+    let value_len = varint_len(context_id) + payload.len();
+    let total = varint_len(CAPSULE_TYPE_DATAGRAM) + varint_len(value_len as u64) + value_len;
+    let mut buf = BytesMut::with_capacity(total);
+    encode_varint(CAPSULE_TYPE_DATAGRAM, &mut buf).expect("capsule type fits in QUIC varint");
+    encode_varint(value_len as u64, &mut buf).expect("capsule length fits in QUIC varint");
+    encode_varint(context_id, &mut buf).expect("context_id fits in QUIC varint");
+    buf.put_slice(payload);
+    buf.freeze()
+}
+
+/// Append an incoming capsule stream chunk while enforcing the maximum capsule buffer bound.
+fn append_capsule_chunk(buf: &mut BytesMut, chunk: impl Buf) -> Result<()> {
+    let incoming = chunk.remaining();
+    ensure!(
+        buf.len().saturating_add(incoming) <= MAX_CAPSULE_BUF_LEN,
+        "capsule buffer limit exceeded ({} + {} > {})",
+        buf.len(),
+        incoming,
+        MAX_CAPSULE_BUF_LEN
+    );
+    buf.put(chunk);
+    Ok(())
 }
 
 /// A parsed RFC 9297 / RFC 9484 Capsule.
@@ -155,16 +211,27 @@ pub struct IpAddressRange {
 impl Capsule {
     /// Encode a capsule into wire format: `Type (varint) || Length (varint) || Value`.
     pub fn encode(&self) -> Result<Bytes> {
+        if let Capsule::Datagram {
+            context_id,
+            payload,
+        } = self
+        {
+            ensure!(
+                *context_id <= MAX_VARINT,
+                "QUIC varint overflow: {context_id}"
+            );
+            let value_len = varint_len(*context_id)
+                .checked_add(payload.len())
+                .ok_or_else(|| anyhow!("capsule length overflow"))?;
+            ensure!(
+                (value_len as u64) <= MAX_VARINT,
+                "capsule length overflow: {value_len}"
+            );
+            return Ok(encode_datagram_capsule(*context_id, payload));
+        }
         let mut value = BytesMut::new();
         let capsule_type = match self {
-            Capsule::Datagram {
-                context_id,
-                payload,
-            } => {
-                encode_varint(*context_id, &mut value)?;
-                value.put_slice(payload);
-                CAPSULE_TYPE_DATAGRAM
-            }
+            Capsule::Datagram { .. } => unreachable!(),
             Capsule::AddressAssign(addrs) => {
                 encode_assigned_addresses(addrs, &mut value)?;
                 CAPSULE_TYPE_ADDRESS_ASSIGN
@@ -260,8 +327,8 @@ fn encode_assigned_addresses(addrs: &[AssignedAddress], buf: &mut BytesMut) -> R
 fn decode_assigned_addresses(mut src: &[u8]) -> Result<Vec<AssignedAddress>> {
     let mut out = Vec::new();
     while !src.is_empty() {
-        let (request_id, n) = decode_varint(src)?
-            .ok_or_else(|| anyhow!("truncated request_id in ADDRESS_ASSIGN"))?;
+        let (request_id, n) =
+            decode_varint(src)?.ok_or_else(|| anyhow!("truncated request_id in ADDRESS_ASSIGN"))?;
         src = &src[n..];
         ensure!(!src.is_empty(), "truncated ip_version in ADDRESS_ASSIGN");
         let version = src[0];
@@ -326,7 +393,10 @@ fn decode_route_ranges(mut src: &[u8]) -> Result<Vec<IpAddressRange>> {
         src = &src[1..];
         let (start_ip, end_ip) = match version {
             4 => {
-                ensure!(src.len() >= 9, "truncated IPv4 range in ROUTE_ADVERTISEMENT");
+                ensure!(
+                    src.len() >= 9,
+                    "truncated IPv4 range in ROUTE_ADVERTISEMENT"
+                );
                 let s: [u8; 4] = src[..4].try_into().unwrap();
                 let e: [u8; 4] = src[4..8].try_into().unwrap();
                 src = &src[8..];
@@ -336,7 +406,10 @@ fn decode_route_ranges(mut src: &[u8]) -> Result<Vec<IpAddressRange>> {
                 (IpAddr::V4(s_ip), IpAddr::V4(e_ip))
             }
             6 => {
-                ensure!(src.len() >= 33, "truncated IPv6 range in ROUTE_ADVERTISEMENT");
+                ensure!(
+                    src.len() >= 33,
+                    "truncated IPv6 range in ROUTE_ADVERTISEMENT"
+                );
                 let s: [u8; 16] = src[..16].try_into().unwrap();
                 let e: [u8; 16] = src[16..32].try_into().unwrap();
                 src = &src[32..];
@@ -376,10 +449,7 @@ pub fn parse_udp_path(path: &str) -> Result<(String, u16)> {
     let parts: Vec<&str> = trimmed.split('/').collect();
     // Standard: .well-known / masque / udp / <host> / <port>
     // Also tolerate custom prefixes ending in /<host>/<port>
-    ensure!(
-        parts.len() >= 2,
-        "invalid CONNECT-UDP path: {path}"
-    );
+    ensure!(parts.len() >= 2, "invalid CONNECT-UDP path: {path}");
     let port_str = parts[parts.len() - 1];
     let host_enc = parts[parts.len() - 2];
     let host = percent_decode_str(host_enc)
@@ -414,7 +484,10 @@ pub fn parse_ip_path(path: &str) -> Result<(String, String)> {
         .decode_utf8()
         .context("invalid percent-encoded target")?
         .into_owned();
-    ensure!(!target.is_empty() && !ipproto.is_empty(), "empty CONNECT-IP path segments");
+    ensure!(
+        !target.is_empty() && !ipproto.is_empty(),
+        "empty CONNECT-IP path segments"
+    );
     Ok((target, ipproto))
 }
 
@@ -560,7 +633,10 @@ fn build_transport_config(cc: CongestionControl, idle_secs: u64) -> quinn::Trans
 fn load_or_generate_certs(
     cert_path: Option<&str>,
     key_path: Option<&str>,
-) -> Result<(Vec<tls::pki_types::CertificateDer<'static>>, tls::pki_types::PrivateKeyDer<'static>)> {
+) -> Result<(
+    Vec<tls::pki_types::CertificateDer<'static>>,
+    tls::pki_types::PrivateKeyDer<'static>,
+)> {
     if let (Some(cp), Some(kp)) = (cert_path, key_path) {
         let cert_pem = std::fs::read(cp).with_context(|| format!("reading MASQUE cert {cp}"))?;
         let key_pem = std::fs::read(kp).with_context(|| format!("reading MASQUE key {kp}"))?;
@@ -631,6 +707,10 @@ impl tls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 }
 
+pub(crate) fn load_system_roots() -> Result<Arc<tls::RootCertStore>> {
+    crate::dns::system_quinn_roots()
+}
+
 fn check_auth(headers: &http::HeaderMap, expected_token: Option<&str>) -> bool {
     let Some(expected) = expected_token else {
         return true;
@@ -665,13 +745,9 @@ impl MasqueInbound {
             .with_no_client_auth()
             .with_single_cert(cert_ders, key_der)
             .context("building MASQUE TLS server config")?;
-        tls_cfg.alpn_protocols = config
-            .alpn
-            .iter()
-            .map(|a| a.as_bytes().to_vec())
-            .collect();
-        let quic_tls = QuicServerConfig::try_from(tls_cfg)
-            .context("creating MASQUE QUIC server config")?;
+        tls_cfg.alpn_protocols = config.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+        let quic_tls =
+            QuicServerConfig::try_from(tls_cfg).context("creating MASQUE QUIC server config")?;
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
         server_config.transport_config(Arc::new(build_transport_config(
             config.congestion_control,
@@ -684,21 +760,54 @@ impl MasqueInbound {
     }
 
     pub fn listen_addr(&self) -> Result<SocketAddr> {
-        let ip: IpAddr = self
-            .config
-            .listen
-            .parse()
-            .with_context(|| format!("invalid MASQUE listen address '{}'", self.config.listen))?;
+        let ip: IpAddr =
+            self.config.listen.parse().with_context(|| {
+                format!("invalid MASQUE listen address '{}'", self.config.listen)
+            })?;
         Ok(SocketAddr::new(ip, self.config.port))
     }
 
-    /// Bind and serve the MASQUE inbound until the endpoint is closed.
-    pub async fn serve(self, traffic: Arc<Traffic>) -> Result<()> {
+    /// Bind the MASQUE QUIC endpoint using `crate::quic::socket` (with 8 MiB socket buffers).
+    pub fn bind_endpoint(&self) -> Result<quinn::Endpoint> {
         let addr = self.listen_addr()?;
-        let endpoint = quinn::Endpoint::server(self.server_config.clone(), addr)
-            .with_context(|| format!("binding MASQUE UDP endpoint on {addr}"))?;
+        let std_sock = crate::quic::socket(addr)
+            .with_context(|| format!("binding MASQUE UDP socket on {addr}"))?;
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(self.server_config.clone()),
+            std_sock,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .with_context(|| format!("creating MASQUE QUIC endpoint on {addr}"))
+    }
+
+    /// Serve an already-bound MASQUE endpoint until `shutdown_rx` signals shutdown
+    /// or the endpoint is closed.
+    pub async fn serve_bound(
+        self,
+        endpoint: quinn::Endpoint,
+        traffic: Arc<Traffic>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
         let cfg = Arc::new(self.config);
-        while let Some(incoming) = endpoint.accept().await {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let incoming = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if crate::shutdown_requested(changed.is_err(), *shutdown_rx.borrow()) {
+                        break;
+                    }
+                    continue;
+                }
+                next = endpoint.accept() => {
+                    let Some(incoming) = next else {
+                        break;
+                    };
+                    incoming
+                }
+            };
             let cfg = cfg.clone();
             let traffic = traffic.clone();
             tokio::spawn(async move {
@@ -707,7 +816,24 @@ impl MasqueInbound {
                 }
             });
         }
+        endpoint.close(0u32.into(), b"shutdown");
         Ok(())
+    }
+
+    /// Bind and serve the MASQUE inbound until `shutdown_rx` signals shutdown or the endpoint closes.
+    pub async fn serve_with_shutdown(
+        self,
+        traffic: Arc<Traffic>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        let endpoint = self.bind_endpoint()?;
+        self.serve_bound(endpoint, traffic, shutdown_rx).await
+    }
+
+    /// Bind and serve the MASQUE inbound until the endpoint is closed.
+    pub async fn serve(self, traffic: Arc<Traffic>) -> Result<()> {
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.serve_with_shutdown(traffic, shutdown_rx).await
     }
 
     /// Bind on an ephemeral or configured address and return `(local_addr, JoinHandle)`.
@@ -716,46 +842,50 @@ impl MasqueInbound {
         self,
         traffic: Arc<Traffic>,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-        let addr = self.listen_addr()?;
-        let endpoint = quinn::Endpoint::server(self.server_config.clone(), addr)
-            .with_context(|| format!("binding MASQUE test endpoint on {addr}"))?;
+        let endpoint = self.bind_endpoint()?;
         let local_addr = endpoint.local_addr()?;
-        let cfg = Arc::new(self.config);
         let handle = tokio::spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
-                let cfg = cfg.clone();
-                let traffic = traffic.clone();
-                tokio::spawn(async move {
-                    if let Ok(conn) = incoming.await {
-                        let _ = handle_server_connection(conn, cfg, traffic).await;
-                    }
-                });
-            }
+            let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let _ = self.serve_bound(endpoint, traffic, shutdown_rx).await;
         });
         Ok((local_addr, handle))
     }
 }
 
 /// Demultiplexing table for incoming HTTP/3 datagrams keyed by Quarter Stream ID.
-type DatagramDemux = Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>>;
+type DatagramDemux = Arc<RwLock<HashMap<u64, mpsc::Sender<Bytes>>>>;
+
+struct DemuxGuard {
+    demux: DatagramDemux,
+    qsid: u64,
+}
+
+impl Drop for DemuxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.demux.write() {
+            map.remove(&self.qsid);
+        }
+    }
+}
 
 async fn handle_server_connection(
     conn: quinn::Connection,
     cfg: Arc<MasqueInboundConfig>,
-    _traffic: Arc<Traffic>,
+    traffic: Arc<Traffic>,
 ) -> Result<()> {
-    let demux: DatagramDemux = Arc::new(Mutex::new(HashMap::new()));
+    let demux: DatagramDemux = Arc::new(RwLock::new(HashMap::new()));
+    let remote_ip = conn.remote_address().ip();
+    let meter = Meter::new(traffic, &cfg.tag, None, "", remote_ip);
 
     // Spawn QUIC datagram reader demuxing by Quarter Stream ID.
     let dgram_conn = conn.clone();
     let dgram_demux = demux.clone();
     let dgram_task = tokio::spawn(async move {
         while let Ok(raw) = dgram_conn.read_datagram().await {
-            if let Ok((qsid, ctx_id, payload)) = decode_h3_datagram(&raw) {
+            if let Ok((qsid, ctx_id, payload)) = decode_h3_datagram_bytes(raw) {
                 if ctx_id == CONTEXT_ID_DEFAULT {
-                    let tx = dgram_demux.lock().unwrap().get(&qsid).cloned();
-                    if let Some(tx) = tx {
-                        let _ = tx.try_send(Bytes::copy_from_slice(payload));
+                    if let Some(tx) = dgram_demux.read().unwrap().get(&qsid) {
+                        let _ = tx.try_send(payload);
                     }
                 }
             }
@@ -773,6 +903,7 @@ async fn handle_server_connection(
         let conn = conn.clone();
         let cfg = cfg.clone();
         let demux = demux.clone();
+        let meter = meter.clone();
         tokio::spawn(async move {
             let Ok((req, mut stream)) = resolver.resolve_request().await else {
                 return;
@@ -800,12 +931,12 @@ async fn handle_server_connection(
                 Some(h3::ext::Protocol::CONNECT_UDP)
                     if matches!(cfg.mode, MasqueMode::ConnectUdp | MasqueMode::Both) =>
                 {
-                    let _ = handle_connect_udp(req, stream, conn, demux).await;
+                    let _ = handle_connect_udp(req, stream, conn, cfg, demux, meter).await;
                 }
                 Some(h3::ext::Protocol::CONNECT_IP)
                     if matches!(cfg.mode, MasqueMode::ConnectIp | MasqueMode::Both) =>
                 {
-                    let _ = handle_connect_ip(req, stream, conn, cfg, demux).await;
+                    let _ = handle_connect_ip(req, stream, conn, cfg, demux, meter).await;
                 }
                 _ => {
                     let resp = Response::builder()
@@ -827,7 +958,9 @@ async fn handle_connect_udp(
     req: Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     conn: quinn::Connection,
+    cfg: Arc<MasqueInboundConfig>,
     demux: DatagramDemux,
+    meter: Meter,
 ) -> Result<()> {
     let (host, port) = match parse_udp_path(req.uri().path()) {
         Ok(hp) => hp,
@@ -856,12 +989,13 @@ async fn handle_connect_udp(
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
-    let udp = Arc::new(UdpSocket::bind(bind_addr).await?);
+    let udp = UdpSocket::bind(bind_addr).await?;
     udp.connect(target_addr).await?;
 
     let qsid = stream.id().into_inner() / 4;
     let (dgram_tx, mut dgram_rx) = mpsc::channel::<Bytes>(256);
-    demux.lock().unwrap().insert(qsid, dgram_tx);
+    demux.write().unwrap().insert(qsid, dgram_tx);
+    let demux_guard = DemuxGuard { demux, qsid };
 
     let resp = Response::builder()
         .status(StatusCode::OK)
@@ -873,38 +1007,20 @@ async fn handle_connect_udp(
     let (mut send_stream, mut recv_stream) = stream.split();
     let use_dgram = conn.max_datagram_size().is_some();
 
-    // Task 1: QUIC datagrams -> target UDP socket
-    let udp_in = udp.clone();
-    let t_dgram_in = tokio::spawn(async move {
-        while let Some(payload) = dgram_rx.recv().await {
-            let _ = udp_in.send(&payload).await;
-        }
-    });
+    let idle_dur = Duration::from_secs(cfg.idle_timeout_secs.max(1));
+    let idle = tokio::time::sleep(idle_dur);
+    tokio::pin!(idle);
 
-    // Task 2: Capsule stream -> target UDP socket
-    let udp_cap = udp.clone();
-    let t_cap_in = tokio::spawn(async move {
-        let mut buf = BytesMut::new();
-        while let Ok(Some(chunk)) = recv_stream.recv_data().await {
-            buf.put(chunk);
-            while let Ok(Some(cap)) = Capsule::decode(&mut buf) {
-                if let Capsule::Datagram {
-                    context_id: CONTEXT_ID_DEFAULT,
-                    payload,
-                } = cap
-                {
-                    let _ = udp_cap.send(&payload).await;
-                }
-            }
-        }
-    });
-
-    // Task 3: target UDP socket -> QUIC datagram (or DATAGRAM capsule fallback)
     let mut recv_buf = vec![0u8; 65_536];
-    loop {
+    let mut cap_buf = BytesMut::new();
+    let mut dgram_closed = false;
+    let mut reset = false;
+
+    'relay: loop {
         tokio::select! {
             res = udp.recv(&mut recv_buf) => {
-                let Ok(n) = res else { break };
+                let Ok(n) = res else { break 'relay };
+                idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
                 let payload = &recv_buf[..n];
                 let sent_dgram = if use_dgram {
                     encode_h3_datagram(qsid, CONTEXT_ID_DEFAULT, payload)
@@ -914,26 +1030,74 @@ async fn handle_connect_udp(
                 } else {
                     false
                 };
-                if !sent_dgram {
-                    let cap = Capsule::Datagram {
-                        context_id: CONTEXT_ID_DEFAULT,
-                        payload: Bytes::copy_from_slice(payload),
-                    };
-                    if let Ok(encoded) = cap.encode() {
-                        if send_stream.send_data(encoded).await.is_err() {
-                            break;
+                if sent_dgram {
+                    meter.add(n, false);
+                } else {
+                    let encoded = encode_datagram_capsule(CONTEXT_ID_DEFAULT, payload);
+                    if send_stream.send_data(encoded).await.is_err() {
+                        break 'relay;
+                    }
+                    meter.add(n, false);
+                }
+            }
+            dgram = dgram_rx.recv(), if !dgram_closed => {
+                match dgram {
+                    Some(payload) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                        if udp.send(&payload).await.is_ok() {
+                            meter.add(payload.len(), true);
                         }
+                    }
+                    None => {
+                        dgram_closed = true;
                     }
                 }
             }
-            _ = conn.closed() => break,
+            chunk = recv_stream.recv_data() => {
+                match chunk {
+                    Ok(Some(data)) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                        if append_capsule_chunk(&mut cap_buf, data).is_err() {
+                            recv_stream.stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                            send_stream.stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                            reset = true;
+                            break 'relay;
+                        }
+                        loop {
+                            match Capsule::decode(&mut cap_buf) {
+                                Ok(Some(Capsule::Datagram {
+                                    context_id: CONTEXT_ID_DEFAULT,
+                                    payload,
+                                })) => {
+                                    if udp.send(&payload).await.is_ok() {
+                                        meter.add(payload.len(), true);
+                                    }
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                                Err(_) => {
+                                    recv_stream.stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                                    send_stream.stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                                    reset = true;
+                                    break 'relay;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) | Err(_) => break 'relay,
+                }
+            }
+            _ = conn.closed() => break 'relay,
+            _ = &mut idle => break 'relay,
         }
     }
 
-    demux.lock().unwrap().remove(&qsid);
-    t_dgram_in.abort();
-    t_cap_in.abort();
-    let _ = send_stream.finish().await;
+    drop(demux_guard);
+    drop(udp);
+    drop(recv_buf);
+    if !reset {
+        let _ = send_stream.finish().await;
+    }
     Ok(())
 }
 
@@ -943,6 +1107,7 @@ async fn handle_connect_ip(
     conn: quinn::Connection,
     cfg: Arc<MasqueInboundConfig>,
     demux: DatagramDemux,
+    meter: Meter,
 ) -> Result<()> {
     if parse_ip_path(req.uri().path()).is_err() {
         let resp = Response::builder()
@@ -956,7 +1121,8 @@ async fn handle_connect_ip(
 
     let qsid = stream.id().into_inner() / 4;
     let (dgram_tx, mut dgram_rx) = mpsc::channel::<Bytes>(256);
-    demux.lock().unwrap().insert(qsid, dgram_tx);
+    demux.write().unwrap().insert(qsid, dgram_tx);
+    let demux_guard = DemuxGuard { demux, qsid };
 
     let resp = Response::builder()
         .status(StatusCode::OK)
@@ -1002,53 +1168,76 @@ async fn handle_connect_ip(
     send_stream.send_data(route_cap).await?;
 
     let use_dgram = conn.max_datagram_size().is_some();
+    let idle_dur = Duration::from_secs(cfg.idle_timeout_secs.max(1));
+    let idle = tokio::time::sleep(idle_dur);
+    tokio::pin!(idle);
 
     // Process incoming IP packets from both QUIC datagrams and DATAGRAM capsules.
     // For loopback/ICMP-echo or IP-layer testing, valid IP packets received are echoed or forwarded.
     let mut buf = BytesMut::new();
-    loop {
+    let mut dgram_closed = false;
+    let mut reset = false;
+    'relay: loop {
         tokio::select! {
-            Some(pkt) = dgram_rx.recv() => {
-                if let Some(reply) = handle_ip_packet(&pkt) {
-                    let sent = if use_dgram {
-                        encode_h3_datagram(qsid, CONTEXT_ID_DEFAULT, &reply)
-                            .ok()
-                            .and_then(|d| conn.send_datagram(d).ok())
-                            .is_some()
-                    } else {
-                        false
-                    };
-                    if !sent {
-                        if let Ok(encoded) = (Capsule::Datagram {
-                            context_id: CONTEXT_ID_DEFAULT,
-                            payload: reply,
-                        }).encode() {
-                            if send_stream.send_data(encoded).await.is_err() {
-                                break;
+            dgram = dgram_rx.recv(), if !dgram_closed => {
+                match dgram {
+                    Some(pkt) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                        meter.add(pkt.len(), true);
+                        if let Some(reply) = handle_ip_packet(&pkt) {
+                            let reply_len = reply.len();
+                            let sent = if use_dgram {
+                                encode_h3_datagram(qsid, CONTEXT_ID_DEFAULT, &reply)
+                                    .ok()
+                                    .and_then(|d| conn.send_datagram(d).ok())
+                                    .is_some()
+                            } else {
+                                false
+                            };
+                            if sent {
+                                meter.add(reply_len, false);
+                            } else {
+                                let encoded = encode_datagram_capsule(CONTEXT_ID_DEFAULT, &reply);
+                                if send_stream.send_data(encoded).await.is_err() {
+                                    break 'relay;
+                                }
+                                meter.add(reply_len, false);
                             }
                         }
+                    }
+                    None => {
+                        dgram_closed = true;
                     }
                 }
             }
             chunk = recv_stream.recv_data() => {
                 match chunk {
                     Ok(Some(data)) => {
-                        buf.put(data);
-                        while let Ok(Some(cap)) = Capsule::decode(&mut buf) {
-                            match cap {
-                                Capsule::Datagram { context_id: CONTEXT_ID_DEFAULT, payload } => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                        if append_capsule_chunk(&mut buf, data).is_err() {
+                            recv_stream.stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                            send_stream.stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                            reset = true;
+                            break 'relay;
+                        }
+                        loop {
+                            match Capsule::decode(&mut buf) {
+                                Ok(Some(Capsule::Datagram {
+                                    context_id: CONTEXT_ID_DEFAULT,
+                                    payload,
+                                })) => {
+                                    meter.add(payload.len(), true);
                                     if let Some(reply) = handle_ip_packet(&payload) {
-                                        if let Ok(encoded) = (Capsule::Datagram {
-                                            context_id: CONTEXT_ID_DEFAULT,
-                                            payload: reply,
-                                        }).encode() {
-                                            if send_stream.send_data(encoded).await.is_err() {
-                                                break;
-                                            }
+                                        let reply_len = reply.len();
+                                        let encoded =
+                                            encode_datagram_capsule(CONTEXT_ID_DEFAULT, &reply);
+                                        if send_stream.send_data(encoded).await.is_err() {
+                                            break 'relay;
                                         }
+                                        meter.add(reply_len, false);
                                     }
                                 }
-                                Capsule::AddressRequest(reqs) => {
+                                Ok(Some(Capsule::AddressRequest(reqs))) => {
                                     // Acknowledge requested addresses with our assigned pool.
                                     let replies: Vec<AssignedAddress> = reqs
                                         .into_iter()
@@ -1064,22 +1253,34 @@ async fn handle_connect_ip(
                                         })
                                         .collect();
                                     if let Ok(encoded) = Capsule::AddressAssign(replies).encode() {
-                                        let _ = send_stream.send_data(encoded).await;
+                                        if send_stream.send_data(encoded).await.is_err() {
+                                            break 'relay;
+                                        }
                                     }
                                 }
-                                _ => {}
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                                Err(_) => {
+                                    recv_stream.stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                                    send_stream.stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                                    reset = true;
+                                    break 'relay;
+                                }
                             }
                         }
                     }
-                    _ => break,
+                    Ok(None) | Err(_) => break 'relay,
                 }
             }
-            _ = conn.closed() => break,
+            _ = conn.closed() => break 'relay,
+            _ = &mut idle => break 'relay,
         }
     }
 
-    demux.lock().unwrap().remove(&qsid);
-    let _ = send_stream.finish().await;
+    drop(demux_guard);
+    if !reset {
+        let _ = send_stream.finish().await;
+    }
     Ok(())
 }
 
@@ -1164,18 +1365,14 @@ impl MasqueOutbound {
                 .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
                 .with_no_client_auth()
         } else {
-            let roots = tls::RootCertStore::empty();
+            let roots = load_system_roots()?;
             tls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         };
-        tls_cfg.alpn_protocols = config
-            .alpn
-            .iter()
-            .map(|a| a.as_bytes().to_vec())
-            .collect();
-        let quic_tls = QuicClientConfig::try_from(tls_cfg)
-            .context("creating MASQUE QUIC client config")?;
+        tls_cfg.alpn_protocols = config.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+        let quic_tls =
+            QuicClientConfig::try_from(tls_cfg).context("creating MASQUE QUIC client config")?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
         client_config.transport_config(Arc::new(build_transport_config(
             config.congestion_control,
@@ -1238,11 +1435,7 @@ impl MasqueOutbound {
         };
         let mut ep = quinn::Endpoint::client(bind_addr)?;
         ep.set_default_client_config(self.client_config.clone());
-        let sni = self
-            .config
-            .sni
-            .as_deref()
-            .unwrap_or(&self.config.server);
+        let sni = self.config.sni.as_deref().unwrap_or(&self.config.server);
         let conn = timeout(Duration::from_secs(10), ep.connect(server_addr, sni)?)
             .await
             .context("MASQUE QUIC connect timeout")?
@@ -1259,16 +1452,15 @@ impl MasqueOutbound {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
 
-        let demux: DatagramDemux = Arc::new(Mutex::new(HashMap::new()));
+        let demux: DatagramDemux = Arc::new(RwLock::new(HashMap::new()));
         let dgram_conn = conn.clone();
         let dgram_demux = demux.clone();
         tokio::spawn(async move {
             while let Ok(raw) = dgram_conn.read_datagram().await {
-                if let Ok((qsid, ctx_id, payload)) = decode_h3_datagram(&raw) {
+                if let Ok((qsid, ctx_id, payload)) = decode_h3_datagram_bytes(raw) {
                     if ctx_id == CONTEXT_ID_DEFAULT {
-                        let tx = dgram_demux.lock().unwrap().get(&qsid).cloned();
-                        if let Some(tx) = tx {
-                            let _ = tx.try_send(Bytes::copy_from_slice(payload));
+                        if let Some(tx) = dgram_demux.read().unwrap().get(&qsid) {
+                            let _ = tx.try_send(payload);
                         }
                     }
                 }
@@ -1306,10 +1498,8 @@ impl MasqueOutbound {
             .header("capsule-protocol", "?1")
             .extension(h3::ext::Protocol::CONNECT_UDP);
         if let Some(token) = &self.config.auth_token {
-            req_builder = req_builder.header(
-                http::header::AUTHORIZATION,
-                format!("Bearer {token}"),
-            );
+            req_builder =
+                req_builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
         }
         let req = req_builder.body(())?;
 
@@ -1323,7 +1513,7 @@ impl MasqueOutbound {
 
         let qsid = stream.id().into_inner() / 4;
         let (dgram_tx, dgram_rx) = mpsc::channel::<Bytes>(256);
-        demux.lock().unwrap().insert(qsid, dgram_tx);
+        demux.write().unwrap().insert(qsid, dgram_tx);
         let (send_stream, recv_stream) = stream.split();
 
         Ok(MasqueUdpTunnel {
@@ -1333,6 +1523,7 @@ impl MasqueOutbound {
             send_stream,
             recv_stream,
             dgram_rx,
+            dgram_closed: false,
             cap_buf: BytesMut::new(),
             demux,
         })
@@ -1356,10 +1547,8 @@ impl MasqueOutbound {
             .header("capsule-protocol", "?1")
             .extension(h3::ext::Protocol::CONNECT_IP);
         if let Some(token) = &self.config.auth_token {
-            req_builder = req_builder.header(
-                http::header::AUTHORIZATION,
-                format!("Bearer {token}"),
-            );
+            req_builder =
+                req_builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
         }
         let req = req_builder.body(())?;
 
@@ -1373,7 +1562,7 @@ impl MasqueOutbound {
 
         let qsid = stream.id().into_inner() / 4;
         let (dgram_tx, dgram_rx) = mpsc::channel::<Bytes>(256);
-        demux.lock().unwrap().insert(qsid, dgram_tx);
+        demux.write().unwrap().insert(qsid, dgram_tx);
         let (send_stream, recv_stream) = stream.split();
 
         Ok(MasqueIpTunnel {
@@ -1383,6 +1572,7 @@ impl MasqueOutbound {
             send_stream,
             recv_stream,
             dgram_rx,
+            dgram_closed: false,
             cap_buf: BytesMut::new(),
             demux,
             assigned_addresses: Vec::new(),
@@ -1399,6 +1589,7 @@ pub struct MasqueUdpTunnel {
     send_stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     recv_stream: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     dgram_rx: mpsc::Receiver<Bytes>,
+    dgram_closed: bool,
     cap_buf: BytesMut,
     demux: DatagramDemux,
 }
@@ -1412,11 +1603,7 @@ impl MasqueUdpTunnel {
                 return Ok(());
             }
         }
-        let cap = Capsule::Datagram {
-            context_id: CONTEXT_ID_DEFAULT,
-            payload: Bytes::copy_from_slice(payload),
-        }
-        .encode()?;
+        let cap = encode_datagram_capsule(CONTEXT_ID_DEFAULT, payload);
         self.send_stream.send_data(cap).await?;
         Ok(())
     }
@@ -1424,25 +1611,39 @@ impl MasqueUdpTunnel {
     /// Receive the next UDP payload from either HTTP/3 datagrams or DATAGRAM capsules.
     pub async fn recv(&mut self) -> Result<Option<Bytes>> {
         loop {
-            if let Some(cap) = Capsule::decode(&mut self.cap_buf)? {
-                if let Capsule::Datagram {
+            match Capsule::decode(&mut self.cap_buf) {
+                Ok(Some(Capsule::Datagram {
                     context_id: CONTEXT_ID_DEFAULT,
                     payload,
-                } = cap
-                {
-                    return Ok(Some(payload));
+                })) => return Ok(Some(payload)),
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+                Err(err) => {
+                    self.recv_stream
+                        .stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                    self.send_stream
+                        .stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                    return Err(err);
                 }
-                continue;
             }
             tokio::select! {
-                dgram = self.dgram_rx.recv() => {
-                    if let Some(payload) = dgram {
-                        return Ok(Some(payload));
+                dgram = self.dgram_rx.recv(), if !self.dgram_closed => {
+                    match dgram {
+                        Some(payload) => return Ok(Some(payload)),
+                        None => self.dgram_closed = true,
                     }
                 }
                 chunk = self.recv_stream.recv_data() => {
                     match chunk? {
-                        Some(data) => self.cap_buf.put(data),
+                        Some(data) => {
+                            if let Err(err) = append_capsule_chunk(&mut self.cap_buf, data) {
+                                self.recv_stream
+                                    .stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                                self.send_stream
+                                    .stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                                return Err(err);
+                            }
+                        }
                         None => return Ok(None),
                     }
                 }
@@ -1453,7 +1654,9 @@ impl MasqueUdpTunnel {
 
 impl Drop for MasqueUdpTunnel {
     fn drop(&mut self) {
-        self.demux.lock().unwrap().remove(&self.qsid);
+        if let Ok(mut map) = self.demux.write() {
+            map.remove(&self.qsid);
+        }
     }
 }
 
@@ -1465,6 +1668,7 @@ pub struct MasqueIpTunnel {
     send_stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     recv_stream: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     dgram_rx: mpsc::Receiver<Bytes>,
+    dgram_closed: bool,
     cap_buf: BytesMut,
     demux: DatagramDemux,
     pub assigned_addresses: Vec<AssignedAddress>,
@@ -1480,11 +1684,7 @@ impl MasqueIpTunnel {
                 return Ok(());
             }
         }
-        let cap = Capsule::Datagram {
-            context_id: CONTEXT_ID_DEFAULT,
-            payload: Bytes::copy_from_slice(packet),
-        }
-        .encode()?;
+        let cap = encode_datagram_capsule(CONTEXT_ID_DEFAULT, packet);
         self.send_stream.send_data(cap).await?;
         Ok(())
     }
@@ -1500,31 +1700,47 @@ impl MasqueIpTunnel {
     /// `ROUTE_ADVERTISEMENT` control capsules along the way.
     pub async fn recv_packet(&mut self) -> Result<Option<Bytes>> {
         loop {
-            if let Some(cap) = Capsule::decode(&mut self.cap_buf)? {
-                match cap {
-                    Capsule::Datagram {
-                        context_id: CONTEXT_ID_DEFAULT,
-                        payload,
-                    } => return Ok(Some(payload)),
-                    Capsule::AddressAssign(addrs) => {
-                        self.assigned_addresses = addrs;
-                    }
-                    Capsule::RouteAdvertisement(routes) => {
-                        self.advertised_routes = routes;
-                    }
-                    _ => {}
+            match Capsule::decode(&mut self.cap_buf) {
+                Ok(Some(Capsule::Datagram {
+                    context_id: CONTEXT_ID_DEFAULT,
+                    payload,
+                })) => return Ok(Some(payload)),
+                Ok(Some(Capsule::AddressAssign(addrs))) => {
+                    self.assigned_addresses = addrs;
+                    continue;
                 }
-                continue;
+                Ok(Some(Capsule::RouteAdvertisement(routes))) => {
+                    self.advertised_routes = routes;
+                    continue;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+                Err(err) => {
+                    self.recv_stream
+                        .stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                    self.send_stream
+                        .stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                    return Err(err);
+                }
             }
             tokio::select! {
-                dgram = self.dgram_rx.recv() => {
-                    if let Some(payload) = dgram {
-                        return Ok(Some(payload));
+                dgram = self.dgram_rx.recv(), if !self.dgram_closed => {
+                    match dgram {
+                        Some(payload) => return Ok(Some(payload)),
+                        None => self.dgram_closed = true,
                     }
                 }
                 chunk = self.recv_stream.recv_data() => {
                     match chunk? {
-                        Some(data) => self.cap_buf.put(data),
+                        Some(data) => {
+                            if let Err(err) = append_capsule_chunk(&mut self.cap_buf, data) {
+                                self.recv_stream
+                                    .stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                                self.send_stream
+                                    .stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                                return Err(err);
+                            }
+                        }
                         None => return Ok(None),
                     }
                 }
@@ -1535,7 +1751,9 @@ impl MasqueIpTunnel {
 
 impl Drop for MasqueIpTunnel {
     fn drop(&mut self) {
-        self.demux.lock().unwrap().remove(&self.qsid);
+        if let Ok(mut map) = self.demux.write() {
+            map.remove(&self.qsid);
+        }
     }
 }
 
@@ -1549,9 +1767,20 @@ mod tests {
 
     #[test]
     fn varint_roundtrip() {
-        for &v in &[0u64, 1, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824, MAX_VARINT] {
+        for &v in &[
+            0u64,
+            1,
+            63,
+            64,
+            16_383,
+            16_384,
+            1_073_741_823,
+            1_073_741_824,
+            MAX_VARINT,
+        ] {
             let mut buf = BytesMut::new();
             encode_varint(v, &mut buf).unwrap();
+            assert_eq!(varint_len(v), buf.len());
             let (decoded, n) = decode_varint(&buf).unwrap().unwrap();
             assert_eq!(decoded, v);
             assert_eq!(n, buf.len());
@@ -1566,6 +1795,50 @@ mod tests {
         assert_eq!(qsid, 42);
         assert_eq!(ctx, 0);
         assert_eq!(body, payload);
+
+        let (qsid2, ctx2, body2) = decode_h3_datagram_bytes(wire).unwrap();
+        assert_eq!(qsid2, 42);
+        assert_eq!(ctx2, 0);
+        assert_eq!(&body2[..], payload);
+    }
+
+    #[test]
+    fn encode_datagram_capsule_matches_decode() {
+        for &ctx_id in &[0u64, 1, 63, 64, 16_384, 1_073_741_824] {
+            let payload = b"masque-capsule-fast-path";
+            let encoded = encode_datagram_capsule(ctx_id, payload);
+            let mut buf = BytesMut::from(&encoded[..]);
+            let decoded = Capsule::decode(&mut buf).unwrap().unwrap();
+            assert!(buf.is_empty());
+            assert_eq!(
+                decoded,
+                Capsule::Datagram {
+                    context_id: ctx_id,
+                    payload: Bytes::from_static(payload),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn capsule_buffer_limit_and_malformed_capsule_rejected() {
+        let mut buf = BytesMut::new();
+        let ok_chunk = Bytes::from(vec![0u8; MAX_CAPSULE_LEN]);
+        append_capsule_chunk(&mut buf, ok_chunk).unwrap();
+        let overflow_chunk = Bytes::from(vec![0u8; 17]);
+        assert!(append_capsule_chunk(&mut buf, overflow_chunk).is_err());
+
+        // Oversized capsule length header (> MAX_CAPSULE_LEN) must return Err.
+        let mut bad = BytesMut::new();
+        encode_varint(CAPSULE_TYPE_DATAGRAM, &mut bad).unwrap();
+        encode_varint((MAX_CAPSULE_LEN + 1) as u64, &mut bad).unwrap();
+        assert!(Capsule::decode(&mut bad).is_err());
+
+        // Empty DATAGRAM capsule (missing context_id) must return Err.
+        let mut empty_dgram = BytesMut::new();
+        encode_varint(CAPSULE_TYPE_DATAGRAM, &mut empty_dgram).unwrap();
+        encode_varint(0, &mut empty_dgram).unwrap();
+        assert!(Capsule::decode(&mut empty_dgram).is_err());
     }
 
     #[test]
@@ -1742,5 +2015,35 @@ mod tests {
 
         server_task.abort();
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn masque_serve_bound_exits_on_shutdown() {
+        let inbound_cfg = MasqueInboundConfig {
+            tag: "masque-shutdown-test".to_owned(),
+            listen: "127.0.0.1".to_owned(),
+            port: 0,
+            mode: MasqueMode::Both,
+            certificate: None,
+            key: None,
+            alpn: default_alpn(),
+            auth_token: None,
+            assign_ipv4: None,
+            assign_ipv6: None,
+            mtu: DEFAULT_MTU,
+            idle_timeout_secs: 30,
+            congestion_control: CongestionControl::Bbr,
+        };
+        let inbound = MasqueInbound::new(inbound_cfg).unwrap();
+        let endpoint = inbound.bind_endpoint().unwrap();
+        let traffic = Arc::new(Traffic::default());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(inbound.serve_bound(endpoint, traffic, shutdown_rx));
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("serve_bound should stop promptly on shutdown")
+            .unwrap()
+            .unwrap();
     }
 }

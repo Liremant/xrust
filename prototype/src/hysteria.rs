@@ -525,16 +525,41 @@ impl Inbound {
     }
 }
 
-pub(crate) fn padding(min: usize, max: usize) -> String {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut seed = [0; 2];
-    let _ = aws_lc_rs::rand::fill(&mut seed);
-    let mut bytes = vec![0; min + usize::from(u16::from_ne_bytes(seed)) % (max - min)];
-    let _ = aws_lc_rs::rand::fill(&mut bytes);
-    for byte in &mut bytes {
-        *byte = ALPHABET[usize::from(*byte) % ALPHABET.len()];
+const PADDING_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+fn random_padding_len(min: usize, max: usize) -> usize {
+    let mut seed = [0u8; 2];
+    let _ = crate::shadowsocks::fill_random(&mut seed);
+    min + usize::from(u16::from_ne_bytes(seed)) % (max - min)
+}
+
+fn fill_padding_bytes(out: &mut [u8]) {
+    // Fill in <= 256-byte chunks so shadowsocks::fill_random stays on its
+    // thread-local pool fast path instead of issuing a CSPRNG call per stream.
+    for chunk in out.chunks_mut(256) {
+        let _ = crate::shadowsocks::fill_random(chunk);
+        for byte in chunk {
+            *byte = PADDING_ALPHABET[usize::from(*byte) % PADDING_ALPHABET.len()];
+        }
     }
+}
+
+pub(crate) fn padding(min: usize, max: usize) -> String {
+    let len = random_padding_len(min, max);
+    let mut bytes = vec![0u8; len];
+    fill_padding_bytes(&mut bytes);
     String::from_utf8(bytes).expect("ASCII padding")
+}
+
+/// Appends `[varint(len), len alphanumeric ASCII padding bytes]` directly into `buf`
+/// without allocating a temporary `String`.
+pub(crate) fn put_padding(buf: &mut BytesMut, min: usize, max: usize) {
+    let len = random_padding_len(min, max);
+    buf.reserve(varint_len(len as u64) + len);
+    put_varint(buf, len as u64);
+    let start = buf.len();
+    buf.resize(start + len, 0);
+    fill_padding_bytes(&mut buf[start..]);
 }
 
 /// An authenticated connection.
@@ -861,12 +886,10 @@ async fn tcp_stream(
     })
     .await??;
     // Answered before connecting, as Xray does.
-    let filler = padding(128, 1024);
-    let mut response = BytesMut::with_capacity(4 + filler.len());
+    let mut response = BytesMut::with_capacity(4 + 1024);
     response.put_u8(0);
     put_varint(&mut response, 0);
-    put_varint(&mut response, filler.len() as u64);
-    response.put_slice(filler.as_bytes());
+    put_padding(&mut response, 128, 1024);
     send.write_all(&response).await?;
 
     let sniffing = &session.inbound.sniffing;
@@ -1261,19 +1284,21 @@ struct Uplink {
     fragments: Defragmenter,
     activity: Arc<Activity>,
     /// The last destination as sent and as parsed: a session mostly talks to one.
-    last: Option<(Bytes, Target)>,
+    /// Stored as an owned `Box<[u8]>` so the first ~1.2-1.5 KiB QUIC datagram
+    /// backing buffer is not pinned for the lifetime of the UDP session.
+    last: Option<(Box<[u8]>, Target)>,
 }
 
 impl Uplink {
     /// The destination of `address`, parsed only when it changed.
-    fn target(&mut self, address: Bytes) -> Option<Target> {
+    fn target(&mut self, address: &[u8]) -> Option<Target> {
         if let Some((raw, target)) = &self.last
-            && *raw == address
+            && raw.as_ref() == address
         {
             return Some(target.clone());
         }
-        let target = parse_target(std::str::from_utf8(&address).ok()?).ok()?;
-        self.last = Some((address, target.clone()));
+        let target = parse_target(std::str::from_utf8(address).ok()?).ok()?;
+        self.last = Some((Box::from(address), target.clone()));
         Some(target)
     }
 }
@@ -1370,15 +1395,12 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
         let Some(data) = uplink.fragments.push_part(packet, fragment, count, data) else {
             continue;
         };
-        let Some(target) = uplink.target(address) else {
+        let Some(target) = uplink.target(&address) else {
             continue;
         };
         uplink.activity.touch();
-        // The datagram's own buffer becomes the packet when nothing else holds it.
-        let _ = uplink.packets.try_send(Packet {
-            target,
-            data: data.into(),
-        });
+        // Zero-copy: pass the QUIC datagram's `Bytes` payload directly.
+        let _ = uplink.packets.try_send(Packet { target, data });
     }
 }
 
@@ -1437,7 +1459,7 @@ impl Replies {
                     fragment: 0,
                     count: 1,
                     address: address.to_string(),
-                    data: reply.data.into(),
+                    data: reply.data,
                 };
                 datagram
                     .fragments(limit, next)
@@ -1945,18 +1967,15 @@ mod tests {
             activity: Arc::new(Activity::new()),
             last: None,
         };
-        let a = uplink.target(Bytes::from_static(b"192.0.2.1:53")).unwrap();
+        let a = uplink.target(b"192.0.2.1:53").unwrap();
         assert_eq!(a.port, 53);
-        assert_eq!(
-            uplink.target(Bytes::from_static(b"192.0.2.1:53")).unwrap(),
-            a
-        );
-        let b = uplink.target(Bytes::from_static(b"a.test:443")).unwrap();
+        assert_eq!(uplink.target(b"192.0.2.1:53").unwrap(), a);
+        let b = uplink.target(b"a.test:443").unwrap();
         assert!(matches!(b.host, Host::Name(_)));
-        assert!(uplink.target(Bytes::from_static(b"\xff:1")).is_none());
-        assert!(uplink.target(Bytes::from_static(b"a.test")).is_none());
+        assert!(uplink.target(b"\xff:1").is_none());
+        assert!(uplink.target(b"a.test").is_none());
         // A bad address does not replace the cached one.
-        assert_eq!(uplink.target(Bytes::from_static(b"a.test:443")).unwrap(), b);
+        assert_eq!(uplink.target(b"a.test:443").unwrap(), b);
     }
 
     #[tokio::test]
@@ -2239,7 +2258,7 @@ mod tests {
         let reply = timeout(Duration::from_secs(3), udp_rx.recv())
             .await?
             .context("expected UDP reply")?;
-        assert_eq!(reply.as_slice(), udp_payload);
+        assert_eq!(reply.as_ref(), udp_payload);
 
         services.abort_all();
         tcp_task.abort();

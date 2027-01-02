@@ -1131,29 +1131,15 @@ impl InboundTlsSettings {
                 }
                 (c, k)
             });
-            // Run startup check/issuance gracefully without ever crashing core startup.
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let acme_clone = acme.clone();
-                let cp = cert_path.clone();
-                let kp = key_path.clone();
-                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                    tokio::task::block_in_place(|| {
-                        handle.block_on(crate::acme::ensure_certificate_graceful(
-                            &acme_clone,
-                            &cp,
-                            &kp,
-                        ))
-                    });
-                } else {
-                    handle.spawn(async move {
-                        crate::acme::ensure_certificate_graceful(&acme_clone, &cp, &kp).await;
-                    });
-                }
-            }
             Some((cert_path, key_path))
         } else {
             None
         };
+
+        let enable_ktls = self.ktls;
+        if enable_ktls {
+            crate::ktls::warn_if_kernel_unsupported("inbound TLS");
+        }
 
         ensure!(
             !self.certificates.is_empty(),
@@ -1189,6 +1175,7 @@ impl InboundTlsSettings {
                 &alpn,
                 reject_unknown_sni,
                 enable_session_resumption,
+                enable_ktls,
             )
         };
         let acceptor = if reload_paths.is_empty() {
@@ -1211,7 +1198,7 @@ impl InboundTlsSettings {
         if let (Some(acme), Some((cert_path, key_path))) = (acme_cfg, acme_paths)
             && tokio::runtime::Handle::try_current().is_ok()
         {
-            crate::acme::spawn_renewal_task(acme, cert_path, key_path, Arc::clone(&acceptor));
+            crate::acme::spawn_renewal_task(acme, cert_path, key_path, Arc::downgrade(&acceptor));
         }
         Ok(ResolvedInboundTls { acceptor, ech })
     }
@@ -1249,6 +1236,7 @@ fn build_inbound_tls_config(
     alpn: &[Vec<u8>],
     reject_unknown_sni: bool,
     enable_session_resumption: bool,
+    enable_ktls: bool,
 ) -> Result<Arc<ServerConfig>> {
     let loaded = source.load()?;
     let resolver = StaticCertificate {
@@ -1260,6 +1248,9 @@ fn build_inbound_tls_config(
         .with_server_credential_resolver(Arc::new(resolver))
         .context("invalid inbound TLS credentials")?;
     tls.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
+    if enable_ktls {
+        tls.enable_secret_extraction = true;
+    }
     if enable_session_resumption {
         // Emit 2 TLS 1.3 session tickets like nginx when session resumption is enabled.
         tls.send_tls13_tickets = Tls13Tickets { default: 2, max: 2 };
@@ -2781,6 +2772,7 @@ pub(crate) struct ReloadConfig {
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
     pub tun: Vec<crate::tun::Inbound>,
+    pub masque: Vec<crate::masque::MasqueInbound>,
     pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub reverse_portals: Vec<Arc<crate::reverse::Portal>>,
     /// Handlers as written in the profile, for `HandlerService.ListInbounds`.
@@ -3122,7 +3114,8 @@ pub(crate) fn parse_reload_parts_allowing(
             .chain(dokodemo.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
-            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(masque.iter_mut().map(|inbound| &mut inbound.config.tag)),
         allowed_internal,
     )?;
     for bridge in &reverse_bridges {
@@ -3166,6 +3159,7 @@ pub(crate) fn parse_reload_parts_allowing(
         local,
         dokodemo,
         tun,
+        masque,
         reverse_bridges,
         reverse_portals,
         inbound_views,
@@ -3660,7 +3654,8 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .chain(dokodemo.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
-            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(masque.iter_mut().map(|inbound| &mut inbound.config.tag)),
         &std::collections::HashSet::new(),
     )?;
     for bridge in &reverse_bridges {
@@ -3953,7 +3948,10 @@ impl StreamSettings {
                             || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                         "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                     );
-                    let tls = self.take_tls_settings()?.compile()?;
+                    let mut tls_settings = self.take_tls_settings()?;
+                    tls_settings.ktls |= self.sockopt.ktls;
+                    self.sockopt.ktls |= tls_settings.ktls;
+                    let tls = tls_settings.compile()?;
                     Ok(Transport::HttpUpgradeTls { tls, settings })
                 }
                 _ => bail!("unsupported HTTPUpgrade security"),
@@ -4003,7 +4001,10 @@ impl StreamSettings {
                         || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                     "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                 );
-                let tls = self.take_tls_settings()?.compile()?;
+                let mut tls_settings = self.take_tls_settings()?;
+                tls_settings.ktls |= self.sockopt.ktls;
+                self.sockopt.ktls |= tls_settings.ktls;
+                let tls = tls_settings.compile()?;
                 Ok(Transport::WebSocketTls { tls, settings })
             }
             ("grpc", "" | "none") => {
@@ -4103,7 +4104,7 @@ impl StreamSettings {
                     "unexpected transport settings or PROXY protocol on TLS inbound"
                 );
                 let (xhttp, grpc) = self.carrier(network)?;
-                let tls = self.take_tls_settings()?;
+                let mut tls = self.take_tls_settings()?;
                 if let Some(xhttp) = &xhttp
                     && tls.alpn == ["h3"]
                 {
@@ -4116,6 +4117,8 @@ impl StreamSettings {
                         xhttp: xhttp.clone(),
                     });
                 }
+                tls.ktls |= self.sockopt.ktls;
+                self.sockopt.ktls |= tls.ktls;
                 Ok(Transport::Tls {
                     tls: tls.compile()?,
                     xhttp,
@@ -4615,11 +4618,17 @@ fn parse_shadowquic_inbound(
 }
 
 fn parse_masque_inbound(value: serde_json::Value) -> Result<crate::masque::MasqueInbound> {
-    let cfg: crate::masque::MasqueInboundConfig = if let Some(settings) = value.get("settings") {
+    let mut cfg: crate::masque::MasqueInboundConfig = if let Some(settings) = value.get("settings")
+    {
         serde_json::from_value(settings.clone()).context("invalid masque inbound settings")?
     } else {
-        serde_json::from_value(value).context("invalid masque inbound configuration")?
+        serde_json::from_value(value.clone()).context("invalid masque inbound configuration")?
     };
+    if cfg.tag.is_empty()
+        && let Some(tag) = value.get("tag").and_then(|v| v.as_str())
+    {
+        cfg.tag = tag.to_owned();
+    }
     crate::masque::MasqueInbound::new(cfg)
 }
 
@@ -5619,13 +5628,15 @@ mod sockopt_null_tests {
         };
         let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        let enabled = build_inbound_tls_config(&source, &alpn, false, true).unwrap();
+        let enabled = build_inbound_tls_config(&source, &alpn, false, true, false).unwrap();
         assert_eq!(enabled.send_tls13_tickets.default, 2);
         assert_eq!(enabled.send_tls13_tickets.max, 2);
+        assert!(!enabled.enable_secret_extraction);
 
-        let disabled = build_inbound_tls_config(&source, &alpn, true, false).unwrap();
+        let disabled = build_inbound_tls_config(&source, &alpn, true, false, true).unwrap();
         assert_eq!(disabled.send_tls13_tickets.default, 0);
         assert_eq!(disabled.send_tls13_tickets.max, 0);
+        assert!(disabled.enable_secret_extraction);
     }
 
     #[test]

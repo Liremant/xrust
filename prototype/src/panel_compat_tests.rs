@@ -227,6 +227,7 @@ async fn routed(profile: Value, inbound: &str, id: u128, host: &str, peer: &str)
         .await
         .unwrap()
         .tag
+        .to_string()
 }
 
 fn exits(routing: Value) -> Value {
@@ -295,7 +296,7 @@ async fn round_robin_balancer_takes_selected_outbounds_in_turn() {
             )
             .await
             .unwrap();
-        tags.push(route.tag);
+        tags.push(route.tag.to_string());
     }
     assert_eq!(tags, ["EXIT_A", "EXIT_B", "EXIT_A", "EXIT_B"]);
 }

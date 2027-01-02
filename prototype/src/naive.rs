@@ -122,6 +122,7 @@ const MIN_PADDING_HEADER_LEN: usize = 16;
 const MAX_PADDING_HEADER_LEN: usize = 48;
 const MAX_ACCEPTED_PADDING_HEADER_LEN: usize = 64;
 const MAX_H3_WRITE_CHUNK: usize = 64 * 1024;
+const H2_OUTGOING_SLAB_CAP: usize = 32 * 1024;
 
 fn default_true() -> bool {
     true
@@ -254,7 +255,7 @@ pub fn verify_basic_auth<'a>(header_value: &str, users: &'a [NaiveUser]) -> Opti
 // ---------------------------------------------------------------------------
 
 fn random_bytes(buf: &mut [u8]) {
-    if aws_lc_rs::rand::fill(buf).is_err() {
+    if crate::shadowsocks::fill_random(buf).is_err() {
         // Fallback deterministic-free entropy from system time if CSPRNG ever fails.
         let mut seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -269,22 +270,45 @@ fn random_bytes(buf: &mut [u8]) {
     }
 }
 
+fn fill_padding_header_bytes(buf: &mut [u8; MAX_PADDING_HEADER_LEN + 1]) -> &[u8] {
+    random_bytes(buf);
+    let span = MAX_PADDING_HEADER_LEN - MIN_PADDING_HEADER_LEN + 1;
+    let len = MIN_PADDING_HEADER_LEN + (buf[0] as usize % span);
+    let payload = &mut buf[1..1 + len];
+    for b in payload.iter_mut() {
+        *b = NON_INDEXED_HUFFMAN_CHARS[*b as usize % NON_INDEXED_HUFFMAN_CHARS.len()];
+    }
+    payload
+}
+
 /// Generates a NaiveProxy `padding` header value consisting of 16..=48 random
 /// HPACK Huffman-non-indexed characters.
 pub fn generate_padding_header() -> String {
-    let mut len_byte = [0u8; 1];
-    random_bytes(&mut len_byte);
-    let span = MAX_PADDING_HEADER_LEN - MIN_PADDING_HEADER_LEN + 1;
-    let len = MIN_PADDING_HEADER_LEN + (len_byte[0] as usize % span);
-
-    let mut raw = vec![0u8; len];
-    random_bytes(&mut raw);
-    let chars: Vec<u8> = raw
-        .into_iter()
-        .map(|b| NON_INDEXED_HUFFMAN_CHARS[b as usize % NON_INDEXED_HUFFMAN_CHARS.len()])
-        .collect();
+    let mut buf = [0u8; MAX_PADDING_HEADER_LEN + 1];
+    let bytes = fill_padding_header_bytes(&mut buf);
     // SAFETY: `NON_INDEXED_HUFFMAN_CHARS` is pure ASCII.
-    String::from_utf8(chars).expect("ASCII padding header")
+    std::str::from_utf8(bytes)
+        .expect("ASCII padding header")
+        .to_owned()
+}
+
+fn generate_padding_header_value() -> HeaderValue {
+    let mut buf = [0u8; MAX_PADDING_HEADER_LEN + 1];
+    let bytes = fill_padding_header_bytes(&mut buf);
+    HeaderValue::from_bytes(bytes).expect("ASCII padding header value")
+}
+
+fn parse_extra_headers(raw: &HashMap<String, String>) -> Vec<(HeaderName, HeaderValue)> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    for (k, v) in raw {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            parsed.push((name, val));
+        }
+    }
+    parsed
 }
 
 /// Validates that a `padding` header value is non-empty, within bounds, and
@@ -716,6 +740,8 @@ pub struct H2BidiStream {
     recv: h2::RecvStream,
     send: h2::SendStream<Bytes>,
     recv_buf: Bytes,
+    outgoing: BytesMut,
+    pending_err: Option<io::Error>,
     send_closed: bool,
 }
 
@@ -725,6 +751,8 @@ impl H2BidiStream {
             recv,
             send,
             recv_buf: Bytes::new(),
+            outgoing: BytesMut::new(),
+            pending_err: None,
             send_closed: false,
         }
     }
@@ -738,32 +766,69 @@ impl AsyncRead for H2BidiStream {
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
 
-        if !this.recv_buf.is_empty() {
-            let to_copy = buf.remaining().min(this.recv_buf.len());
-            buf.put_slice(&this.recv_buf.split_to(to_copy));
+        if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
 
-        loop {
-            match ready!(this.recv.poll_data(cx)) {
-                Some(Ok(chunk)) => {
+        if let Some(err) = this.pending_err.take() {
+            return Poll::Ready(Err(err));
+        }
+
+        let mut bytes_read = 0usize;
+
+        if !this.recv_buf.is_empty() {
+            let to_copy = buf.remaining().min(this.recv_buf.len());
+            buf.put_slice(&this.recv_buf.split_to(to_copy));
+            bytes_read += to_copy;
+            if buf.remaining() == 0 {
+                let _ = this.recv.flow_control().release_capacity(bytes_read);
+                return Poll::Ready(Ok(()));
+            }
+        }
+
+        while buf.remaining() > 0 {
+            match this.recv.poll_data(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
                     if chunk.is_empty() {
                         continue;
                     }
-                    let _ = this.recv.flow_control().release_capacity(chunk.len());
                     let to_copy = buf.remaining().min(chunk.len());
                     buf.put_slice(&chunk[..to_copy]);
+                    bytes_read += to_copy;
                     if to_copy < chunk.len() {
                         this.recv_buf = chunk.slice(to_copy..);
+                        break;
+                    }
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    let err = io::Error::new(io::ErrorKind::BrokenPipe, e);
+                    if bytes_read > 0 {
+                        let _ = this.recv.flow_control().release_capacity(bytes_read);
+                        this.pending_err = Some(err);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(None) => {
+                    if bytes_read > 0 {
+                        let _ = this.recv.flow_control().release_capacity(bytes_read);
                     }
                     return Poll::Ready(Ok(()));
                 }
-                Some(Err(e)) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                Poll::Pending => {
+                    if bytes_read > 0 {
+                        let _ = this.recv.flow_control().release_capacity(bytes_read);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
                 }
-                None => return Poll::Ready(Ok(())),
             }
         }
+
+        if bytes_read > 0 {
+            let _ = this.recv.flow_control().release_capacity(bytes_read);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -788,8 +853,13 @@ impl AsyncWrite for H2BidiStream {
         match ready!(this.send.poll_capacity(cx)) {
             Some(Ok(cap)) => {
                 let n = cap.min(buf.len());
+                if this.outgoing.capacity() < n {
+                    this.outgoing.reserve(n.max(H2_OUTGOING_SLAB_CAP));
+                }
+                this.outgoing.extend_from_slice(&buf[..n]);
+                let data = this.outgoing.split().freeze();
                 this.send
-                    .send_data(Bytes::copy_from_slice(&buf[..n]), false)
+                    .send_data(data, false)
                     .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
                 Poll::Ready(Ok(n))
             }
@@ -809,6 +879,7 @@ impl AsyncWrite for H2BidiStream {
         let this = self.as_mut().get_mut();
         if !this.send_closed {
             this.send_closed = true;
+            this.outgoing = BytesMut::new();
             let _ = this.send.send_data(Bytes::new(), true);
         }
         Poll::Ready(Ok(()))
@@ -1089,11 +1160,16 @@ impl AsyncWrite for H3BidiStream {
 #[derive(Clone, Debug)]
 pub struct NaiveInbound {
     config: NaiveInboundConfig,
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl NaiveInbound {
     pub fn new(config: NaiveInboundConfig) -> Self {
-        Self { config }
+        let extra_headers = parse_extra_headers(&config.extra_headers);
+        Self {
+            config,
+            extra_headers,
+        }
     }
 
     pub fn config(&self) -> &NaiveInboundConfig {
@@ -1137,23 +1213,21 @@ impl NaiveInbound {
 
         let mut builder = Response::builder().status(StatusCode::OK);
         if self.config.padding {
-            builder = builder.header(PADDING_HEADER, generate_padding_header());
             builder = builder.header(
-                PADDING_TYPE_REPLY_HEADER,
-                if use_padding {
+                HeaderName::from_static(PADDING_HEADER),
+                generate_padding_header_value(),
+            );
+            builder = builder.header(
+                HeaderName::from_static(PADDING_TYPE_REPLY_HEADER),
+                HeaderValue::from_static(if use_padding {
                     PADDING_TYPE_VARIANT1
                 } else {
                     PADDING_TYPE_NONE
-                },
+                }),
             );
         }
-        for (k, v) in &self.config.extra_headers {
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                builder = builder.header(name, val);
-            }
+        for (name, val) in &self.extra_headers {
+            builder = builder.header(name.clone(), val.clone());
         }
         let response = builder.body(()).context("build CONNECT 200 response")?;
         Ok((response, use_padding))
@@ -1178,7 +1252,14 @@ impl NaiveInbound {
             .context("NaiveProxy H2 server handshake")?;
         let mut tasks = JoinSet::new();
 
-        while let Some(next) = conn.accept().await {
+        loop {
+            let next = tokio::select! {
+                res = conn.accept() => match res {
+                    Some(next) => next,
+                    None => break,
+                },
+                _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            };
             let (request, mut respond) = match next {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -1226,6 +1307,7 @@ impl NaiveInbound {
                 .context("send NaiveProxy H2 CONNECT 200")?;
             let recv = request.into_body();
 
+            while tasks.try_join_next().is_some() {}
             let stream = NaivePaddedStream::new(H2BidiStream::new(recv, send), use_padding);
             let handler = handler.clone();
             tasks.spawn(async move {
@@ -1257,14 +1339,22 @@ impl NaiveInbound {
                 .context("NaiveProxy H3 server handshake")?;
 
         let mut tasks = JoinSet::new();
-        loop {
-            let resolver = match h3_conn.accept().await {
-                Ok(Some(resolver)) => resolver,
-                Ok(None) => break,
-                Err(e) if e.is_h3_no_error() => break,
-                Err(e) => return Err(e.into()),
+        'accept: loop {
+            let accept = h3_conn.accept();
+            tokio::pin!(accept);
+            let resolver = loop {
+                tokio::select! {
+                    res = &mut accept => match res {
+                        Ok(Some(resolver)) => break resolver,
+                        Ok(None) => break 'accept,
+                        Err(e) if e.is_h3_no_error() => break 'accept,
+                        Err(e) => return Err(e.into()),
+                    },
+                    _ = tasks.join_next(), if !tasks.is_empty() => continue,
+                }
             };
 
+            while tasks.try_join_next().is_some() {}
             let inbound = self.clone();
             let handler = handler.clone();
             tasks.spawn(async move {
@@ -1339,11 +1429,29 @@ impl NaiveInbound {
 #[derive(Clone, Debug)]
 pub struct NaiveOutbound {
     config: NaiveOutboundConfig,
+    proxy_auth_header: Option<HeaderValue>,
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
+    has_custom_ua: bool,
 }
 
 impl NaiveOutbound {
     pub fn new(config: NaiveOutboundConfig) -> Self {
-        Self { config }
+        let proxy_auth_header = if !config.username.is_empty() || !config.password.is_empty() {
+            HeaderValue::from_str(&encode_basic_auth(&config.username, &config.password)).ok()
+        } else {
+            None
+        };
+        let has_custom_ua = config
+            .extra_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("user-agent"));
+        let extra_headers = parse_extra_headers(&config.extra_headers);
+        Self {
+            config,
+            proxy_auth_header,
+            extra_headers,
+            has_custom_ua,
+        }
     }
 
     pub fn config(&self) -> &NaiveOutboundConfig {
@@ -1362,35 +1470,31 @@ impl NaiveOutbound {
 
         let mut builder = Request::builder().method(Method::CONNECT).uri(uri);
 
-        if !self.config.username.is_empty() || !self.config.password.is_empty() {
-            builder = builder.header(
-                PROXY_AUTHORIZATION,
-                encode_basic_auth(&self.config.username, &self.config.password),
-            );
+        if let Some(auth) = &self.proxy_auth_header {
+            builder = builder.header(PROXY_AUTHORIZATION, auth.clone());
         }
 
-        let has_custom_ua = self
-            .config
-            .extra_headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("user-agent"));
-        if !has_custom_ua {
-            builder = builder.header(USER_AGENT, CHROME_DEFAULT_USER_AGENT);
+        if !self.has_custom_ua {
+            builder = builder.header(
+                USER_AGENT,
+                HeaderValue::from_static(CHROME_DEFAULT_USER_AGENT),
+            );
         }
 
         if self.config.padding {
             builder = builder
-                .header(PADDING_HEADER, generate_padding_header())
-                .header(PADDING_TYPE_REQUEST_HEADER, PADDING_TYPE_REQUEST_VALUE);
+                .header(
+                    HeaderName::from_static(PADDING_HEADER),
+                    generate_padding_header_value(),
+                )
+                .header(
+                    HeaderName::from_static(PADDING_TYPE_REQUEST_HEADER),
+                    HeaderValue::from_static(PADDING_TYPE_REQUEST_VALUE),
+                );
         }
 
-        for (k, v) in &self.config.extra_headers {
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                builder = builder.header(name, val);
-            }
+        for (name, val) in &self.extra_headers {
+            builder = builder.header(name.clone(), val.clone());
         }
 
         builder.body(()).context("build NaiveProxy CONNECT request")

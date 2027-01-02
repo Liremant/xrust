@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{
     AtomicBool, AtomicUsize,
-    Ordering::{AcqRel, Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, ready};
@@ -68,7 +68,7 @@ struct SessionStore {
     session_count: AtomicUsize,
     reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
-    buffered_bytes: Arc<AtomicUsize>,
+    buffered_bytes: Arc<ByteBudget>,
 }
 
 impl SessionStore {
@@ -78,7 +78,7 @@ impl SessionStore {
             session_count: AtomicUsize::new(0),
             reaper_running: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(4096)),
-            buffered_bytes: Arc::new(AtomicUsize::new(0)),
+            buffered_bytes: Arc::new(ByteBudget::new()),
         }
     }
 }
@@ -122,6 +122,89 @@ impl<'de> serde::Deserialize<'de> for Settings {
     }
 }
 
+/// Tracks buffered `packet-up` bytes for either a single session or the shared
+/// store, guarding `Notify::notify_waiters()` behind an atomic waiter count so
+/// uncontended releases never touch `Notify`'s internal state and per-session
+/// stalls never wake unrelated sessions.
+struct ByteBudget {
+    bytes: AtomicUsize,
+    waiters: AtomicUsize,
+    freed: tokio::sync::Notify,
+}
+
+impl ByteBudget {
+    fn new() -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
+            freed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn try_reserve(&self, amount: usize, limit: usize) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        self.bytes
+            .try_update(SeqCst, SeqCst, |current| {
+                current.checked_add(amount).filter(|&next| next <= limit)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        // `SeqCst` pairs with the waiter's `SeqCst` increment of `waiters` and
+        // `SeqCst` re-check of `bytes`, preventing Store-Load reordering on ARM64
+        // so a waiter cannot sleep past a release.
+        self.bytes.fetch_sub(amount, SeqCst);
+        if self.waiters.load(SeqCst) > 0 {
+            self.freed.notify_waiters();
+        }
+    }
+}
+
+/// RAII guard that keeps `ByteBudget::waiters` balanced even on timeout or task
+/// cancellation.
+struct WaiterGuard<'a>(&'a ByteBudget);
+
+impl<'a> WaiterGuard<'a> {
+    fn new(budget: &'a ByteBudget) -> Self {
+        budget.waiters.fetch_add(1, SeqCst);
+        Self(budget)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, AcqRel);
+    }
+}
+
+enum ReserveOutcome {
+    Reserved,
+    SessionFull,
+    GlobalFull,
+}
+
+fn try_reserve_pair(
+    session: &ByteBudget,
+    global: &ByteBudget,
+    amount: usize,
+    session_limit: usize,
+) -> ReserveOutcome {
+    if !session.try_reserve(amount, session_limit) {
+        return ReserveOutcome::SessionFull;
+    }
+    if global.try_reserve(amount, MAX_BUFFERED_BYTES) {
+        return ReserveOutcome::Reserved;
+    }
+    session.release(amount);
+    ReserveOutcome::GlobalFull
+}
+
 /// A packet-up buffer's reservation against the session and global budgets.
 /// While a POST is still being read, `len` is the reserved amount (at least
 /// the bytes collected so far) and `bytes` is empty; once complete, `bytes`
@@ -130,12 +213,9 @@ impl<'de> serde::Deserialize<'de> for Settings {
 struct BudgetedBytes {
     bytes: Bytes,
     len: usize,
-    global: Arc<AtomicUsize>,
-    session: Arc<AtomicUsize>,
+    global: Arc<ByteBudget>,
+    session: Arc<ByteBudget>,
 }
-
-/// Woken whenever queued packet bytes are released, for uploads waiting on the budget.
-static BUDGET_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 impl BudgetedBytes {
     fn reservation(session: &Session) -> Self {
@@ -152,9 +232,8 @@ impl BudgetedBytes {
         let excess = self.len.saturating_sub(actual);
         self.len = actual;
         if excess > 0 {
-            self.session.fetch_sub(excess, Relaxed);
-            self.global.fetch_sub(excess, Relaxed);
-            BUDGET_FREED.notify_waiters();
+            self.session.release(excess);
+            self.global.release(excess);
         }
     }
 }
@@ -173,19 +252,58 @@ async fn reserve_budget(
         return true;
     }
     loop {
-        // Registered before the check, so a release in between is not missed.
-        let freed = BUDGET_FREED.notified();
-        let mut freed = std::pin::pin!(freed);
-        freed.as_mut().enable();
-        if try_reserve_budget(&reservation.session, amount, session_limit) {
-            if try_reserve_budget(&reservation.global, amount, MAX_BUFFERED_BYTES) {
+        let wait_session = match try_reserve_pair(
+            &reservation.session,
+            &reservation.global,
+            amount,
+            session_limit,
+        ) {
+            ReserveOutcome::Reserved => {
                 reservation.len += amount;
                 return true;
             }
-            reservation.session.fetch_sub(amount, Relaxed);
-        }
-        if tokio::time::timeout_at(deadline, freed).await.is_err() {
-            return false;
+            ReserveOutcome::SessionFull => true,
+            ReserveOutcome::GlobalFull => false,
+        };
+        let wait_on = if wait_session {
+            &reservation.session
+        } else {
+            &reservation.global
+        };
+        // Register the `Notify` waiter BEFORE incrementing `waiters` (SeqCst)
+        // and re-checking `bytes` (SeqCst), so any concurrent `release()` either
+        // is observed by our re-check or sees `waiters > 0` after `enable()`.
+        let outcome = {
+            let freed = wait_on.freed.notified();
+            let mut freed = std::pin::pin!(freed);
+            freed.as_mut().enable();
+            let _guard = WaiterGuard::new(wait_on);
+            match try_reserve_pair(
+                &reservation.session,
+                &reservation.global,
+                amount,
+                session_limit,
+            ) {
+                ReserveOutcome::Reserved => Some(true),
+                // The bottleneck switched between session and global while we registered.
+                ReserveOutcome::SessionFull if !wait_session => None,
+                ReserveOutcome::GlobalFull if wait_session => None,
+                ReserveOutcome::SessionFull | ReserveOutcome::GlobalFull => {
+                    if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        match outcome {
+            Some(true) => {
+                reservation.len += amount;
+                return true;
+            }
+            Some(false) => return false,
+            None => {}
         }
     }
 }
@@ -193,9 +311,8 @@ async fn reserve_budget(
 impl Drop for BudgetedBytes {
     fn drop(&mut self) {
         if self.len > 0 {
-            self.session.fetch_sub(self.len, Relaxed);
-            self.global.fetch_sub(self.len, Relaxed);
-            BUDGET_FREED.notify_waiters();
+            self.session.release(self.len);
+            self.global.release(self.len);
         }
     }
 }
@@ -207,17 +324,6 @@ fn session_buffer_limit(config: &Config) -> usize {
         .max_buffered
         .saturating_mul(config.max_post)
         .clamp(MAX_SESSION_BUFFERED_BYTES, MAX_BUFFERED_BYTES)
-}
-
-fn try_reserve_budget(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
-    if amount == 0 {
-        return true;
-    }
-    counter
-        .try_update(Relaxed, Relaxed, |current| {
-            current.checked_add(amount).filter(|&next| next <= limit)
-        })
-        .is_ok()
 }
 
 enum Packet {
@@ -235,8 +341,8 @@ struct Session {
     queue_taken: AtomicBool,
     has_stream: AtomicBool,
     created_at: tokio::time::Instant,
-    buffered_bytes: Arc<AtomicUsize>,
-    global_buffered_bytes: Arc<AtomicUsize>,
+    buffered_bytes: Arc<ByteBudget>,
+    global_buffered_bytes: Arc<ByteBudget>,
 }
 
 impl Settings {
@@ -270,7 +376,7 @@ impl Settings {
             queue_taken: AtomicBool::new(false),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
-            buffered_bytes: Arc::new(AtomicUsize::new(0)),
+            buffered_bytes: Arc::new(ByteBudget::new()),
             global_buffered_bytes: self.store.buffered_bytes.clone(),
         });
         sessions.insert(id.to_owned(), session.clone());
@@ -642,7 +748,7 @@ pub struct Stream {
     source: Source,
     sink: Sink,
     pending: Bytes,
-    /// Reused for outgoing DATA payloads once h2 has written the previous one.
+    /// Reused for outgoing payloads once the previous chunk has been written.
     outgoing: BytesMut,
     /// A write waits for capacity, and owns h2's one wakeup slot of the stream.
     writing: bool,
@@ -793,10 +899,22 @@ impl AsyncWrite for Stream {
                 let Some(sender) = sender else {
                     return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
                 };
-                ready!(sender.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                match sender.poll_reserve(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(_)) => {
+                        return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                    }
+                    Poll::Pending => {
+                        if stream.outgoing.capacity() != 0 {
+                            stream.outgoing = BytesMut::new();
+                        }
+                        return Poll::Pending;
+                    }
+                }
                 let length = buffer.len().min(CHUNK);
+                stream.outgoing.extend_from_slice(&buffer[..length]);
                 sender
-                    .send_item(Bytes::copy_from_slice(&buffer[..length]))
+                    .send_item(stream.outgoing.split().freeze())
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
                 return Poll::Ready(Ok(length));
             }
@@ -1405,7 +1523,7 @@ where
     };
     // A response body and the bounded channel that feeds it.
     let streamed = || {
-        let (tx, rx) = mpsc::channel::<Bytes>(2);
+        let (tx, rx) = mpsc::channel::<Bytes>(16);
         let (dropped, gone) = oneshot::channel();
         let reply = Reply {
             rx: Some(rx),
@@ -1538,18 +1656,42 @@ where
 }
 
 async fn h3_body(mut send: H3Send, mut reply: Reply) -> Result<()> {
+    if reply.is_end_stream() {
+        send.finish().await?;
+        return Ok(());
+    }
+    let probe = tokio::time::sleep(PROBE);
+    tokio::pin!(probe);
+    let mut last_activity = tokio::time::Instant::now();
     loop {
-        let frame = std::future::poll_fn(|cx| Pin::new(&mut reply).poll_frame(cx));
-        match timeout(PROBE, frame).await {
-            Ok(Some(frame)) => {
-                if let Ok(data) = frame?.into_data() {
-                    send.send_data(data).await?;
+        tokio::select! {
+            biased;
+            frame = std::future::poll_fn(|cx| Pin::new(&mut reply).poll_frame(cx)) => {
+                match frame {
+                    Some(frame) => {
+                        if let Ok(data) = frame?.into_data() {
+                            send.send_data(data).await?;
+                            last_activity = tokio::time::Instant::now();
+                        }
+                    }
+                    None => break,
                 }
             }
-            Ok(None) => break,
-            // h3 does not report a cancelled request until something is written, and
-            // a tunnel whose client left must not wait for its origin to speak.
-            Err(_) => send.send_data(Bytes::new()).await?,
+            () = &mut probe => {
+                let now = tokio::time::Instant::now();
+                if let Some(remaining) =
+                    PROBE.checked_sub(now.saturating_duration_since(last_activity))
+                    && !remaining.is_zero()
+                {
+                    probe.as_mut().reset(now + remaining);
+                } else {
+                    // h3 does not report a cancelled request until something is written, and
+                    // a tunnel whose client left must not wait for its origin to speak.
+                    send.send_data(Bytes::new()).await?;
+                    last_activity = tokio::time::Instant::now();
+                    probe.as_mut().reset(last_activity + PROBE);
+                }
+            }
         }
     }
     send.finish().await?;
@@ -1747,8 +1889,8 @@ mod window_tests {
             limit: 8,
             stream: None,
         };
-        let global = Arc::new(AtomicUsize::new(0));
-        let session = Arc::new(AtomicUsize::new(0));
+        let global = Arc::new(ByteBudget::new());
+        let session = Arc::new(ByteBudget::new());
         for seq in 0..3u64 {
             let data = BudgetedBytes {
                 bytes: Bytes::from(vec![seq as u8; 1000]),
@@ -1784,28 +1926,29 @@ mod window_tests {
             queue_taken: AtomicBool::new(true),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
-            buffered_bytes: Arc::new(AtomicUsize::new(0)),
-            global_buffered_bytes: Arc::new(AtomicUsize::new(0)),
+            buffered_bytes: Arc::new(ByteBudget::new()),
+            global_buffered_bytes: Arc::new(ByteBudget::new()),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let mut reserved = BudgetedBytes::reservation(&session);
         assert!(reserve_budget(&mut reserved, 100, 10_000, deadline).await);
         assert!(reserve_budget(&mut reserved, 150, 10_000, deadline).await);
         assert_eq!(reserved.len, 250);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 250);
-        assert_eq!(session.global_buffered_bytes.load(Relaxed), 250);
+        assert_eq!(session.buffered_bytes.bytes.load(Acquire), 250);
+        assert_eq!(session.global_buffered_bytes.bytes.load(Acquire), 250);
         reserved.release_excess(120);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 120);
-        assert_eq!(session.global_buffered_bytes.load(Relaxed), 120);
+        assert_eq!(session.buffered_bytes.bytes.load(Acquire), 120);
+        assert_eq!(session.global_buffered_bytes.bytes.load(Acquire), 120);
         drop(reserved);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 0);
-        assert_eq!(session.global_buffered_bytes.load(Relaxed), 0);
+        assert_eq!(session.buffered_bytes.bytes.load(Acquire), 0);
+        assert_eq!(session.global_buffered_bytes.bytes.load(Acquire), 0);
 
         // A full global budget refuses new reservations without charging the
         // session counter; callers cannot retain an unaccounted read buffer.
         session
             .global_buffered_bytes
-            .store(MAX_BUFFERED_BYTES, Relaxed);
+            .bytes
+            .store(MAX_BUFFERED_BYTES, Release);
         let mut blocked = BudgetedBytes::reservation(&session);
         assert!(
             !reserve_budget(
@@ -1817,12 +1960,56 @@ mod window_tests {
             .await
         );
         assert_eq!(blocked.len, 0);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 0);
+        assert_eq!(session.buffered_bytes.bytes.load(Acquire), 0);
+        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(session.global_buffered_bytes.waiters.load(Acquire), 0);
         drop(blocked);
         assert_eq!(
-            session.global_buffered_bytes.load(Relaxed),
+            session.global_buffered_bytes.bytes.load(Acquire),
             MAX_BUFFERED_BYTES
         );
+    }
+
+    #[tokio::test]
+    async fn budget_waiters_are_scoped_per_session_and_cleaned_up() {
+        let (packets, _queue) = mpsc::channel(1);
+        let global = Arc::new(ByteBudget::new());
+        let session = Session {
+            packets,
+            queue: Mutex::new(None),
+            queue_taken: AtomicBool::new(true),
+            has_stream: AtomicBool::new(false),
+            created_at: tokio::time::Instant::now(),
+            buffered_bytes: Arc::new(ByteBudget::new()),
+            global_buffered_bytes: global.clone(),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut held = BudgetedBytes::reservation(&session);
+        assert!(reserve_budget(&mut held, 1000, 1000, deadline).await);
+        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(global.waiters.load(Acquire), 0);
+
+        let mut waiter = BudgetedBytes::reservation(&session);
+        let task = tokio::spawn(async move {
+            let ok = reserve_budget(&mut waiter, 500, 1000, deadline).await;
+            (ok, waiter.len)
+        });
+        // Wait until the waiter registers on the session budget only.
+        for _ in 0..50 {
+            if session.buffered_bytes.waiters.load(Acquire) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 1);
+        assert_eq!(global.waiters.load(Acquire), 0);
+
+        drop(held);
+        let (ok, len) = task.await.unwrap();
+        assert!(ok);
+        assert_eq!(len, 500);
+        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(global.waiters.load(Acquire), 0);
     }
 
     #[test]
@@ -1831,17 +2018,9 @@ mod window_tests {
         // Default 30 posts of 1 MB: more than the old fixed 8 MiB, under the global cap.
         assert_eq!(session_buffer_limit(&config), 30 * 1_000_000);
         assert!(session_buffer_limit(&config) <= MAX_BUFFERED_BYTES);
-        let counter = AtomicUsize::new(0);
-        assert!(try_reserve_budget(
-            &counter,
-            20_000_000,
-            session_buffer_limit(&config)
-        ));
-        assert!(!try_reserve_budget(
-            &counter,
-            20_000_000,
-            session_buffer_limit(&config)
-        ));
+        let budget = ByteBudget::new();
+        assert!(budget.try_reserve(20_000_000, session_buffer_limit(&config)));
+        assert!(!budget.try_reserve(20_000_000, session_buffer_limit(&config)));
     }
 
     #[tokio::test]
@@ -1884,8 +2063,8 @@ mod window_tests {
             Duration::from_millis(50),
         );
 
-        let global = Arc::new(AtomicUsize::new(0));
-        let sess = Arc::new(AtomicUsize::new(0));
+        let global = Arc::new(ByteBudget::new());
+        let sess = Arc::new(ByteBudget::new());
         packets
             .send(Packet::Data(
                 0,

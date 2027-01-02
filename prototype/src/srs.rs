@@ -10,9 +10,11 @@
 //!   ETag / `If-None-Match` caching, atomic `RwLock<Arc<RuleSet>>` swaps, and
 //!   periodic background auto-updates.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -1398,7 +1400,25 @@ pub enum UpdateStatus {
     NotModified,
 }
 
+static NEXT_RULE_SET_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+const TLS_RULE_SET_SLOTS: usize = 64;
+const TLS_RULE_SET_MASK: usize = TLS_RULE_SET_SLOTS - 1;
+
+struct CachedRuleSet {
+    entry_id: u64,
+    generation: u64,
+    rule_set: Arc<RuleSet>,
+}
+
+thread_local! {
+    static TLS_RULE_SET_CACHE: RefCell<Option<Box<[Option<CachedRuleSet>; TLS_RULE_SET_SLOTS]>>> =
+        const { RefCell::new(None) };
+}
+
 pub(crate) struct RuleSetEntry {
+    id: u64,
+    generation: AtomicU64,
     config: RuleSetConfig,
     current: RwLock<Arc<RuleSet>>,
     etag: AsyncMutex<Option<String>>,
@@ -1406,9 +1426,23 @@ pub(crate) struct RuleSetEntry {
 }
 
 impl RuleSetEntry {
+    fn new(config: RuleSetConfig, initial: Arc<RuleSet>, update_interval: Duration) -> Self {
+        Self {
+            id: NEXT_RULE_SET_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(1),
+            config,
+            current: RwLock::new(initial),
+            etag: AsyncMutex::new(None),
+            update_interval,
+        }
+    }
+
     fn swap(&self, new_set: Arc<RuleSet>) {
         let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
         *guard = new_set;
+        // Release while holding write lock so any reader observing the incremented generation
+        // sees the newly swapped RuleSet when refreshing under the read lock.
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     fn load(&self) -> Arc<RuleSet> {
@@ -1418,11 +1452,45 @@ impl RuleSetEntry {
             .clone()
     }
 
-    /// Evaluates `query` under the read guard directly without `Arc::clone`.
+    #[cold]
+    fn load_with_generation(&self) -> (Arc<RuleSet>, u64) {
+        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let generation = self.generation.load(Ordering::Acquire);
+        (Arc::clone(&*guard), generation)
+    }
+
+    /// Evaluates `query` via a generation-guarded thread-local cache, avoiding
+    /// per-connection `RwLock::read()` and `Arc` refcount contention.
     #[inline]
     pub(crate) fn matches(&self, query: &SrsQuery<'_>) -> bool {
-        let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
-        guard.matches(query)
+        let generation = self.generation.load(Ordering::Acquire);
+        let slot_idx = (self.id as usize) & TLS_RULE_SET_MASK;
+        TLS_RULE_SET_CACHE.with(|cell| {
+            let Ok(mut cache_opt) = cell.try_borrow_mut() else {
+                let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+                return guard.matches(query);
+            };
+            let slots =
+                cache_opt.get_or_insert_with(|| Box::new([const { None }; TLS_RULE_SET_SLOTS]));
+            let slot = &mut slots[slot_idx];
+            let hit = matches!(
+                slot,
+                Some(entry) if entry.entry_id == self.id && entry.generation == generation
+            );
+            if !hit {
+                let (rule_set, fresh_generation) = self.load_with_generation();
+                *slot = Some(CachedRuleSet {
+                    entry_id: self.id,
+                    generation: fresh_generation,
+                    rule_set,
+                });
+            }
+            if let Some(entry) = slot.as_ref() {
+                entry.rule_set.matches(query)
+            } else {
+                false
+            }
+        })
     }
 }
 
@@ -1489,12 +1557,7 @@ impl RuleSetManager {
             let tag = cfg.tag.clone();
             map.insert(
                 tag,
-                Arc::new(RuleSetEntry {
-                    config: cfg,
-                    current: RwLock::new(initial),
-                    etag: AsyncMutex::new(None),
-                    update_interval,
-                }),
+                Arc::new(RuleSetEntry::new(cfg, initial, update_interval)),
             );
         }
         Ok(Arc::new(Self {
@@ -1511,17 +1574,16 @@ impl RuleSetManager {
         } else {
             guard.insert(
                 tag.clone(),
-                Arc::new(RuleSetEntry {
-                    config: RuleSetConfig {
+                Arc::new(RuleSetEntry::new(
+                    RuleSetConfig {
                         tag,
                         kind: RuleSetKind::Local,
                         format: default_format(),
                         ..RuleSetConfig::default()
                     },
-                    current: RwLock::new(rule_set),
-                    etag: AsyncMutex::new(None),
-                    update_interval: DEFAULT_UPDATE_INTERVAL,
-                }),
+                    rule_set,
+                    DEFAULT_UPDATE_INTERVAL,
+                )),
             );
         }
     }
@@ -1608,10 +1670,17 @@ impl RuleSetManager {
 
     /// Spawn a background task that performs an initial fetch for all remote
     /// rule-sets and periodically refreshes each one according to its `update_interval`.
+    ///
+    /// Child updater tasks live in a `JoinSet` holding `Weak<RuleSetManager>`, so
+    /// aborting the returned handle cancels all child tasks immediately and never
+    /// pins dropped `RuleSetManager` instances.
     pub fn start_background_updater(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let manager = Arc::clone(self);
+        let weak_manager = Arc::downgrade(self);
         tokio::spawn(async move {
             let remote_targets: Vec<(String, Duration)> = {
+                let Some(manager) = weak_manager.upgrade() else {
+                    return;
+                };
                 let guard = manager.entries.read().unwrap_or_else(|e| e.into_inner());
                 guard
                     .values()
@@ -1619,22 +1688,33 @@ impl RuleSetManager {
                     .map(|e| (e.config.tag.clone(), e.update_interval))
                     .collect()
             };
-            let mut handles = Vec::with_capacity(remote_targets.len());
+            if remote_targets.is_empty() {
+                return;
+            }
+            let mut tasks = tokio::task::JoinSet::new();
             for (tag, interval) in remote_targets {
-                let mgr = Arc::clone(&manager);
-                handles.push(tokio::spawn(async move {
-                    // Initial fetch on startup.
-                    if let Err(err) = mgr.update_one(&tag).await {
-                        crate::log::warn(
-                            "app/srs",
-                            &format!("initial rule-set update failed for {tag}: {err:#}"),
-                        );
+                let weak_mgr = weak_manager.clone();
+                tasks.spawn(async move {
+                    // Initial fetch on startup; scope strong Arc so it is never held across sleeps.
+                    {
+                        let Some(mgr) = weak_mgr.upgrade() else {
+                            return;
+                        };
+                        if let Err(err) = mgr.update_one(&tag).await {
+                            crate::log::warn(
+                                "app/srs",
+                                &format!("initial rule-set update failed for {tag}: {err:#}"),
+                            );
+                        }
                     }
                     let period = interval.max(Duration::from_secs(60));
                     let mut ticker = tokio::time::interval(period);
                     ticker.tick().await; // consume immediate tick
                     loop {
                         ticker.tick().await;
+                        let Some(mgr) = weak_mgr.upgrade() else {
+                            return;
+                        };
                         if let Err(err) = mgr.update_one(&tag).await {
                             crate::log::warn(
                                 "app/srs",
@@ -1642,11 +1722,9 @@ impl RuleSetManager {
                             );
                         }
                     }
-                }));
+                });
             }
-            for h in handles {
-                let _ = h.await;
-            }
+            while tasks.join_next().await.is_some() {}
         })
     }
 }
@@ -1757,6 +1835,7 @@ async fn fetch_http_bytes_inner(url: &str, if_none_match: Option<&str>) -> Resul
         .await
         .with_context(|| format!("connect to {host}:{port}"))?;
 
+    let max_read = MAX_DECOMPRESSED_BYTES as u64 + 1;
     let mut raw_resp = Vec::new();
     if https {
         let tls_cfg = srs_tls_config()?;
@@ -1765,13 +1844,17 @@ async fn fetch_http_bytes_inner(url: &str, if_none_match: Option<&str>) -> Resul
         let mut tls = TlsStream::connect(tcp, tls_cfg, server_name).await?;
         tls.write_all(req.as_bytes()).await?;
         tls.flush().await?;
-        tls.read_to_end(&mut raw_resp).await?;
+        tls.take(max_read).read_to_end(&mut raw_resp).await?;
     } else {
         let mut tcp = tcp;
         tcp.write_all(req.as_bytes()).await?;
         tcp.flush().await?;
-        tcp.read_to_end(&mut raw_resp).await?;
+        tcp.take(max_read).read_to_end(&mut raw_resp).await?;
     }
+    ensure!(
+        raw_resp.len() <= MAX_DECOMPRESSED_BYTES,
+        "SRS HTTP response exceeds maximum allowed size ({MAX_DECOMPRESSED_BYTES} bytes)"
+    );
 
     let header_end = raw_resp
         .windows(4)
@@ -2853,5 +2936,132 @@ mod tests {
             network: "udp",
             ..SrsQuery::default()
         }));
+    }
+
+    #[test]
+    fn rule_set_entry_tls_cache_invalidates_on_swap() {
+        let mgr = RuleSetManager::new();
+        let rs_a = Arc::new(
+            RuleSet::from_source_json(br#"{"version":2,"rules":[{"domain":["alpha.test"]}]}"#)
+                .unwrap(),
+        );
+        let rs_b = Arc::new(
+            RuleSet::from_source_json(br#"{"version":2,"rules":[{"domain":["beta.test"]}]}"#)
+                .unwrap(),
+        );
+        let rs_other = Arc::new(
+            RuleSet::from_source_json(br#"{"version":2,"rules":[{"domain":["gamma.test"]}]}"#)
+                .unwrap(),
+        );
+        mgr.insert("main", rs_a);
+        mgr.insert("other", rs_other);
+
+        let entry_main = mgr.entry("main").unwrap();
+        let entry_other = mgr.entry("other").unwrap();
+
+        // Warm thread-local cache with multiple hits.
+        for _ in 0..4 {
+            assert!(entry_main.matches(&SrsQuery {
+                domain: Some("alpha.test"),
+                ..SrsQuery::default()
+            }));
+            assert!(!entry_main.matches(&SrsQuery {
+                domain: Some("beta.test"),
+                ..SrsQuery::default()
+            }));
+            assert!(entry_other.matches(&SrsQuery {
+                domain: Some("gamma.test"),
+                ..SrsQuery::default()
+            }));
+        }
+
+        // Swap `main`; generation bump must invalidate TLS cache immediately.
+        mgr.insert("main", rs_b);
+        assert!(!entry_main.matches(&SrsQuery {
+            domain: Some("alpha.test"),
+            ..SrsQuery::default()
+        }));
+        assert!(entry_main.matches(&SrsQuery {
+            domain: Some("beta.test"),
+            ..SrsQuery::default()
+        }));
+        // Unrelated entry stays unaffected.
+        assert!(entry_other.matches(&SrsQuery {
+            domain: Some("gamma.test"),
+            ..SrsQuery::default()
+        }));
+    }
+
+    #[tokio::test]
+    async fn background_updater_aborts_children_and_does_not_pin_manager() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let body = br#"{"version":2,"rules":[{"domain":["remote.example"]}]}"#;
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let mgr = RuleSetManager::load_configs(vec![RuleSetConfig {
+            tag: "remote-test".into(),
+            kind: RuleSetKind::Remote,
+            format: "source".into(),
+            url: Some(format!("http://{addr}/rules.json")),
+            update_interval: Some("60s".into()),
+            ..RuleSetConfig::default()
+        }])
+        .unwrap();
+
+        let weak = Arc::downgrade(&mgr);
+        let handle = mgr.start_background_updater();
+
+        // Wait briefly for the initial fetch to populate the rule-set.
+        for _ in 0..50 {
+            if mgr.matches(
+                "remote-test",
+                &SrsQuery {
+                    domain: Some("remote.example"),
+                    ..SrsQuery::default()
+                },
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(mgr.matches(
+            "remote-test",
+            &SrsQuery {
+                domain: Some("remote.example"),
+                ..SrsQuery::default()
+            }
+        ));
+
+        // Dropping `mgr` while the updater is sleeping must NOT keep it alive.
+        drop(mgr);
+        for _ in 0..50 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "background updater must not hold a strong Arc<RuleSetManager> across sleeps"
+        );
+
+        // Aborting outer handle must terminate all child tasks in JoinSet cleanly.
+        handle.abort();
+        let _ = handle.await;
+        let _ = server.await;
     }
 }

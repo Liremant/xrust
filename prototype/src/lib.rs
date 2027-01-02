@@ -794,10 +794,6 @@ pub async fn run_cli() -> Result<()> {
             services.spawn(async move { handle.await? });
         }
     }
-    for inbound in std::mem::take(&mut config.masque) {
-        let traffic = config.state.stats.clone();
-        services.spawn(async move { inbound.serve(traffic).await });
-    }
     for inbound in std::mem::take(&mut config.shadowquic) {
         let inbound = Arc::new(inbound);
         let mut endpoints = Vec::with_capacity(inbound.addresses.len());
@@ -1744,6 +1740,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let direct = stream.direct_read_control();
+    let direct_write = stream.direct_write_switch();
     vless_session_with_user(
         stream,
         peer,
@@ -1752,6 +1749,7 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         backend,
         traffic,
         Some(direct),
+        direct_write,
         prefetched_user,
     )
     .await
@@ -2113,7 +2111,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .await
         }
         Transport::WebSocketTls { tls, settings } => {
-            let stream = timeout(
+            let mut stream = timeout(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
@@ -2123,6 +2121,12 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
+            if inbound.socket_options.ktls
+                && let Some(tcp_tls) =
+                    (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+            {
+                tcp_tls.try_activate_ktls();
+            }
             let (stream, forwarded_ip) = timeout(
                 CONNECT_TIMEOUT,
                 ws::accept(
@@ -2145,7 +2149,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .await
         }
         Transport::HttpUpgradeTls { tls, settings } => {
-            let stream = timeout(
+            let mut stream = timeout(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
@@ -2155,6 +2159,12 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
+            if inbound.socket_options.ktls
+                && let Some(tcp_tls) =
+                    (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+            {
+                tcp_tls.try_activate_ktls();
+            }
             Box::pin(upgrade_session(
                 stream, settings, peer, listener, inbound, backend, traffic,
             ))
@@ -2162,7 +2172,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         Transport::Http3 { .. } => bail!("an HTTP/3 inbound takes no TCP connections"),
         Transport::Tls { tls, xhttp, grpc } => {
-            let stream = timeout(
+            let mut stream = timeout(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
@@ -2172,6 +2182,13 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
+            if (xhttp.is_some() || grpc.is_some())
+                && inbound.socket_options.ktls
+                && let Some(tcp_tls) =
+                    (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+            {
+                tcp_tls.try_activate_ktls();
+            }
             if let Some(settings) = xhttp {
                 return Box::pin(xhttp_session(
                     stream,
@@ -2706,12 +2723,12 @@ async fn resolve_reality_domain_cached(
 ) -> Result<Arc<[SocketAddr]>> {
     const REALITY_DNS_TTL: Duration = Duration::from_secs(30);
     static CACHE: std::sync::OnceLock<
-        tokio::sync::RwLock<std::collections::HashMap<routing::Target, (Instant, Arc<[SocketAddr]>)>>,
+        std::sync::RwLock<std::collections::HashMap<routing::Target, (Instant, Arc<[SocketAddr]>)>>,
     > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()));
+    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     let now = Instant::now();
     {
-        let guard = cache.read().await;
+        let guard = cache.read().unwrap();
         if let Some((expires, addrs)) = guard.get(target)
             && now < *expires
         {
@@ -2721,7 +2738,7 @@ async fn resolve_reality_domain_cached(
     let resolved = target.addresses().await?;
     let addrs: Arc<[SocketAddr]> = resolved.into();
     {
-        let mut guard = cache.write().await;
+        let mut guard = cache.write().unwrap();
         if guard.len() > 256 {
             guard.retain(|_, (exp, _)| *exp > now);
         }
@@ -2914,21 +2931,32 @@ pub(crate) async fn vless_session(
     traffic: Arc<Traffic>,
     direct: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
-    vless_session_with_user(stream, peer, listener, inbound, backend, traffic, direct, None).await
+    vless_session_with_user(
+        stream, peer, listener, inbound, backend, traffic, direct, None, None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn vless_session_with_user(
-    stream: impl Tunnel,
+    mut stream: impl Tunnel,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
     direct: Option<Arc<AtomicBool>>,
+    direct_write: Option<DirectWrite>,
     prefetched_user: Option<(Uuid, state::User)>,
 ) -> Result<()> {
     if let Some(decryption) = &inbound.decryption {
+        if inbound.socket_options.ktls
+            && !matches!(inbound.transport, Transport::Reality { .. })
+            && let Some(tcp_tls) =
+                (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+        {
+            tcp_tls.try_activate_ktls();
+        }
         let deadline = request_timeout(&inbound.transport, &traffic.policy)
             .map(|limit| Instant::now() + limit);
         let encrypted = Box::pin(before(deadline, decryption.handshake(stream))).await??;
@@ -2939,6 +2967,7 @@ async fn vless_session_with_user(
             inbound,
             backend,
             traffic,
+            None,
             None,
             prefetched_user,
         ))
@@ -2952,6 +2981,7 @@ async fn vless_session_with_user(
         backend,
         traffic,
         direct,
+        direct_write,
         prefetched_user,
     )
     .await
@@ -2966,6 +2996,7 @@ async fn vless_session_inner(
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
     direct: Option<Arc<AtomicBool>>,
+    direct_write_switch: Option<DirectWrite>,
     prefetched_user: Option<(Uuid, state::User)>,
 ) -> Result<()> {
     // One deadline for the whole request, the target included.
@@ -3046,6 +3077,15 @@ async fn vless_session_inner(
         (command == 4) == user.reverse_tag.is_some(),
         "VLESS reverse account/command mismatch"
     );
+    // Activate kernel TLS offload only after confirming Vision is NOT active
+    // and this is a standard TLS (never REALITY) TCP inbound.
+    if !vision
+        && inbound.socket_options.ktls
+        && !matches!(inbound.transport, Transport::Reality { .. })
+        && let Some(tcp_tls) = (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+    {
+        tcp_tls.try_activate_ktls();
+    }
     let target = match command {
         1 | 2 => {
             let target = target.context("missing VLESS target")?;
@@ -3124,15 +3164,16 @@ async fn vless_session_inner(
                 } else {
                     None
                 };
-            let direct_write = vision
-                .then(|| {
-                    (&stream as &dyn std::any::Any)
-                        .downcast_ref::<TlsStream>()
-                        .and_then(|tls| {
-                            tls.direct_write(raw_reader.as_ref().map(SpliceReader::shared_socket))
-                        })
-                })
-                .flatten();
+            let direct_write = if vision {
+                (&stream as &dyn std::any::Any)
+                    .downcast_ref::<TlsStream>()
+                    .and_then(|tls| {
+                        tls.direct_write(raw_reader.as_ref().map(SpliceReader::shared_socket))
+                    })
+                    .or(direct_write_switch)
+            } else {
+                None
+            };
             if matches!(backend.as_ref(), Backend::Native(_)) && inbound.sniffing.enabled {
                 return Box::pin(relay_sniffed_tcp_level(
                     stream,
@@ -4059,6 +4100,28 @@ async fn relay_raw_uplink(
 /// or a whole HTTP/2 frame. Taken from a pool only while data flows.
 const RELAY_BUFFER: usize = half_close::RELAY_BUFFER_LEN;
 
+fn preferred_downlink_cap<T: 'static>(stream: &T) -> usize {
+    let any = stream as &dyn std::any::Any;
+    if any.is::<grpc::Stream>() {
+        grpc::HUNK_DATA
+    } else if any.is::<ws::ServerWs<TcpStream>>()
+        || any.is::<ws::ServerWs<TlsStream>>()
+        || any.is::<ws::ServerWs<finalmask::MaskedTcpStream<TcpStream>>>()
+        || any.is::<ws::ServerWs<TlsStream<rustls::ServerSide, finalmask::MaskedTcpStream<TcpStream>>>>()
+    {
+        // One 64 KiB WebSocket frame per read: fewer frames and syscalls.
+        ws::WRITE_CHUNK
+    } else {
+        #[cfg(unix)]
+        if any.is::<ws::ServerWs<UnixStream>>()
+            || any.is::<ws::ServerWs<TlsStream<rustls::ServerSide, UnixStream>>>()
+        {
+            return ws::WRITE_CHUNK;
+        }
+        RELAY_BUFFER
+    }
+}
+
 async fn relay_plain_tcp(stream: impl Tunnel, origin: Metered<Box<dyn Tunnel>>) -> Result<()> {
     relay_plain_tcp_with_reply(stream, origin, ReplyHeader::Empty, Vec::new()).await
 }
@@ -4071,13 +4134,23 @@ async fn relay_plain_tcp_with_reply(
 ) -> Result<()> {
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
+    let can_splice_client = (&stream as &dyn std::any::Any).is::<TcpStream>()
+        || (&stream as &dyn std::any::Any)
+            .downcast_ref::<TlsStream>()
+            .is_some_and(TlsStream::can_unwrap_ktls_socket);
     if splice::enabled()
-        && (&stream as &dyn std::any::Any).is::<TcpStream>()
+        && can_splice_client
         && (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>()
     {
-        let client: TcpStream = *(Box::new(stream) as Box<dyn std::any::Any>)
-            .downcast::<TcpStream>()
-            .unwrap();
+        let boxed = Box::new(stream) as Box<dyn std::any::Any>;
+        let client: TcpStream = match boxed.downcast::<TcpStream>() {
+            Ok(tcp) => *tcp,
+            Err(boxed) => boxed
+                .downcast::<TlsStream>()
+                .unwrap()
+                .into_ktls_socket()
+                .unwrap(),
+        };
         let (boxed_origin, meter) = origin.into_parts();
         let mut remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
             .downcast::<TcpStream>()
@@ -4093,14 +4166,7 @@ async fn relay_plain_tcp_with_reply(
         ))
         .await;
     }
-    let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
-        grpc::HUNK_DATA
-    } else if (&stream as &dyn std::any::Any).is::<ws::ServerWs<TcpStream>>() {
-        // One 64 KiB WebSocket frame per read: fewer frames and syscalls.
-        ws::WRITE_CHUNK
-    } else {
-        RELAY_BUFFER
-    };
+    let downlink_cap = preferred_downlink_cap(&stream);
     if !pending.is_empty() {
         origin.write_all(&pending).await?;
     }
@@ -4269,11 +4335,17 @@ async fn relay_vision_padded(
             match std::pin::Pin::new(&mut *source).poll_read(cx, &mut read) {
                 std::task::Poll::Pending => {
                     half_close::give_buffer(std::mem::take(&mut buffer));
-                    if out.capacity() == half_close::RELAY_BUFFER_LEN {
-                        out.resize(half_close::RELAY_BUFFER_LEN, 0);
-                        half_close::give_buffer(std::mem::take(&mut out));
-                    } else if !out.is_empty() || out.capacity() > 0 {
-                        out = Vec::new();
+                    if out.capacity() > 0 {
+                        half_close::give_scratch_buf(std::mem::take(&mut out));
+                    }
+                    if dirty {
+                        match std::pin::Pin::new(&mut *write).poll_flush(cx) {
+                            std::task::Poll::Ready(Ok(())) => dirty = false,
+                            std::task::Poll::Ready(Err(err)) => {
+                                return std::task::Poll::Ready(Err(err));
+                            }
+                            std::task::Poll::Pending => {}
+                        }
                     }
                     std::task::Poll::Pending
                 }
@@ -4285,6 +4357,7 @@ async fn relay_vision_padded(
         .await?;
         if length == 0 {
             half_close::give_buffer(buffer);
+            half_close::give_scratch_buf(out);
             if dirty {
                 write.flush().await?;
             }
@@ -4292,7 +4365,7 @@ async fn relay_vision_padded(
         }
         progress.add(length);
         if out.capacity() == 0 {
-            out = half_close::take_buffer();
+            out = half_close::take_scratch_buf();
         }
         out.clear();
         let res = encoder.encode_into(&buffer[..length], &mut out);
@@ -4305,10 +4378,11 @@ async fn relay_vision_padded(
             crate::log_debug!("proxy/proxy", "Vision padded stream switched to direct");
             if res.raw_tail_start < length {
                 write.write_all(&buffer[res.raw_tail_start..length]).await?;
+                write.flush().await?;
             }
             // Neither allocation is needed after the raw tail. Splice may
             // stay pending for the rest of the connection.
-            out = Vec::new();
+            half_close::give_scratch_buf(std::mem::take(&mut out));
             half_close::give_buffer(std::mem::take(&mut buffer));
             // Both descriptors join the reactor only now, as this flow splices.
             let spliced = match (splice::enabled(), direct.socket, origin.take()) {
@@ -4341,7 +4415,7 @@ async fn relay_vision_padded(
         }
     }
     half_close::give_buffer(buffer);
-    drop(out);
+    half_close::give_scratch_buf(out);
     if dirty {
         write.flush().await?;
     }
@@ -4368,11 +4442,7 @@ async fn relay_vision_tcp(
     let (raw_target, raw_source) =
         splice_targets(&origin, raw_reader.is_some(), direct_write.as_ref());
     let (read, write) = split_stream(stream);
-    let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
-        read
-    } else {
-        Box::new(PrefixedReader::new(pending, read))
-    };
+    let mut read = PrefixedReader::new(pending, read);
     let mut write = CoalescingWriter::new(write, reply);
     let (mut source, mut destination) = origin.into_split();
     let uplink_progress = progress.clone();
@@ -4383,6 +4453,11 @@ async fn relay_vision_tcp(
         };
         let raw_reader = raw_reader.filter(|_| raw);
         if let Some(reader) = &raw_reader {
+            let remaining = read.take_remaining();
+            if !remaining.is_empty() {
+                destination.write_all(&remaining).await?;
+                uplink_progress.add(remaining.len());
+            }
             drain_read_ahead(&mut read, &mut destination, reader).await?;
         }
         if let Some(socket) = raw_reader.and_then(SpliceReader::into_socket) {
@@ -4676,11 +4751,7 @@ async fn relay_sniffed_tcp_level(
 ) -> Result<()> {
     if let Some(direct) = direct {
         let (read, write) = split_stream(stream);
-        let read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
-            read
-        } else {
-            Box::new(PrefixedReader::new(pending, read))
-        };
+        let read = PrefixedReader::new(pending, read);
         let mut write = CoalescingWriter::new(write, reply);
         let mut vision = VisionStreamReader::new(read, flow.id, direct);
         let progress = half_close::Progress::default();
@@ -4707,16 +4778,23 @@ async fn relay_sniffed_tcp_level(
         let (mut source, mut destination) = origin.into_split();
         let uplink_progress = progress.clone();
         let up = async {
-            half_close::copy_with_capacity_progress(
-                &mut vision,
-                &mut destination,
-                RELAY_BUFFER,
-                Some(uplink_progress.clone()),
-            )
-            .await?;
+            if !(vision.switched_direct && raw_reader.is_some()) {
+                half_close::copy_with_capacity_progress(
+                    &mut vision,
+                    &mut destination,
+                    RELAY_BUFFER,
+                    Some(uplink_progress.clone()),
+                )
+                .await?;
+            }
             let switched = vision.switched_direct;
             let mut read = vision.into_inner();
             if switched && let Some(reader) = raw_reader {
+                let remaining = read.take_remaining();
+                if !remaining.is_empty() {
+                    destination.write_all(&remaining).await?;
+                    uplink_progress.add(remaining.len());
+                }
                 drain_read_ahead(&mut read, &mut destination, &reader).await?;
                 if let Some(socket) = reader.into_socket() {
                     relay_raw_uplink(socket, &mut destination, raw_target, &uplink_progress)
@@ -4753,10 +4831,21 @@ async fn relay_sniffed_tcp_level(
             policy.uplink_only_timeout(),
         );
         half_close::until_idle(relay, progress, idle).await
-    } else if splice::enabled() && (&stream as &dyn std::any::Any).is::<TcpStream>() {
-        let mut client: TcpStream = *(Box::new(stream) as Box<dyn std::any::Any>)
-            .downcast::<TcpStream>()
-            .unwrap();
+    } else if splice::enabled()
+        && ((&stream as &dyn std::any::Any).is::<TcpStream>()
+            || (&stream as &dyn std::any::Any)
+                .downcast_ref::<TlsStream>()
+                .is_some_and(TlsStream::can_unwrap_ktls_socket))
+    {
+        let boxed = Box::new(stream) as Box<dyn std::any::Any>;
+        let mut client: TcpStream = match boxed.downcast::<TcpStream>() {
+            Ok(tcp) => *tcp,
+            Err(boxed) => boxed
+                .downcast::<TlsStream>()
+                .unwrap()
+                .into_ktls_socket()
+                .unwrap(),
+        };
         let progress = half_close::Progress::default();
         let (mut origin, leftover_pending) = {
             let (c_read, _) = client.split();
@@ -4832,13 +4921,7 @@ async fn relay_sniffed_tcp_level(
         );
         half_close::until_idle(relay, progress, idle).await
     } else {
-        let downlink_cap = if (&stream as &dyn std::any::Any).is::<grpc::Stream>() {
-            grpc::HUNK_DATA
-        } else if (&stream as &dyn std::any::Any).is::<ws::ServerWs<TcpStream>>() {
-            ws::WRITE_CHUNK
-        } else {
-            RELAY_BUFFER
-        };
+        let downlink_cap = preferred_downlink_cap(&stream);
         let (read, write) = split_stream(stream);
         let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
             read

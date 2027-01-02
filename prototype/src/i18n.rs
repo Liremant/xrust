@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -31,9 +31,7 @@ impl Language {
         match value.trim().to_ascii_lowercase().as_str() {
             "en" => Ok(Self::En),
             "ru" => Ok(Self::Ru),
-            other => bail!(
-                "unsupported language {other:?}: expected \"en\" or \"ru\""
-            ),
+            other => bail!("unsupported language {other:?}: expected \"en\" or \"ru\""),
         }
     }
 
@@ -81,33 +79,46 @@ enum Source {
     Cli = 3,
 }
 
-static ACTIVE_LANGUAGE: AtomicU8 = AtomicU8::new(Language::En as u8);
-static ACTIVE_SOURCE: AtomicU8 = AtomicU8::new(Source::Default as u8);
+const fn pack_state(source: Source, lang: Language) -> u16 {
+    ((source as u16) << 8) | (lang as u16)
+}
+
+const fn unpack_source(packed: u16) -> u8 {
+    (packed >> 8) as u8
+}
+
+const fn unpack_lang(packed: u16) -> u8 {
+    (packed & 0xff) as u8
+}
+
+static ACTIVE_STATE: AtomicU16 = AtomicU16::new(pack_state(Source::Default, Language::En));
 
 /// Sets the active language unconditionally.
 pub fn set_language(lang: Language) {
-    ACTIVE_LANGUAGE.store(lang as u8, Ordering::Release);
-    ACTIVE_SOURCE.store(Source::Default as u8, Ordering::Release);
+    ACTIVE_STATE.store(pack_state(Source::Default, lang), Ordering::Release);
 }
 
 /// Returns the currently active language.
 pub fn current_language() -> Language {
-    Language::from_u8(ACTIVE_LANGUAGE.load(Ordering::Acquire))
+    Language::from_u8(unpack_lang(ACTIVE_STATE.load(Ordering::Acquire)))
 }
 
 fn apply_with_source(lang: Language, source: Source) {
-    let target = source as u8;
+    let target_source = source as u8;
+    let desired = pack_state(source, lang);
+    let mut current = ACTIVE_STATE.load(Ordering::Acquire);
     loop {
-        let current = ACTIVE_SOURCE.load(Ordering::Acquire);
-        if current > target {
+        if unpack_source(current) > target_source {
             return;
         }
-        if ACTIVE_SOURCE
-            .compare_exchange(current, target, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            ACTIVE_LANGUAGE.store(lang as u8, Ordering::Release);
-            return;
+        match ACTIVE_STATE.compare_exchange_weak(
+            current,
+            desired,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
         }
     }
 }

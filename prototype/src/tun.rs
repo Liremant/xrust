@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use ipnet::IpNet;
 use serde::Deserialize;
 use smoltcp::iface::SocketSet;
@@ -22,8 +23,8 @@ use crate::sniff::Sniffing;
 use crate::state::{Meter, Metered, Traffic};
 use crate::udp::{self, ContextInfo, Packet};
 use crate::wireguard::stack::{
-    ChannelDevice, TcpBridge, WgTcpStream, build_interface, build_udp_packet_into, new_tcp_socket,
-    parse_tcp_syn, parse_udp_packet_ref, smol_instant, to_smol_endpoint,
+    ChannelDevice, TCP_RX_SLAB_CAP, TcpBridge, WgTcpStream, build_interface, build_udp_packet_into,
+    new_tcp_socket, parse_tcp_syn, parse_udp_packet_ref, smol_instant, to_smol_endpoint,
 };
 use crate::{CONNECT_TIMEOUT, canonical_address};
 
@@ -320,10 +321,10 @@ impl Drop for TunUdpSession {
     }
 }
 
-struct TunUdpReply {
-    src: SocketAddr,
-    dst: SocketAddr,
-    data: Vec<u8>,
+pub(crate) struct TunUdpReply {
+    pub(crate) src: SocketAddr,
+    pub(crate) dst: SocketAddr,
+    pub(crate) data: Bytes,
 }
 
 /// Distinguishes `smoltcp`-originated TX buffers (which return to `ChannelDevice::tx_free`)
@@ -344,6 +345,7 @@ impl TxPacket {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use bytes::BytesMut;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use tokio::io::Interest;
@@ -537,6 +539,7 @@ mod unix {
         let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<TunUdpReply>(512);
         let mut pending_tx: VecDeque<TxPacket> = VecDeque::with_capacity(128);
         let mut pool = PacketPool::new(max_frame);
+        let mut tcp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
         let mut next_maintenance = Instant::now() + Duration::from_secs(2);
         let counters = traffic.metrics.inbound_counters(&inbound.tag, "tun");
         let mut tcp_dirty = false;
@@ -571,7 +574,7 @@ mod unix {
                 let mut any_progressed = false;
                 let mut idx = 0;
                 while idx < tcp_bridges.len() {
-                    let outcome = tcp_bridges[idx].1.pump(&mut sockets);
+                    let outcome = tcp_bridges[idx].1.pump(&mut sockets, &mut tcp_rx_slab);
                     any_progressed |= outcome.progressed;
                     if outcome.closed {
                         let (tuple, removed) = tcp_bridges.swap_remove(idx);
@@ -648,8 +651,9 @@ mod unix {
             if now >= next_maintenance {
                 next_maintenance = now + Duration::from_secs(2);
                 let idle_limit = inbound.udp_timeout;
-                udp_sessions
-                    .retain(|_, s| now.saturating_duration_since(s.last_active) < idle_limit);
+                udp_sessions.retain(|_, s| {
+                    !s.tx.is_closed() && now.saturating_duration_since(s.last_active) < idle_limit
+                });
                 if udp_lru.len() > udp_sessions.len().saturating_mul(2).saturating_add(64) {
                     udp_lru
                         .retain(|(k, g)| udp_sessions.get(k).is_some_and(|s| s.generation == *g));
@@ -769,8 +773,8 @@ mod unix {
     }
 
     /// Starts the upstream dial for every parked connection whose handshake completed,
-    /// and aborts SYNs that never progressed past `Listen` (e.g. bad checksum).
-    /// Returns `true` if any stale socket was aborted.
+    /// and aborts SYNs that never progressed past `Listen`/`SynReceived` within
+    /// `PENDING_SYN_TIMEOUT`. Returns `true` if any stale socket was aborted.
     #[allow(clippy::too_many_arguments)]
     fn spawn_established(
         pending: &mut HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
@@ -832,8 +836,12 @@ mod unix {
                         }
                     });
                 }
-                State::Listen => {
-                    // The SYN was never accepted by smoltcp: free the slot.
+                State::Closed | State::TimeWait => {
+                    pending.remove(&key);
+                }
+                _ => {
+                    // Abort sockets stuck in Listen/SynReceived past PENDING_SYN_TIMEOUT
+                    // so half-open SYNs cannot pin slots for the 60s socket idle timeout.
                     if pending
                         .get(&key)
                         .is_some_and(|(_, since)| since.elapsed() > PENDING_SYN_TIMEOUT)
@@ -843,7 +851,6 @@ mod unix {
                         aborted = true;
                     }
                 }
-                _ => {}
             }
         }
         aborted
@@ -927,6 +934,11 @@ mod unix {
             let now = Instant::now();
             *udp_gen = udp_gen.wrapping_add(1);
             let generation = *udp_gen;
+            // A session whose relay task ended is a black hole: evict and recreate it
+            // rather than refreshing `last_active` on a closed sender.
+            if udp_sessions.get(&src).is_some_and(|s| s.tx.is_closed()) {
+                udp_sessions.remove(&src);
+            }
             if !udp_sessions.contains_key(&src) && udp_sessions.len() >= inbound.max_udp_sessions {
                 // Evict the oldest active session in O(1) amortized via generation-stamped LRU queue.
                 while let Some((cand_key, cand_gen)) = udp_lru.pop_front() {
@@ -946,12 +958,11 @@ mod unix {
             }
             let session = udp_sessions.entry(src).or_insert_with(|| {
                 let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(64);
-                let (rep_tx, mut rep_rx) = mpsc::channel::<Packet>(64);
                 let inbound = inbound.clone();
                 let backend = backend.clone();
                 let traffic = traffic.clone();
                 let counters = counters.clone();
-                let udp_reply_tx = udp_reply_tx.clone();
+                let replies = udp::Replies::Tun(udp_reply_tx.clone(), src);
                 let task = tokio::spawn(async move {
                     let _active = traffic.metrics.track_connection(&counters);
                     let flow = Flow {
@@ -968,23 +979,7 @@ mod unix {
                         flow,
                         sniffing: &inbound.sniffing,
                     };
-                    let forward_replies = async move {
-                        while let Some(pkt) = rep_rx.recv().await {
-                            if let Host::Ip(reply_ip) = pkt.target.host {
-                                let _ = udp_reply_tx
-                                    .send(TunUdpReply {
-                                        src: SocketAddr::new(reply_ip, pkt.target.port),
-                                        dst: src,
-                                        data: pkt.data,
-                                    })
-                                    .await;
-                            }
-                        }
-                    };
-                    tokio::select! {
-                        _ = udp::relay_packets(pkt_rx, rep_tx, &ctx) => {}
-                        _ = forward_replies => {}
-                    }
+                    let _ = udp::relay_packets(pkt_rx, replies, &ctx).await;
                 });
                 TunUdpSession {
                     tx: pkt_tx,
@@ -1001,7 +996,7 @@ mod unix {
                         host: Host::Ip(dst.ip()),
                         port: dst.port(),
                     },
-                    data: payload.to_vec(),
+                    data: Bytes::copy_from_slice(payload),
                 });
             }
             udp_lru.push_back((src, generation));

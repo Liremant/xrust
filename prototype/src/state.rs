@@ -127,6 +127,7 @@ pub struct UserMap<K, V> {
     by_email: Index<K>,
     by_secret: Index<K>,
     hasher: std::hash::RandomState,
+    generation: u64,
 }
 
 impl<K, V> Default for UserMap<K, V> {
@@ -136,7 +137,15 @@ impl<K, V> Default for UserMap<K, V> {
             by_email: HashMap::new(),
             by_secret: HashMap::new(),
             hasher: std::hash::RandomState::new(),
+            generation: 0,
         }
+    }
+}
+
+impl<K, V> UserMap<K, V> {
+    #[allow(dead_code)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -205,12 +214,14 @@ impl<K: Clone + Eq + std::hash::Hash, V: Account> UserMap<K, V> {
         }
         self.index(&key, &value);
         self.map.insert(key, value);
+        self.generation = self.generation.wrapping_add(1);
         old
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let old = self.map.remove(key)?;
         self.unindex(key, old.email(), old.secret());
+        self.generation = self.generation.wrapping_add(1);
         Some(old)
     }
 
@@ -226,12 +237,14 @@ impl<K: Clone + Eq + std::hash::Hash, V: Account> UserMap<K, V> {
         for (key, email, secret) in dropped {
             self.unindex(&key, &email, secret);
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
         self.by_email.clear();
         self.by_secret.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Changes the account at `key` in place, keeping the index.
@@ -241,6 +254,7 @@ impl<K: Clone + Eq + std::hash::Hash, V: Account> UserMap<K, V> {
         let result = change(&mut value);
         self.index(key, &value);
         self.map.insert(key.clone(), value);
+        self.generation = self.generation.wrapping_add(1);
         Some(result)
     }
 
@@ -329,6 +343,9 @@ pub struct User {
     /// Added at runtime through the API (not from the config file); a reload
     /// must keep such accounts, as Xray does.
     dynamic: bool,
+    /// Originated from the static config file (or replaced one that was
+    /// removed via API), so removing it must suppress resurrection on reload.
+    from_config: bool,
 }
 
 impl User {
@@ -344,18 +361,33 @@ impl User {
             reverse_tag: None,
             signal: Arc::default(),
             dynamic: false,
+            from_config: true,
         })
     }
 
     /// Marks the account as added through the API at runtime.
     pub fn with_dynamic(mut self) -> Self {
         self.dynamic = true;
+        self.from_config = false;
+        self
+    }
+
+    /// Overrides whether the account is tracked as originating from the config
+    /// file (used when re-adding a previously removed config user via API).
+    pub fn with_from_config(mut self, from_config: bool) -> Self {
+        self.from_config = from_config;
         self
     }
 
     /// True for accounts added through the API rather than the config file.
     pub fn is_dynamic(&self) -> bool {
         self.dynamic
+    }
+
+    /// True when removing this user must record a tombstone in
+    /// `State::removed_users` so config reloads do not resurrect it.
+    pub fn is_from_config(&self) -> bool {
+        self.from_config
     }
 
     pub fn with_id(mut self, id: Uuid) -> Self {
@@ -468,6 +500,24 @@ pub struct State {
     pub mutations: tokio::sync::Mutex<()>,
     pub stats: Arc<Traffic>,
     pub started: Instant,
+}
+
+impl State {
+    /// Retains only removed-user tombstones that still exist in `config_keys`
+    /// for `tag`, removing `tag` from the outer map once empty.
+    #[allow(dead_code)]
+    pub(crate) fn prune_removed_users(&self, tag: &str, config_keys: &HashSet<Uuid>) {
+        let mut removed = self
+            .removed_users
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = removed.get_mut(tag) {
+            set.retain(|key| config_keys.contains(key));
+            if set.is_empty() {
+                removed.remove(tag);
+            }
+        }
+    }
 }
 
 /// Default per-connection buffer size in bytes, matching Go Xray-core's
@@ -737,6 +787,28 @@ impl RuntimePolicy {
     }
 }
 
+/// Pads `T` to 128-byte alignment to prevent false sharing across CPU cache
+/// lines and adjacent-line prefetchers.
+#[repr(align(128))]
+#[derive(Default)]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CachePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 const ONLINE_SHARDS: usize = 16;
 
 fn online_shard(email: &str) -> usize {
@@ -750,7 +822,7 @@ const COUNTER_SHARDS: usize = 16;
 /// serialise on one lock. Names are shared `Arc<str>`s; a lookup allocates nothing.
 #[derive(Default)]
 pub struct CounterRegistry {
-    shards: [RwLock<HashMap<Arc<str>, Arc<Counter>>>; COUNTER_SHARDS],
+    shards: [CachePadded<RwLock<HashMap<Arc<str>, Arc<Counter>>>>; COUNTER_SHARDS],
 }
 
 impl CounterRegistry {
@@ -879,7 +951,7 @@ pub struct Traffic {
     pub counters: CounterRegistry,
     /// Addresses with at least one live session, per user email, sharded by email
     /// to avoid cross-user lock contention on connect/disconnect bursts.
-    online: [Mutex<HashMap<Arc<str>, OnlineUser>>; ONLINE_SHARDS],
+    online: [CachePadded<Mutex<HashMap<Arc<str>, OnlineUser>>>; ONLINE_SHARDS],
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
     pub user_limiter: Arc<UserConnLimiter>,
     pub policy: Arc<RuntimePolicy>,
@@ -889,9 +961,99 @@ pub struct Traffic {
 
 struct OnlineUser {
     key: Arc<str>,
-    ips: HashMap<IpAddr, OnlineIp>,
+    ips: OnlineIps,
 }
 
+enum OnlineIps {
+    One(IpAddr, OnlineIp),
+    Many(HashMap<IpAddr, OnlineIp>),
+}
+
+impl OnlineIps {
+    fn add(&mut self, ip: IpAddr, time: i64) {
+        match self {
+            Self::One(existing_ip, entry) if *existing_ip == ip => {
+                entry.sessions += 1;
+                entry.last_seen = time;
+            }
+            Self::One(existing_ip, existing_entry) => {
+                let mut map = HashMap::with_capacity(2);
+                map.insert(*existing_ip, *existing_entry);
+                map.insert(
+                    ip,
+                    OnlineIp {
+                        sessions: 1,
+                        last_seen: time,
+                    },
+                );
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => {
+                let entry = map.entry(ip).or_insert(OnlineIp {
+                    sessions: 0,
+                    last_seen: time,
+                });
+                entry.sessions += 1;
+                entry.last_seen = time;
+            }
+        }
+    }
+
+    /// Decrements the session count for `ip` and returns `true` when no active
+    /// sessions remain for any IP (the caller should remove the `OnlineUser`).
+    fn remove(&mut self, ip: &IpAddr) -> bool {
+        match self {
+            Self::One(existing_ip, entry) => {
+                if existing_ip == ip {
+                    entry.sessions -= 1;
+                    entry.sessions == 0
+                } else {
+                    false
+                }
+            }
+            Self::Many(map) => {
+                if let Some(entry) = map.get_mut(ip) {
+                    entry.sessions -= 1;
+                    if entry.sessions == 0 {
+                        map.remove(ip);
+                        match map.len() {
+                            0 => return true,
+                            1 => {
+                                let (last_ip, last_entry) = map.drain().next().expect("one ip");
+                                *self = Self::One(last_ip, last_entry);
+                                return false;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                map.is_empty()
+            }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_, _) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut visit: impl FnMut(IpAddr, i64)) {
+        match self {
+            Self::One(ip, entry) => visit(*ip, entry.last_seen),
+            Self::Many(map) => {
+                for (&ip, entry) in map {
+                    visit(ip, entry.last_seen);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct OnlineIp {
     sessions: usize,
     /// When the newest session from this address started, as Xray reports it.
@@ -914,33 +1076,29 @@ impl Drop for OnlineGuard {
         let mut online = self.stats.online[self.shard]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(user) = online.get_mut(self.email.as_ref()) else {
-            return;
-        };
-        if let Some(entry) = user.ips.get_mut(&self.ip) {
-            entry.sessions -= 1;
-            if entry.sessions == 0 {
-                user.ips.remove(&self.ip);
-            }
-        }
-        if user.ips.is_empty() {
+        let remove_user = online
+            .get_mut(self.email.as_ref())
+            .is_some_and(|user| user.ips.remove(&self.ip));
+        if remove_user {
             online.remove(self.email.as_ref());
         }
     }
 }
 
 /// Addresses as Xray prints them: IPv6 in brackets.
-fn online_address(ip: &IpAddr) -> String {
+pub(crate) fn online_address(ip: &IpAddr) -> String {
     match ip {
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => format!("[{ip}]"),
     }
 }
 
-fn listed(ips: &HashMap<IpAddr, OnlineIp>) -> HashMap<String, i64> {
-    ips.iter()
-        .map(|(ip, entry)| (online_address(ip), entry.last_seen))
-        .collect()
+fn listed(ips: &OnlineIps) -> HashMap<String, i64> {
+    let mut out = HashMap::with_capacity(ips.len());
+    ips.for_each(|ip, last_seen| {
+        out.insert(online_address(&ip), last_seen);
+    });
+    out
 }
 
 const LIMITER_SHARDS: usize = 16;
@@ -948,8 +1106,8 @@ const LIMITER_SHARDS: usize = 16;
 /// Per-user active connection limiter with RAII release guards.
 #[derive(Default)]
 pub struct UserConnLimiter {
-    max_per_user: AtomicUsize,
-    counts: [RwLock<HashMap<Arc<str>, Arc<AtomicUsize>>>; LIMITER_SHARDS],
+    max_per_user: CachePadded<AtomicUsize>,
+    counts: [CachePadded<RwLock<HashMap<Arc<str>, Arc<AtomicUsize>>>>; LIMITER_SHARDS],
 }
 
 /// RAII guard that decrements a user's active connection count on drop.
@@ -974,7 +1132,7 @@ impl UserConnLimiter {
     #[cfg(test)]
     pub fn new(max_per_user: usize) -> Self {
         Self {
-            max_per_user: AtomicUsize::new(max_per_user),
+            max_per_user: CachePadded(AtomicUsize::new(max_per_user)),
             counts: Default::default(),
         }
     }
@@ -1142,28 +1300,21 @@ impl Traffic {
         let shard = online_shard(email);
         let mut online = self.online[shard].lock().unwrap_or_else(|e| e.into_inner());
         let email_key = if let Some(user) = online.get_mut(email) {
-            let entry = user.ips.entry(ip).or_insert(OnlineIp {
-                sessions: 0,
-                last_seen: time,
-            });
-            entry.sessions += 1;
-            entry.last_seen = time;
+            user.ips.add(ip, time);
             user.key.clone()
         } else {
             let key: Arc<str> = Arc::from(email);
-            let mut ips = HashMap::new();
-            ips.insert(
-                ip,
-                OnlineIp {
-                    sessions: 1,
-                    last_seen: time,
-                },
-            );
             online.insert(
                 key.clone(),
                 OnlineUser {
                     key: key.clone(),
-                    ips,
+                    ips: OnlineIps::One(
+                        ip,
+                        OnlineIp {
+                            sessions: 1,
+                            last_seen: time,
+                        },
+                    ),
                 },
             );
             key
@@ -1205,6 +1356,31 @@ impl Traffic {
             .unwrap_or_else(|e| e.into_inner())
             .get(email)
             .map(|user| listed(&user.ips))
+    }
+
+    /// Number of distinct active IP addresses for `email`, or `None` when offline.
+    /// Performs zero heap allocations.
+    pub fn online_ip_count(&self, email: &str) -> Option<usize> {
+        self.online[online_shard(email)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(email)
+            .map(|user| user.ips.len())
+    }
+
+    /// Visits every active `(email, ip, last_seen)` entry across all online shards,
+    /// holding only one shard lock at a time. Keep `f` fast to avoid delaying
+    /// connect/disconnect bursts on that shard.
+    pub fn for_each_online<F>(&self, mut f: F)
+    where
+        F: FnMut(&Arc<str>, IpAddr, i64),
+    {
+        for shard in &self.online {
+            let online = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (email, user) in online.iter() {
+                user.ips.for_each(|ip, last_seen| f(email, ip, last_seen));
+            }
+        }
     }
 
     pub fn online_users(&self) -> Vec<String> {
@@ -1583,7 +1759,8 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
             this.read_sleeping = false;
         }
 
-        let (result, read_bytes) = if let Some(limit) = this.meter.shape_chunk_limit(false)
+        let bucket = this.meter.bucket();
+        let (result, read_bytes) = if let Some(limit) = bucket.and_then(|b| b.max_chunk(false))
             && buffer.remaining() > limit
         {
             let mut sub = buffer.take(limit);
@@ -1618,10 +1795,12 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
 
         if read_bytes > 0 {
             this.meter.add(read_bytes, false);
-            let wait = this.meter.reserve_shape(read_bytes, false);
-            if !wait.is_zero() {
-                arm_sleep(&mut this.read_sleep, wait);
-                this.read_sleeping = true;
+            if let Some(bucket) = bucket {
+                let wait = bucket.reserve(read_bytes, false);
+                if !wait.is_zero() {
+                    arm_sleep(&mut this.read_sleep, wait);
+                    this.read_sleeping = true;
+                }
             }
         }
         result
@@ -1650,7 +1829,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
             this.write_sleeping = false;
         }
 
-        let to_write = match this.meter.shape_chunk_limit(true) {
+        let bucket = this.meter.bucket();
+        let to_write = match bucket.and_then(|b| b.max_chunk(true)) {
             Some(limit) if bytes.len() > limit => &bytes[..limit],
             _ => bytes,
         };
@@ -1659,10 +1839,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
             && size > 0
         {
             this.meter.add(size, true);
-            let wait = this.meter.reserve_shape(size, true);
-            if !wait.is_zero() {
-                arm_sleep(&mut this.write_sleep, wait);
-                this.write_sleeping = true;
+            if let Some(bucket) = bucket {
+                let wait = bucket.reserve(size, true);
+                if !wait.is_zero() {
+                    arm_sleep(&mut this.write_sleep, wait);
+                    this.write_sleeping = true;
+                }
             }
         }
         result
@@ -2299,5 +2481,192 @@ mod tests {
             "shaped read must respect chunk limit: {n}"
         );
         assert!(buf.filled().iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn user_map_generation_increments_on_mutations() {
+        let mut map: UserMap<u32, User> = UserMap::default();
+        assert_eq!(map.generation(), 0);
+
+        map.insert(1, named("a@test"));
+        assert_eq!(map.generation(), 1);
+        map.insert(2, named("b@test"));
+        assert_eq!(map.generation(), 2);
+
+        // Missing key remove/update is a no-op and does not advance generation.
+        assert!(map.remove(&99).is_none());
+        assert_eq!(map.generation(), 2);
+        assert!(map.update(&99, |_| ()).is_none());
+        assert_eq!(map.generation(), 2);
+
+        map.update(&1, |u| u.email = "a2@test".into());
+        assert_eq!(map.generation(), 3);
+
+        map.retain(|k, _| *k == 1);
+        assert_eq!(map.generation(), 4);
+
+        assert!(map.remove(&1).is_some());
+        assert_eq!(map.generation(), 5);
+
+        map.clear();
+        assert_eq!(map.generation(), 6);
+
+        let from_iter: UserMap<u32, User> = UserMap::from_iter([(1, named("x@test"))]);
+        assert_eq!(from_iter.generation(), 0);
+    }
+
+    #[test]
+    fn cache_padded_enforces_128_byte_alignment() {
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicUsize>>(), 128);
+        assert_eq!(std::mem::size_of::<CachePadded<AtomicUsize>>(), 128);
+        let limiter = UserConnLimiter::default();
+        let max_addr = std::ptr::addr_of!(limiter.max_per_user) as usize;
+        let shard0_addr = std::ptr::addr_of!(limiter.counts[0]) as usize;
+        assert!(
+            max_addr.abs_diff(shard0_addr) >= 128,
+            "max_per_user and counts[0] must not share a 128-byte cache line"
+        );
+    }
+
+    #[test]
+    fn online_ips_transitions_between_one_and_many_and_counts_and_iterates() {
+        let stats = Arc::new(Traffic::default());
+        assert_eq!(stats.online_ip_count("u@test"), None);
+
+        // 0 -> 1 IP: stored inline as OnlineIps::One without HashMap allocation.
+        let s1a = session(&stats, "u@test", "198.51.100.1");
+        assert_eq!(stats.online_ip_count("u@test"), Some(1));
+        {
+            let shard = stats.online[online_shard("u@test")].lock().unwrap();
+            assert!(matches!(
+                shard.get("u@test").unwrap().ips,
+                OnlineIps::One(_, _)
+            ));
+        }
+
+        // Second session from same IP stays in OnlineIps::One.
+        let s1b = session(&stats, "u@test", "::ffff:198.51.100.1");
+        assert_eq!(stats.online_ip_count("u@test"), Some(1));
+        {
+            let shard = stats.online[online_shard("u@test")].lock().unwrap();
+            assert!(matches!(
+                shard.get("u@test").unwrap().ips,
+                OnlineIps::One(_, _)
+            ));
+        }
+
+        // Second distinct IP promotes OnlineIps::One -> OnlineIps::Many.
+        let s2 = session(&stats, "u@test", "2001:db8::2");
+        assert_eq!(stats.online_ip_count("u@test"), Some(2));
+        {
+            let shard = stats.online[online_shard("u@test")].lock().unwrap();
+            assert!(matches!(
+                shard.get("u@test").unwrap().ips,
+                OnlineIps::Many(_)
+            ));
+        }
+
+        // Third distinct IP stays in OnlineIps::Many.
+        let s3 = session(&stats, "u@test", "203.0.113.3");
+        let other = session(&stats, "other@test", "198.51.100.9");
+        assert_eq!(stats.online_ip_count("u@test"), Some(3));
+        assert_eq!(stats.online_ip_count("other@test"), Some(1));
+
+        // for_each_online visits every active (email, ip, last_seen).
+        let mut seen: Vec<(String, String)> = Vec::new();
+        stats.for_each_online(|email, addr, _last_seen| {
+            seen.push((email.as_ref().to_owned(), online_address(&addr)));
+        });
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                ("other@test".to_owned(), "198.51.100.9".to_owned()),
+                ("u@test".to_owned(), "198.51.100.1".to_owned()),
+                ("u@test".to_owned(), "203.0.113.3".to_owned()),
+                ("u@test".to_owned(), "[2001:db8::2]".to_owned()),
+            ]
+        );
+
+        // Dropping s3 leaves 2 IPs (still Many); dropping s1a leaves ip1 refcount=1 (still Many).
+        drop(s3);
+        drop(s1a);
+        assert_eq!(stats.online_ip_count("u@test"), Some(2));
+
+        // Dropping s1b removes ip1 and demotes Many -> One with remaining ip2.
+        drop(s1b);
+        assert_eq!(stats.online_ip_count("u@test"), Some(1));
+        {
+            let shard = stats.online[online_shard("u@test")].lock().unwrap();
+            assert!(matches!(
+                shard.get("u@test").unwrap().ips,
+                OnlineIps::One(addr, _) if addr == ip("2001:db8::2")
+            ));
+        }
+
+        // Dropping last session removes the OnlineUser entry cleanly.
+        drop(s2);
+        drop(other);
+        assert_eq!(stats.online_ip_count("u@test"), None);
+        assert_eq!(stats.online_ip_count("other@test"), None);
+        let mut empty = 0;
+        stats.for_each_online(|_, _, _| empty += 1);
+        assert_eq!(empty, 0);
+    }
+
+    #[test]
+    fn user_from_config_defaults_and_prune_removed_users() {
+        let cfg = User::new("cfg@test".into(), "").unwrap();
+        assert!(!cfg.is_dynamic());
+        assert!(cfg.is_from_config());
+
+        let dyn_user = User::new("dyn@test".into(), "").unwrap().with_dynamic();
+        assert!(dyn_user.is_dynamic());
+        assert!(!dyn_user.is_from_config());
+
+        let restored = User::new("restored@test".into(), "")
+            .unwrap()
+            .with_dynamic()
+            .with_from_config(true);
+        assert!(restored.is_dynamic());
+        assert!(restored.is_from_config());
+
+        let state = State {
+            inbounds: RwLock::new(HashMap::new()),
+            ss2022: RwLock::new(HashMap::new()),
+            shadowsocks: RwLock::new(HashMap::new()),
+            hysteria: RwLock::new(HashMap::new()),
+            configured_inbounds: RwLock::new(HashMap::new()),
+            dynamic_inbounds: RwLock::new(HashMap::new()),
+            removed_inbounds: RwLock::new(HashSet::new()),
+            removed_users: RwLock::new(HashMap::new()),
+            mutations: tokio::sync::Mutex::new(()),
+            stats: Arc::new(Traffic::default()),
+            started: Instant::now(),
+        };
+        let keep_key = user_key(Uuid::new_v4());
+        let stale_key = user_key(Uuid::new_v4());
+        let other_key = user_key(Uuid::new_v4());
+        {
+            let mut removed = state.removed_users.write().unwrap();
+            removed.insert("in-a".into(), HashSet::from([keep_key, stale_key]));
+            removed.insert("in-b".into(), HashSet::from([other_key]));
+        }
+
+        // Pruning in-a retains only keys still in config.
+        state.prune_removed_users("in-a", &HashSet::from([keep_key]));
+        {
+            let removed = state.removed_users.read().unwrap();
+            assert_eq!(removed.get("in-a"), Some(&HashSet::from([keep_key])));
+            assert_eq!(removed.get("in-b"), Some(&HashSet::from([other_key])));
+        }
+
+        // Pruning in-a with empty config removes the outer map entry completely.
+        state.prune_removed_users("in-a", &HashSet::new());
+        {
+            let removed = state.removed_users.read().unwrap();
+            assert!(!removed.contains_key("in-a"));
+            assert!(removed.contains_key("in-b"));
+        }
     }
 }

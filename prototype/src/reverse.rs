@@ -25,6 +25,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message as _;
 use serde::Deserialize;
 use tokio::io::{
@@ -66,6 +67,8 @@ const UDP: u8 = 2;
 const CONTROL_SESSION_ID: u16 = 1;
 const MAX_SESSIONS: usize = 256;
 const MAX_CHUNK: usize = 8192;
+const READ_SLAB_CAPACITY: usize = 64 * 1024;
+const WRITE_SLAB_CAPACITY: usize = 32 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for one bridge -> portal dial (shutdown is also honoured while dialing).
 const BRIDGE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -140,11 +143,78 @@ struct RevFrame {
     options: u8,
     network: Option<u8>,
     target: Option<Target>,
-    payload: Option<Vec<u8>>,
+    payload: Option<Bytes>,
+}
+
+async fn read_exact_bytes_mut(
+    reader: &mut (impl AsyncRead + Unpin),
+    dst: &mut BytesMut,
+    len: usize,
+) -> std::io::Result<()> {
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = std::future::poll_fn(|cx| {
+            let spare = dst.spare_capacity_mut();
+            let to_read = remaining.min(spare.len());
+            let mut rb = ReadBuf::uninit(&mut spare[..to_read]);
+            match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+            }
+        })
+        .await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "early eof reading reverse Mux frame payload",
+            ));
+        }
+        // SAFETY: `poll_read` initialized `n` bytes at the start of `dst.spare_capacity_mut()`.
+        unsafe {
+            dst.advance_mut(n);
+        }
+        remaining -= n;
+    }
+    Ok(())
+}
+
+async fn read_some_bytes_mut(
+    reader: &mut (impl AsyncRead + Unpin),
+    dst: &mut BytesMut,
+    max_len: usize,
+) -> std::io::Result<usize> {
+    let n = std::future::poll_fn(|cx| {
+        let spare = dst.spare_capacity_mut();
+        let to_read = max_len.min(spare.len());
+        let mut rb = ReadBuf::uninit(&mut spare[..to_read]);
+        match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+        }
+    })
+    .await?;
+    if n > 0 {
+        // SAFETY: `poll_read` initialized `n` bytes at the start of `dst.spare_capacity_mut()`.
+        unsafe {
+            dst.advance_mut(n);
+        }
+    }
+    Ok(n)
 }
 
 impl RevFrame {
+    #[cfg(test)]
     async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<Self>> {
+        let mut slab = BytesMut::new();
+        Self::read_with_slab(reader, &mut slab).await
+    }
+
+    async fn read_with_slab(
+        reader: &mut (impl AsyncRead + Unpin),
+        slab: &mut BytesMut,
+    ) -> Result<Option<Self>> {
         let mut len_buf = [0u8; 2];
         match reader.read_exact(&mut len_buf).await {
             Ok(_) => {}
@@ -178,9 +248,16 @@ impl RevFrame {
 
         let payload = if options & DATA != 0 {
             let payload_len = usize::from(reader.read_u16().await?);
-            let mut bytes = vec![0u8; payload_len];
-            reader.read_exact(&mut bytes).await?;
-            Some(bytes)
+            if payload_len == 0 {
+                Some(Bytes::new())
+            } else {
+                slab.clear();
+                if slab.capacity() < payload_len {
+                    slab.reserve(payload_len.max(READ_SLAB_CAPACITY));
+                }
+                read_exact_bytes_mut(reader, slab, payload_len).await?;
+                Some(slab.split_to(payload_len).freeze())
+            }
         } else {
             None
         };
@@ -245,6 +322,126 @@ impl RevFrame {
     }
 }
 
+enum OutboundFrame {
+    /// Pre-encoded frame stored in a reusable slab (`Bytes`).
+    Bytes(Bytes),
+    /// Inline 6-byte frame (e.g. `END`) — zero heap allocation.
+    Inline([u8; 6]),
+    /// UDP response frame encoded directly into the writer batch without an
+    /// intermediate `Vec<u8>` allocation per datagram.
+    UdpResponse { id: u16, packet: Packet },
+}
+
+impl OutboundFrame {
+    fn end(id: u16, error: bool) -> Self {
+        let [id_hi, id_lo] = id.to_be_bytes();
+        Self::Inline([0, 4, id_hi, id_lo, END, if error { ERROR } else { 0 }])
+    }
+
+    fn as_encoded(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes.as_ref()),
+            Self::Inline(arr) => Some(arr.as_slice()),
+            Self::UdpResponse { .. } => None,
+        }
+    }
+
+    fn append_to(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Bytes(bytes) => out.extend_from_slice(&bytes),
+            Self::Inline(arr) => out.extend_from_slice(&arr),
+            Self::UdpResponse { id, packet } => {
+                put_response(out, id, Some(&packet.target), Some(&packet.data), false);
+            }
+        }
+    }
+}
+
+async fn write_outbound_frames<W>(
+    writer: &mut W,
+    first: OutboundFrame,
+    queue: &mut mpsc::Receiver<OutboundFrame>,
+    batch: &mut Vec<u8>,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    crate::mux::write_queued(
+        writer,
+        first,
+        queue,
+        batch,
+        OutboundFrame::as_encoded,
+        OutboundFrame::append_to,
+    )
+    .await
+}
+
+fn put_target_bytes_mut(dst: &mut BytesMut, target: &Target) {
+    dst.put_u16(target.port);
+    match &target.host {
+        Host::Ip(IpAddr::V4(ip)) => {
+            dst.put_u8(1);
+            dst.put_slice(&ip.octets());
+        }
+        Host::Name(name) => {
+            dst.put_u8(2);
+            dst.put_u8(name.len() as u8);
+            dst.put_slice(name.as_bytes());
+        }
+        Host::Ip(IpAddr::V6(ip)) => {
+            dst.put_u8(3);
+            dst.put_slice(&ip.octets());
+        }
+    }
+}
+
+fn encode_keep_tcp_into_slab(slab: &mut BytesMut, id: u16, payload: &[u8]) -> OutboundFrame {
+    let total = 8 + payload.len();
+    slab.clear();
+    if slab.capacity() < total {
+        slab.reserve(total.max(WRITE_SLAB_CAPACITY));
+    }
+    slab.put_u16(4);
+    slab.put_u16(id);
+    slab.put_u8(KEEP);
+    slab.put_u8(DATA);
+    slab.put_u16(payload.len() as u16);
+    slab.put_slice(payload);
+    OutboundFrame::Bytes(slab.split_to(total).freeze())
+}
+
+fn encode_udp_into_slab(
+    slab: &mut BytesMut,
+    id: u16,
+    status: u8,
+    target: Option<&Target>,
+    payload: &[u8],
+) -> OutboundFrame {
+    let est =
+        32 + target.map_or(0, |t| match &t.host {
+            Host::Name(n) => n.len(),
+            _ => 18,
+        }) + payload.len();
+    slab.clear();
+    if slab.capacity() < est {
+        slab.reserve(est.max(WRITE_SLAB_CAPACITY));
+    }
+    slab.put_u16(0);
+    slab.put_u16(id);
+    slab.put_u8(status);
+    slab.put_u8(DATA);
+    if let Some(target) = target {
+        slab.put_u8(UDP);
+        put_target_bytes_mut(slab, target);
+    }
+    let meta_len = (slab.len() - 2) as u16;
+    slab[..2].copy_from_slice(&meta_len.to_be_bytes());
+    slab.put_u16(payload.len() as u16);
+    slab.put_slice(payload);
+    OutboundFrame::Bytes(slab.split().freeze())
+}
+
 fn encode_new_tcp(id: u16, target: &Target, payload: Option<&[u8]>) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32 + payload.map_or(0, <[u8]>::len));
     frame.extend_from_slice(&[0, 0]);
@@ -279,17 +476,6 @@ fn encode_new_udp(id: u16, target: &Target, payload: Option<&[u8]>) -> Vec<u8> {
     frame
 }
 
-fn encode_keep_tcp(id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(8 + payload.len());
-    frame.extend_from_slice(&4u16.to_be_bytes());
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.push(KEEP);
-    frame.push(DATA);
-    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
-}
-
 fn encode_keep_udp(id: u16, target: Option<&Target>, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32 + payload.len());
     frame.extend_from_slice(&[0, 0]);
@@ -307,15 +493,34 @@ fn encode_keep_udp(id: u16, target: Option<&Target>, payload: &[u8]) -> Vec<u8> 
     frame
 }
 
-fn encode_end(id: u16, error: bool) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(6);
-    frame.extend_from_slice(&4u16.to_be_bytes());
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.push(END);
-    frame.push(if error { ERROR } else { 0 });
-    frame
+fn put_response(
+    out: &mut Vec<u8>,
+    id: u16,
+    target: Option<&Target>,
+    payload: Option<&[u8]>,
+    failed: bool,
+) {
+    let start = out.len();
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&id.to_be_bytes());
+    if payload.is_some() {
+        out.extend_from_slice(&[KEEP, DATA]);
+    } else {
+        out.extend_from_slice(&[END, if failed { ERROR } else { 0 }]);
+    }
+    if let Some(target) = target {
+        out.push(UDP);
+        put_target(out, target);
+    }
+    let meta_len = (out.len() - start - 2) as u16;
+    out[start..start + 2].copy_from_slice(&meta_len.to_be_bytes());
+    if let Some(data) = payload {
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+    }
 }
 
+#[cfg(test)]
 fn encode_response(
     id: u16,
     target: Option<&Target>,
@@ -323,23 +528,7 @@ fn encode_response(
     failed: bool,
 ) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32 + payload.map_or(0, <[u8]>::len));
-    frame.extend_from_slice(&[0, 0]);
-    frame.extend_from_slice(&id.to_be_bytes());
-    if payload.is_some() {
-        frame.extend_from_slice(&[KEEP, DATA]);
-    } else {
-        frame.extend_from_slice(&[END, if failed { ERROR } else { 0 }]);
-    }
-    if let Some(target) = target {
-        frame.push(UDP);
-        put_target(&mut frame, target);
-    }
-    let meta_len = (frame.len() - 2) as u16;
-    frame[..2].copy_from_slice(&meta_len.to_be_bytes());
-    if let Some(data) = payload {
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        frame.extend_from_slice(data);
-    }
+    put_response(&mut frame, id, target, payload, failed);
     frame
 }
 
@@ -513,7 +702,7 @@ impl StaticMuxPicker {
 }
 
 enum PortalSession {
-    Tcp(mpsc::Sender<Vec<u8>>),
+    Tcp(mpsc::Sender<Bytes>),
     Udp {
         tx: mpsc::Sender<Packet>,
         default_target: Target,
@@ -521,7 +710,7 @@ enum PortalSession {
 }
 
 struct PortalWorker {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<OutboundFrame>,
     sessions: Arc<StdMutex<HashMap<u16, PortalSession>>>,
     next_id: AtomicU16,
     active: Arc<AtomicUsize>,
@@ -537,7 +726,7 @@ impl PortalWorker {
     {
         let (reader, mut writer) = tokio::io::split(stream);
         let mut reader = BufReader::with_capacity(64 * 1024, reader);
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+        let (tx, mut rx) = mpsc::channel::<OutboundFrame>(64);
         let sessions = Arc::new(StdMutex::new(HashMap::<u16, PortalSession>::new()));
         let active = Arc::new(AtomicUsize::new(0));
         let total = Arc::new(AtomicUsize::new(0));
@@ -562,24 +751,25 @@ impl PortalWorker {
             let closed = closed.clone();
             tokio::spawn(async move {
                 enum CachedPortalSession {
-                    Tcp(mpsc::WeakSender<Vec<u8>>),
+                    Tcp(mpsc::WeakSender<Bytes>),
                     Udp {
                         tx: mpsc::WeakSender<Packet>,
                         default_target: Target,
                     },
                 }
                 enum Dispatch {
-                    Tcp(mpsc::Sender<Vec<u8>>),
+                    Tcp(mpsc::Sender<Bytes>),
                     Udp(mpsc::Sender<Packet>, Target),
                 }
                 // Cache the most recent session as a WeakSender so consecutive frames
                 // on the same stream avoid locking `sessions` while still letting
                 // `PortalWorker::close()` / `remove_session()` close the receiver
-                // immediately even when this task is parked in `RevFrame::read`.
+                // immediately even when this task is parked in `RevFrame::read_with_slab`.
                 let mut last_session: Option<(u16, CachedPortalSession)> = None;
+                let mut read_slab = BytesMut::new();
 
                 loop {
-                    let frame = match RevFrame::read(&mut reader).await {
+                    let frame = match RevFrame::read_with_slab(&mut reader, &mut read_slab).await {
                         Ok(Some(f)) => f,
                         Ok(None) | Err(_) => break,
                     };
@@ -684,7 +874,8 @@ impl PortalWorker {
             let closed = closed.clone();
             tokio::spawn(async move {
                 let mut batch = Vec::new();
-                let idle = tokio::time::sleep(DRAIN_INACTIVITY);
+                let mut last_activity = Instant::now();
+                let idle = tokio::time::sleep_until(last_activity + DRAIN_INACTIVITY);
                 tokio::pin!(idle);
                 loop {
                     tokio::select! {
@@ -692,16 +883,20 @@ impl PortalWorker {
                             let Some(frame) = frame else {
                                 break;
                             };
-                            if crate::mux::write_frames(&mut writer, frame, &mut rx, &mut batch)
+                            if write_outbound_frames(&mut writer, frame, &mut rx, &mut batch)
                                 .await
                                 .is_err()
                             {
                                 break;
                             }
-                            idle.as_mut().reset(Instant::now() + DRAIN_INACTIVITY);
+                            last_activity = Instant::now();
                         }
                         _ = &mut idle => {
-                            break;
+                            if last_activity.elapsed() < DRAIN_INACTIVITY {
+                                idle.as_mut().reset(last_activity + DRAIN_INACTIVITY);
+                            } else {
+                                break;
+                            }
                         }
                     }
                 }
@@ -756,9 +951,17 @@ impl PortalWorker {
                         let encoded = ctl.encode_to_vec();
                         let frame = if first_frame {
                             first_frame = false;
-                            encode_new_udp(CONTROL_SESSION_ID, &control_target, Some(&encoded))
+                            OutboundFrame::Bytes(Bytes::from(encode_new_udp(
+                                CONTROL_SESSION_ID,
+                                &control_target,
+                                Some(&encoded),
+                            )))
                         } else {
-                            encode_keep_udp(CONTROL_SESSION_ID, None, &encoded)
+                            OutboundFrame::Bytes(Bytes::from(encode_keep_udp(
+                                CONTROL_SESSION_ID,
+                                None,
+                                &encoded,
+                            )))
                         };
                         if tx.send(frame).await.is_err() {
                             break;
@@ -766,7 +969,7 @@ impl PortalWorker {
                     }
 
                     if should_drain {
-                        let _ = tx.send(encode_end(CONTROL_SESSION_ID, false)).await;
+                        let _ = tx.send(OutboundFrame::end(CONTROL_SESSION_ID, false)).await;
                         break;
                     }
                 }
@@ -829,12 +1032,12 @@ impl PortalWorker {
     }
 
     async fn open_tcp(self: &Arc<Self>, target: &Target) -> Result<Box<dyn Tunnel>> {
-        let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (rx_tx, rx_rx) = mpsc::channel::<Bytes>(32);
         let id = self
             .allocate_session(PortalSession::Tcp(rx_tx))
             .context("reverse portal worker full or closed")?;
 
-        let new_frame = encode_new_tcp(id, target, None);
+        let new_frame = OutboundFrame::Bytes(Bytes::from(encode_new_tcp(id, target, None)));
         if self.tx.send(new_frame).await.is_err() {
             self.remove_session(id);
             bail!("reverse portal worker closed while sending NEW");
@@ -844,8 +1047,8 @@ impl PortalWorker {
             worker: self.clone(),
             id,
             rx: rx_rx,
-            read_buf: Vec::new(),
-            read_pos: 0,
+            read_buf: Bytes::new(),
+            write_slab: BytesMut::new(),
             reserve_fut: None,
             write_closed: false,
         }))
@@ -867,6 +1070,7 @@ impl PortalWorker {
             worker: self.clone(),
             id,
             first: true,
+            write_slab: BytesMut::new(),
         };
         let receiver = ReverseUdpReceiver { rx: rx_rx };
         Ok((sender, receiver))
@@ -875,7 +1079,7 @@ impl PortalWorker {
 
 type ReserveFuture = Pin<
     Box<
-        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<Vec<u8>>, SendError<()>>>
+        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<OutboundFrame>, SendError<()>>>
             + Send
             + 'static,
     >,
@@ -884,9 +1088,9 @@ type ReserveFuture = Pin<
 struct ReverseTcpStream {
     worker: Arc<PortalWorker>,
     id: u16,
-    rx: mpsc::Receiver<Vec<u8>>,
-    read_buf: Vec<u8>,
-    read_pos: usize,
+    rx: mpsc::Receiver<Bytes>,
+    read_buf: Bytes,
+    write_slab: BytesMut,
     reserve_fut: Option<ReserveFuture>,
     write_closed: bool,
 }
@@ -895,7 +1099,7 @@ impl ReverseTcpStream {
     fn poll_send_with(
         &mut self,
         cx: &mut TaskContext<'_>,
-        make_frame: impl FnOnce() -> Vec<u8>,
+        make_frame: impl FnOnce(&mut BytesMut) -> OutboundFrame,
     ) -> Poll<std::io::Result<()>> {
         if self.worker.is_closed() {
             self.reserve_fut = None;
@@ -909,7 +1113,7 @@ impl ReverseTcpStream {
             return match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(permit)) => {
                     self.reserve_fut = None;
-                    let _ = permit.send(make_frame());
+                    let _ = permit.send(make_frame(&mut self.write_slab));
                     Poll::Ready(Ok(()))
                 }
                 Poll::Ready(Err(_)) => {
@@ -925,7 +1129,7 @@ impl ReverseTcpStream {
 
         match self.worker.tx.try_reserve() {
             Ok(permit) => {
-                permit.send(make_frame());
+                permit.send(make_frame(&mut self.write_slab));
                 Poll::Ready(Ok(()))
             }
             Err(TrySendError::Closed(())) => Poll::Ready(Err(std::io::Error::new(
@@ -936,7 +1140,7 @@ impl ReverseTcpStream {
                 let mut fut: ReserveFuture = Box::pin(self.worker.tx.clone().reserve_owned());
                 match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(permit)) => {
-                        let _ = permit.send(make_frame());
+                        let _ = permit.send(make_frame(&mut self.write_slab));
                         Poll::Ready(Ok(()))
                     }
                     Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::Error::new(
@@ -964,15 +1168,9 @@ impl AsyncRead for ReverseTcpStream {
         }
         let this = self.get_mut();
         loop {
-            if this.read_pos < this.read_buf.len() {
-                let avail = &this.read_buf[this.read_pos..];
-                let n = avail.len().min(buf.remaining());
-                buf.put_slice(&avail[..n]);
-                this.read_pos += n;
-                if this.read_pos >= this.read_buf.len() {
-                    this.read_buf = Vec::new();
-                    this.read_pos = 0;
-                }
+            if !this.read_buf.is_empty() {
+                let n = this.read_buf.len().min(buf.remaining());
+                buf.put_slice(&this.read_buf.split_to(n));
                 return Poll::Ready(Ok(()));
             }
             match this.rx.poll_recv(cx) {
@@ -983,8 +1181,7 @@ impl AsyncRead for ReverseTcpStream {
                     let n = chunk.len().min(buf.remaining());
                     buf.put_slice(&chunk[..n]);
                     if n < chunk.len() {
-                        this.read_buf = chunk;
-                        this.read_pos = n;
+                        this.read_buf = chunk.slice(n..);
                     }
                     return Poll::Ready(Ok(()));
                 }
@@ -1013,7 +1210,9 @@ impl AsyncWrite for ReverseTcpStream {
         }
         let n = buf.len().min(MAX_CHUNK);
         let id = this.id;
-        match this.poll_send_with(cx, || encode_keep_tcp(id, &buf[..n])) {
+        match this.poll_send_with(cx, |write_slab| {
+            encode_keep_tcp_into_slab(write_slab, id, &buf[..n])
+        }) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(n)),
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Pending => Poll::Pending,
@@ -1030,13 +1229,15 @@ impl AsyncWrite for ReverseTcpStream {
             return Poll::Ready(Ok(()));
         }
         let id = this.id;
-        match this.poll_send_with(cx, || encode_end(id, false)) {
+        match this.poll_send_with(cx, |_| OutboundFrame::end(id, false)) {
             Poll::Ready(Ok(())) => {
                 this.write_closed = true;
+                this.write_slab = BytesMut::new();
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(_)) => {
                 this.write_closed = true;
+                this.write_slab = BytesMut::new();
                 Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
@@ -1050,7 +1251,7 @@ impl Drop for ReverseTcpStream {
         if !self.write_closed
             && !self.worker.is_closed()
             && let Err(TrySendError::Full(frame)) =
-                self.worker.tx.try_send(encode_end(self.id, false))
+                self.worker.tx.try_send(OutboundFrame::end(self.id, false))
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let tx = self.worker.tx.clone();
@@ -1065,17 +1266,20 @@ pub struct ReverseUdpSender {
     worker: Arc<PortalWorker>,
     id: u16,
     first: bool,
+    write_slab: BytesMut,
 }
 
 impl ReverseUdpSender {
     pub async fn send(&mut self, target: &Target, payload: &[u8]) -> Result<()> {
         ensure!(payload.len() <= 65_507, "oversized UDP packet");
-        let frame = if self.first {
+        let status = if self.first {
             self.first = false;
-            encode_new_udp(self.id, target, Some(payload))
+            NEW
         } else {
-            encode_keep_udp(self.id, Some(target), payload)
+            KEEP
         };
+        let frame =
+            encode_udp_into_slab(&mut self.write_slab, self.id, status, Some(target), payload);
         self.worker
             .tx
             .send(frame)
@@ -1088,7 +1292,7 @@ impl Drop for ReverseUdpSender {
     fn drop(&mut self) {
         self.worker.remove_session(self.id);
         if !self.first {
-            let _ = self.worker.tx.try_send(encode_end(self.id, false));
+            let _ = self.worker.tx.try_send(OutboundFrame::end(self.id, false));
         }
     }
 }
@@ -1353,7 +1557,7 @@ impl BridgeInput {
     async fn send(
         &mut self,
         target: Option<Target>,
-        data: Vec<u8>,
+        data: Bytes,
         mut write_deadline: Pin<&mut Sleep>,
     ) -> Result<()> {
         match self {
@@ -1507,12 +1711,12 @@ async fn run_bridge_worker(
 ) -> Result<()> {
     let (reader, mut writer) = crate::split_boxed_tunnel(stream);
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
-    let (replies, mut output) = mpsc::channel::<Vec<u8>>(64);
+    let (replies, mut output) = mpsc::channel::<OutboundFrame>(64);
 
     let write_task = async {
         let mut batch = Vec::new();
         while let Some(frame) = output.recv().await {
-            crate::mux::write_frames(&mut writer, frame, &mut output, &mut batch).await?;
+            write_outbound_frames(&mut writer, frame, &mut output, &mut batch).await?;
         }
         Ok::<_, anyhow::Error>(())
     };
@@ -1520,6 +1724,7 @@ async fn run_bridge_worker(
     let dispatch_task = async {
         let mut sessions = BridgeSessions::new();
         let mut workers = JoinSet::new();
+        let mut read_slab = BytesMut::new();
         let idle = tokio::time::sleep(inactivity_timeout);
         tokio::pin!(idle);
         let write_deadline = tokio::time::sleep(WRITE_TIMEOUT);
@@ -1528,7 +1733,7 @@ async fn run_bridge_worker(
         let mut stop_open = true;
 
         loop {
-            let read_fut = RevFrame::read(&mut reader);
+            let read_fut = RevFrame::read_with_slab(&mut reader, &mut read_slab);
             tokio::pin!(read_fut);
             let frame = loop {
                 tokio::select! {
@@ -1606,7 +1811,7 @@ async fn run_bridge_worker(
                     if let Some(handle) = old.worker {
                         handle.abort();
                     }
-                    let _ = replies.send(encode_response(id, None, None, true)).await;
+                    let _ = replies.send(OutboundFrame::end(id, true)).await;
                     continue;
                 }
                 let net = network.context("missing reverse Mux network")?;
@@ -1618,7 +1823,7 @@ async fn run_bridge_worker(
                 // its bytes must never be decoded as reverse.Control.
                 if id == CONTROL_SESSION_ID {
                     if net != UDP || !is_internal_domain(&dest) {
-                        let _ = replies.send(encode_response(id, None, None, true)).await;
+                        let _ = replies.send(OutboundFrame::end(id, true)).await;
                         continue;
                     }
                     sessions.insert(
@@ -1631,7 +1836,7 @@ async fn run_bridge_worker(
                     );
                 } else {
                     if sessions.len() >= MAX_SESSIONS {
-                        let _ = replies.send(encode_response(id, None, None, true)).await;
+                        let _ = replies.send(OutboundFrame::end(id, true)).await;
                         continue;
                     }
                     let session = spawn_bridge_session(
@@ -1651,7 +1856,7 @@ async fn run_bridge_worker(
             if let Some(data) = payload {
                 if let Some(session) = sessions.get_mut(&id) {
                     if matches!(session.input, Some(BridgeInput::Control)) {
-                        match Control::decode(data.as_slice()) {
+                        match Control::decode(data.as_ref()) {
                             Ok(ctl) => {
                                 state.store(ctl.state, Ordering::Release);
                                 idle.as_mut().reset(Instant::now() + inactivity_timeout);
@@ -1678,7 +1883,7 @@ async fn run_bridge_worker(
                         handle.abort();
                     }
                 }
-                let _ = replies.send(encode_response(id, None, None, true)).await;
+                let _ = replies.send(OutboundFrame::end(id, true)).await;
             }
         }
     };
@@ -1695,7 +1900,7 @@ fn spawn_bridge_session(
     tag: &str,
     backend: &Arc<Backend>,
     traffic: &Arc<Traffic>,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<OutboundFrame>,
     id: u16,
     network: u8,
     target: Target,
@@ -1712,9 +1917,7 @@ fn spawn_bridge_session(
                 id, read, &tag, &backend, &traffic, &target, &replies,
             ))
             .await;
-            let _ = replies
-                .send(encode_response(id, None, None, result.is_err()))
-                .await;
+            let _ = replies.send(OutboundFrame::end(id, result.is_err())).await;
             id
         });
         (BridgeInput::Tcp(write), worker)
@@ -1723,9 +1926,7 @@ fn spawn_bridge_session(
         let worker = workers.spawn(async move {
             let result =
                 Box::pin(bridge_udp(id, receiver, &tag, &backend, &traffic, &replies)).await;
-            let _ = replies
-                .send(encode_response(id, None, None, result.is_err()))
-                .await;
+            let _ = replies.send(OutboundFrame::end(id, result.is_err())).await;
             id
         });
         (
@@ -1750,7 +1951,7 @@ async fn bridge_tcp(
     backend: &Backend,
     traffic: &Arc<Traffic>,
     target: &Target,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<OutboundFrame>,
 ) -> Result<()> {
     let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let flow = Flow {
@@ -1781,16 +1982,25 @@ async fn bridge_tcp(
         Ok::<_, anyhow::Error>(())
     };
     let download = async {
-        let mut data = vec![0u8; MAX_CHUNK];
+        let mut slab = BytesMut::new();
         loop {
-            let size = read.read(&mut data).await?;
+            slab.clear();
+            if slab.capacity() < 8 + MAX_CHUNK {
+                slab.reserve((8 + MAX_CHUNK).max(WRITE_SLAB_CAPACITY));
+            }
+            slab.put_u16(4);
+            slab.put_u16(id);
+            slab.put_u8(KEEP);
+            slab.put_u8(DATA);
+            slab.put_u16(0);
+            let size = read_some_bytes_mut(&mut read, &mut slab, MAX_CHUNK).await?;
             if size == 0 {
                 return Ok(());
             }
+            slab[6..8].copy_from_slice(&(size as u16).to_be_bytes());
+            let frame = slab.split_to(8 + size).freeze();
             progress.add(size);
-            replies
-                .send(encode_response(id, None, Some(&data[..size]), false))
-                .await?;
+            replies.send(OutboundFrame::Bytes(frame)).await?;
         }
     };
     let relay = crate::half_close::join(upload, download, progress.clone());
@@ -1803,7 +2013,7 @@ async fn bridge_udp(
     tag: &str,
     backend: &Backend,
     traffic: &Arc<Traffic>,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<OutboundFrame>,
 ) -> Result<()> {
     let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let sniffing = Sniffing::default();
@@ -1824,12 +2034,7 @@ async fn bridge_udp(
     let read = async {
         while let Some(packet) = receiver.recv().await {
             replies
-                .send(encode_response(
-                    id,
-                    Some(&packet.target),
-                    Some(&packet.data),
-                    false,
-                ))
+                .send(OutboundFrame::UdpResponse { id, packet })
                 .await?;
         }
         Ok::<_, anyhow::Error>(())

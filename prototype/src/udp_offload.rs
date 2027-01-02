@@ -50,14 +50,16 @@ impl Default for UdpOffloadConfig {
 }
 
 impl UdpOffloadConfig {
-    /// Enables GSO only (safe for sockets whose receive loop uses standard
-    /// `recv_from` without `UDP_GRO` cmsg parsing, or where the transport layer
-    /// manages `UDP_GRO` itself).
+    /// Enables per-message GSO only (`gso_segment_size: 0`, so callers opt in
+    /// per datagram via `UDP_SEGMENT` cmsg rather than setting a socket-wide
+    /// default that would chop single packets larger than 1200 bytes; safe for
+    /// sockets whose receive loop uses standard `recv_from` without `UDP_GRO`
+    /// cmsg parsing, or where the transport layer manages `UDP_GRO` itself).
     pub const fn gso_only() -> Self {
         Self {
             gso: true,
             gro: false,
-            gso_segment_size: DEFAULT_GSO_SEGMENT_SIZE,
+            gso_segment_size: 0,
         }
     }
 
@@ -164,6 +166,7 @@ mod imp {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::os::fd::{AsRawFd, RawFd};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
         DEFAULT_GSO_SEGMENT_SIZE, MAX_GSO_SEGMENTS, RecvGroBatch, UdpOffloadCapabilities,
@@ -174,6 +177,14 @@ mod imp {
     const SOL_UDP: libc::c_int = libc::IPPROTO_UDP;
     const UDP_SEGMENT: libc::c_int = 103;
     const UDP_GRO: libc::c_int = 104;
+
+    static GSO_DISABLED: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    union CmsgBuf<const N: usize> {
+        _align: libc::cmsghdr,
+        bytes: [u8; N],
+    }
 
     fn set_udp_sockopt<T>(fd: RawFd, optname: libc::c_int, val: &T) -> io::Result<()> {
         let ret = unsafe {
@@ -242,7 +253,10 @@ mod imp {
         payload: &[u8],
         segment_size: u16,
     ) -> io::Result<usize> {
-        if segment_size == 0 || payload.len() <= segment_size as usize || !super::capabilities().gso
+        if segment_size == 0
+            || payload.len() <= segment_size as usize
+            || !super::capabilities().gso
+            || GSO_DISABLED.load(Ordering::Relaxed)
         {
             return send_chunked_fallback(socket, dst, payload, segment_size);
         }
@@ -254,9 +268,19 @@ mod imp {
                 total_sent += socket.send_to(batch, dst)?;
                 continue;
             }
+            if GSO_DISABLED.load(Ordering::Relaxed) {
+                total_sent += send_chunked_fallback(socket, dst, batch, segment_size)?;
+                continue;
+            }
             match sendmsg_gso(socket.as_raw_fd(), dst, batch, segment_size) {
                 Ok(n) => total_sent += n,
                 Err(err) if is_gso_unsupported_err(&err) => {
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EIO)
+                    ) {
+                        GSO_DISABLED.store(true, Ordering::Relaxed);
+                    }
                     total_sent += send_chunked_fallback(socket, dst, batch, segment_size)?;
                 }
                 Err(err) => return Err(err),
@@ -280,14 +304,17 @@ mod imp {
         };
 
         let cmsg_space = unsafe { libc::CMSG_SPACE(mem::size_of::<u16>() as u32) } as usize;
-        let mut cmsg_buf = vec![0u8; cmsg_space.max(64)];
+        if cmsg_space > 64 {
+            return Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
+        }
+        let mut cmsg_buf = CmsgBuf::<64> { bytes: [0u8; 64] };
 
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
         msg.msg_namelen = addr_len;
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() }.cast();
         msg.msg_controllen = cmsg_space as _;
 
         unsafe {
@@ -318,15 +345,15 @@ mod imp {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: buf.len(),
         };
-        let mut cmsg_buf = [0u8; 128];
+        let mut cmsg_buf = CmsgBuf::<128> { bytes: [0u8; 128] };
 
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
         msg.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_buf.len() as _;
+        msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() }.cast();
+        msg.msg_controllen = 128 as _;
 
         let bytes = loop {
             let ret = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, 0) };
@@ -399,30 +426,28 @@ mod imp {
     fn storage_to_socket_addr(storage: &libc::sockaddr_storage) -> io::Result<SocketAddr> {
         match storage.ss_family as libc::c_int {
             libc::AF_INET => {
-                let sa: MaybeUninit<libc::sockaddr_in> = MaybeUninit::uninit();
+                let mut sa: MaybeUninit<libc::sockaddr_in> = MaybeUninit::uninit();
                 let sa = unsafe {
-                    let mut sa = sa.assume_init();
                     ptr::copy_nonoverlapping(
                         (storage as *const libc::sockaddr_storage).cast::<u8>(),
-                        (&mut sa as *mut libc::sockaddr_in).cast::<u8>(),
+                        sa.as_mut_ptr().cast::<u8>(),
                         mem::size_of::<libc::sockaddr_in>(),
                     );
-                    sa
+                    sa.assume_init()
                 };
                 let ip = Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
                 let port = u16::from_be(sa.sin_port);
                 Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
             }
             libc::AF_INET6 => {
-                let sa: MaybeUninit<libc::sockaddr_in6> = MaybeUninit::uninit();
+                let mut sa: MaybeUninit<libc::sockaddr_in6> = MaybeUninit::uninit();
                 let sa = unsafe {
-                    let mut sa = sa.assume_init();
                     ptr::copy_nonoverlapping(
                         (storage as *const libc::sockaddr_storage).cast::<u8>(),
-                        (&mut sa as *mut libc::sockaddr_in6).cast::<u8>(),
+                        sa.as_mut_ptr().cast::<u8>(),
                         mem::size_of::<libc::sockaddr_in6>(),
                     );
-                    sa
+                    sa.assume_init()
                 };
                 let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
                 let port = u16::from_be(sa.sin6_port);
@@ -498,9 +523,12 @@ mod tests {
             Some(socket2::Protocol::UDP),
         )
         .unwrap();
-        let applied = configure_udp_socket(&sock, &UdpOffloadConfig::gso_only());
+        let gso_only = UdpOffloadConfig::gso_only();
+        assert!(gso_only.gso);
+        assert!(!gso_only.gro);
+        assert_eq!(gso_only.gso_segment_size, 0);
+        let applied = configure_udp_socket(&sock, &gso_only);
         assert!(!applied.gro);
-        #[cfg(not(target_os = "linux"))]
         assert!(!applied.gso);
     }
 
