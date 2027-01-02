@@ -1688,10 +1688,7 @@ async fn handle_inbound_connection(
                                 if let Some(tx) = cached.tx.upgrade() {
                                     if let Ok(target) = dst.to_target() {
                                         cached.activity.touch();
-                                        let _ = tx.try_send(UdpPacket {
-                                            target,
-                                            data: Vec::from(data),
-                                        });
+                                        let _ = tx.try_send(UdpPacket { target, data });
                                     }
                                     continue;
                                 }
@@ -1855,9 +1852,7 @@ impl Replies {
             return Ok(());
         }
         let addr = Address::from_target(&pkt.target);
-        let Ok(fragments) =
-            fragment_packet(self.assoc_id, pkt_id, addr, Bytes::from(pkt.data), limit)
-        else {
+        let Ok(fragments) = fragment_packet(self.assoc_id, pkt_id, addr, pkt.data, limit) else {
             return Ok(());
         };
         for frag in fragments {
@@ -1915,10 +1910,7 @@ fn handle_inbound_uni_command(
                     if let Some(tx) = cached.tx.upgrade() {
                         if let Ok(target) = dst.to_target() {
                             cached.activity.touch();
-                            let _ = tx.try_send(UdpPacket {
-                                target,
-                                data: Vec::from(data),
-                            });
+                            let _ = tx.try_send(UdpPacket { target, data });
                         }
                         return;
                     }
@@ -2000,10 +1992,7 @@ fn dispatch_inbound_udp(
         }
     };
     handle.activity.touch();
-    let _ = handle.tx.try_send(UdpPacket {
-        target,
-        data: Vec::from(data),
-    });
+    let _ = handle.tx.try_send(UdpPacket { target, data });
     Some(CachedUdpSession {
         assoc_id,
         tx: handle.tx.downgrade(),

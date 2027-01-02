@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::{aead, digest, rand};
+use bytes::Bytes;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -86,7 +87,7 @@ fn replay_shard(user: Uuid, session: u64) -> usize {
 
 #[derive(Clone, Default)]
 struct LegacySnapshot {
-    map_len: usize,
+    generation: Option<u64>,
     clients: Arc<Vec<Client>>,
 }
 
@@ -1167,32 +1168,10 @@ fn auth_open_attempts() -> usize {
 /// Returns a guaranteed-fresh snapshot of all legacy (`psk.is_none()`) users
 /// and drops `inbound.users.read()` immediately.
 fn legacy_candidates(inbound: &Inbound) -> Arc<Vec<Client>> {
-    // R2-PERF-59 (Wave 2): replace O(N) check with users.generation().
     let users = inbound.users.read().unwrap();
+    let generation = users.generation();
     let mut slot = inbound.legacy_snapshot.lock().unwrap();
-    let fresh = slot.map_len == users.len() && {
-        let mut iter = slot.clients.iter();
-        let mut ok = true;
-        for cur in users.values() {
-            if cur.psk.is_some() {
-                continue;
-            }
-            match iter.next() {
-                Some(snap)
-                    if cur.id == snap.id
-                        && Arc::ptr_eq(&cur.password, &snap.password)
-                        && cur.cipher == snap.cipher
-                        && cur.user.email == snap.user.email
-                        && cur.user.level == snap.user.level => {}
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        ok && iter.next().is_none()
-    };
-    if fresh {
+    if slot.generation == Some(generation) {
         return Arc::clone(&slot.clients);
     }
     let clients: Arc<Vec<Client>> = Arc::new(
@@ -1202,7 +1181,7 @@ fn legacy_candidates(inbound: &Inbound) -> Arc<Vec<Client>> {
             .cloned()
             .collect(),
     );
-    slot.map_len = users.len();
+    slot.generation = Some(generation);
     slot.clients = Arc::clone(&clients);
     clients
 }
@@ -2674,7 +2653,7 @@ async fn parse_datagram(plaintext: &mut [u8]) -> Result<Packet> {
     let target = read_socks_target(&mut body).await?;
     Ok(Packet {
         target,
-        data: body.to_vec(),
+        data: Bytes::copy_from_slice(body),
     })
 }
 
@@ -2841,7 +2820,10 @@ async fn serve_modern_udp(
                 *session.peer.lock().unwrap() = peer;
                 session.last_peer = peer;
             }
-            session.sender.try_send(Packet { target, data });
+            session.sender.try_send(Packet {
+                target,
+                data: Bytes::from(data),
+            });
             continue;
         }
         let (user_id, id, number, psk, derived_rx_key, target, payload) =
@@ -2962,7 +2944,7 @@ async fn serve_modern_udp(
         }
         session.sender.try_send(Packet {
             target,
-            data: payload,
+            data: Bytes::from(payload),
         });
     }
 }
@@ -3972,7 +3954,7 @@ mod remote_tests {
             )?;
             let parsed = parse_datagram(&mut plain).await?;
             assert_eq!(parsed.target, target);
-            assert_eq!(parsed.data, b"inbound xchacha udp");
+            assert_eq!(parsed.data.as_ref(), b"inbound xchacha udp");
 
             let mut scratch = Vec::new();
             let len = open_as(&inbound, client.id, &salt, &wire[SALT_SIZE..], &mut scratch)
@@ -3981,7 +3963,7 @@ mod remote_tests {
 
             let reply = Packet {
                 target: target.clone(),
-                data: b"xchacha reply".to_vec(),
+                data: Bytes::from_static(b"xchacha reply"),
             };
             let mut reply_wire = Vec::new();
             seal_legacy_reply(&client, &salt, &reply, &mut reply_wire)?;
@@ -4249,6 +4231,65 @@ mod audit_fix_tests {
         assert!(inbound.auth_budget.lock().unwrap().peers.is_empty());
     }
 
+    #[test]
+    fn legacy_candidates_caches_by_generation_and_invalidates_on_mutation() {
+        let inbound = parse(serde_json::json!({
+        "method": METHOD, "clients": [
+            {"password": "one", "email": "a@test", "method": METHOD}
+        ]}))
+        .unwrap();
+        // Initial UserMap starts at generation 0; unpopulated snapshot must still
+        // build the candidate list rather than treating None as generation 0.
+        assert_eq!(inbound.users.read().unwrap().generation(), 0);
+        let first = legacy_candidates(&inbound);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].user.email, "a@test");
+
+        // Repeated calls without mutation reuse the exact same Arc<Vec<Client>>.
+        let second = legacy_candidates(&inbound);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Adding a legacy user bumps generation and invalidates the cached snapshot.
+        let added = Client::new(Uuid::new_v4(), "b@test".into(), "two".into()).unwrap();
+        let added_id = added.id;
+        let gen_before = inbound.users.read().unwrap().generation();
+        inbound.users.write().unwrap().insert(added_id, added);
+        assert_ne!(inbound.users.read().unwrap().generation(), gen_before);
+        let after_add = legacy_candidates(&inbound);
+        assert!(!Arc::ptr_eq(&first, &after_add));
+        assert_eq!(after_add.len(), 2);
+        assert!(
+            after_add
+                .iter()
+                .any(|c| c.id == added_id && &*c.password == "two")
+        );
+
+        // Replacing an existing user at the same key bumps generation and refreshes.
+        let replaced = Client::new(added_id, "b@test".into(), "two-updated".into()).unwrap();
+        let gen_before = inbound.users.read().unwrap().generation();
+        inbound.users.write().unwrap().insert(added_id, replaced);
+        assert_ne!(inbound.users.read().unwrap().generation(), gen_before);
+        let after_replace = legacy_candidates(&inbound);
+        assert!(!Arc::ptr_eq(&after_add, &after_replace));
+        assert_eq!(after_replace.len(), 2);
+        assert!(
+            after_replace
+                .iter()
+                .any(|c| c.id == added_id && &*c.password == "two-updated")
+        );
+
+        // Removing a user bumps generation, invalidates, and subsequent calls hit cache.
+        let gen_before = inbound.users.read().unwrap().generation();
+        inbound.users.write().unwrap().remove(&added_id);
+        assert_ne!(inbound.users.read().unwrap().generation(), gen_before);
+        let after_remove = legacy_candidates(&inbound);
+        assert!(!Arc::ptr_eq(&after_replace, &after_remove));
+        assert_eq!(after_remove.len(), 1);
+        assert_eq!(after_remove[0].user.email, "a@test");
+        let after_remove_cached = legacy_candidates(&inbound);
+        assert!(Arc::ptr_eq(&after_remove, &after_remove_cached));
+    }
+
     #[tokio::test]
     async fn legacy_reply_is_salt_then_sealed_address_and_payload() {
         let client = Client::new(Uuid::nil(), "u".into(), "p".into()).unwrap();
@@ -4258,7 +4299,7 @@ mod audit_fix_tests {
                 host: crate::routing::Host::Ip("198.51.100.7".parse().unwrap()),
                 port: 53,
             },
-            data: b"answer".to_vec(),
+            data: Bytes::from_static(b"answer"),
         };
         let mut wire = vec![1, 2, 3];
         seal_legacy_reply(&client, &salt, &reply, &mut wire).unwrap();
@@ -4285,7 +4326,7 @@ mod audit_fix_tests {
             packet.target.host,
             crate::routing::Host::Ip("127.0.0.1".parse().unwrap())
         );
-        assert_eq!(packet.data, b"hello");
+        assert_eq!(packet.data.as_ref(), b"hello");
         assert!(parse_datagram(&mut []).await.is_err());
         assert!(parse_datagram(&mut [0x09, 1]).await.is_err());
     }
@@ -4800,7 +4841,7 @@ mod relay_tests {
         let target = Target::socket(SocketAddr::new(Ipv4Addr::new(1, 1, 1, 1).into(), 53));
         let oversized = Packet {
             target: target.clone(),
-            data: vec![0u8; MAX_UDP_PACKET],
+            data: Bytes::from(vec![0u8; MAX_UDP_PACKET]),
         };
         let mut wire = Vec::new();
         assert!(seal_legacy_reply(&client, &salt, &oversized, &mut wire).is_err());
@@ -4808,7 +4849,7 @@ mod relay_tests {
         // Exactly at the boundary where salt + addr(7) + data + tag > MAX_UDP_PACKET.
         let boundary = Packet {
             target,
-            data: vec![0u8; MAX_UDP_PACKET - SALT_SIZE - TAG_SIZE - 6],
+            data: Bytes::from(vec![0u8; MAX_UDP_PACKET - SALT_SIZE - TAG_SIZE - 6]),
         };
         assert!(seal_legacy_reply(&client, &salt, &boundary, &mut wire).is_err());
     }

@@ -1629,12 +1629,12 @@ impl Policy {
 }
 
 pub struct Route {
-    pub tag: String,
+    pub tag: Arc<str>,
     pub target: Target,
     pub egress: Arc<Egress>,
     pub addresses: Vec<SocketAddr>,
     /// Balancer tag that selected this route, if any (used for reactive failover).
-    pub balancer: Option<String>,
+    pub balancer: Option<Arc<str>>,
 }
 
 impl Router {
@@ -2711,7 +2711,7 @@ impl Router {
         target: &Target,
         inbound: &str,
         excluded: &[String],
-    ) -> Option<(String, Arc<Egress>, Vec<SocketAddr>)> {
+    ) -> Option<(Arc<str>, Arc<Egress>, Vec<SocketAddr>)> {
         let (tag, egress, open) = self.with_policy(|_, policy| {
             let balancer = policy.balancers.get(balancer_tag)?;
             let tag = balancer.pick_arc_excluding(
@@ -2740,7 +2740,7 @@ impl Router {
                 return None;
             }
         }
-        Some((tag.to_string(), egress, addresses))
+        Some((tag, egress, addresses))
     }
 
     pub async fn route(
@@ -3071,11 +3071,11 @@ impl Router {
             ensure!(!addresses.is_empty(), "destination not permitted");
         }
         Ok(Route {
-            tag: tag.to_string(),
+            tag,
             target: connect_target.into_owned(),
             egress,
             addresses,
-            balancer: balancer.map(|b| b.to_string()),
+            balancer,
         })
     }
 
@@ -3330,7 +3330,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(route.tag, "EXIT");
+        assert_eq!(route.tag.as_ref(), "EXIT");
     }
 
     #[tokio::test]
@@ -3358,7 +3358,7 @@ mod tests {
                 .route(&t, "tcp", f, &Default::default(), &Default::default())
                 .await
                 .unwrap();
-            assert_eq!(route.tag, expected, "domain {domain}");
+            assert_eq!(route.tag.as_ref(), expected, "domain {domain}");
         }
     }
 
@@ -3390,7 +3390,7 @@ mod tests {
                 .route(&t, "tcp", f, &Default::default(), &Default::default())
                 .await
                 .unwrap();
-            assert_eq!(route.tag, expected, "domain {domain}");
+            assert_eq!(route.tag.as_ref(), expected, "domain {domain}");
         }
     }
 
@@ -3420,7 +3420,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(ok.tag, "EXIT");
+        assert_eq!(ok.tag.as_ref(), "EXIT");
         let wrong_port = router
             .route(
                 &target,
@@ -3431,7 +3431,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(wrong_port.tag, "DEFAULT");
+        assert_eq!(wrong_port.tag.as_ref(), "DEFAULT");
     }
 
     #[test]
@@ -3562,7 +3562,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(route.tag, "DIRECT");
+        assert_eq!(route.tag.as_ref(), "DIRECT");
     }
 
     #[tokio::test]
@@ -3611,6 +3611,7 @@ mod tests {
                     .await
                     .unwrap()
                     .tag
+                    .to_string()
             }
         };
         let dom = |host: &str, port: u16| Target {
@@ -3767,7 +3768,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(route.tag, "test-1");
+        assert_eq!(route.tag.as_ref(), "test-1");
     }
 
     #[tokio::test]
@@ -3854,7 +3855,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res1.tag, "test");
+        assert_eq!(res1.tag.as_ref(), "test");
         assert!(queries.load(Ordering::Relaxed) >= 1);
 
         // TestIPIfNonMatchDomain & TestIPIfNonMatchIP
@@ -3876,7 +3877,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res_ip.tag, "test");
+        assert_eq!(res_ip.tag.as_ref(), "test");
         assert_eq!(
             queries.load(Ordering::Relaxed),
             before,
@@ -3896,7 +3897,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res_dom.tag, "test");
+        assert_eq!(res_dom.tag.as_ref(), "test");
         assert!(queries.load(Ordering::Relaxed) > before);
         dns_task.abort();
     }
@@ -3981,6 +3982,7 @@ mod tests {
                     .await
                     .unwrap()
                     .tag
+                    .to_string()
             }
         };
 
@@ -4026,7 +4028,8 @@ mod tests {
                 .route(&t, "tcp", f, &Default::default(), &Default::default())
                 .await
                 .unwrap()
-                .tag,
+                .tag
+                .as_ref(),
             "DIRECT"
         );
         assert!(router.remove_rule("removable"));
@@ -4037,7 +4040,8 @@ mod tests {
                 .route(&t, "tcp", f, &Default::default(), &Default::default())
                 .await
                 .unwrap()
-                .tag,
+                .tag
+                .as_ref(),
             "EXIT"
         );
     }
@@ -4129,7 +4133,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r1.tag, "DIRECT");
+        assert_eq!(r1.tag.as_ref(), "DIRECT");
         assert_eq!(
             queries.load(Ordering::Relaxed),
             before,
@@ -4149,7 +4153,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r2.tag, "EXIT");
+        assert_eq!(r2.tag.as_ref(), "EXIT");
         assert!(
             queries.load(Ordering::Relaxed) > before,
             "IP rule before DomainIndex rule must trigger DNS"
@@ -4184,7 +4188,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r3.tag, "DEFAULT");
+        assert_eq!(r3.tag.as_ref(), "DEFAULT");
         assert_eq!(
             queries.load(Ordering::Relaxed),
             before2,

@@ -77,7 +77,7 @@ impl Backend {
             }) as Box<dyn Tunnel>,
             None => stream,
         };
-        Ok((stream, tag))
+        Ok((stream, tag.map(|t| t.to_string())))
     }
 
     /// Opens an outbound TCP tunnel and returns any [`ClashConnectionHandle`] separately
@@ -92,7 +92,7 @@ impl Backend {
         detected: &Detected,
     ) -> Result<(
         Box<dyn Tunnel>,
-        Option<String>,
+        Option<Arc<str>>,
         Option<ClashConnectionHandle>,
     )> {
         // Xray's dialer gives TCP alone 16 s; this covers the whole way out, so a
@@ -116,7 +116,7 @@ impl Backend {
                             .and_then(|b| clash.selected_proxy(b))
                             .or_else(|| clash.selected_proxy(&route.tag));
                         if let Some(selected) = override_tag
-                            && selected != route.tag
+                            && selected.as_str() != route.tag.as_ref()
                             && let Some(egress) = router.egress(&selected)
                         {
                             let addresses = match egress.as_ref() {
@@ -125,14 +125,14 @@ impl Backend {
                                 }
                                 _ => Vec::new(),
                             };
-                            route.tag = selected;
+                            route.tag = Arc::from(selected);
                             route.egress = egress;
                             route.addresses = addresses;
                             route.balancer = None;
                         }
                     }
                     let has_alt = route.balancer.as_deref().is_some_and(|b| {
-                        router.has_balancer_alternative(b, std::slice::from_ref(&route.tag))
+                        router.has_balancer_alternative(b, &[route.tag.to_string()])
                     });
                     let started = tokio::time::Instant::now();
                     let first_res = if has_alt {
@@ -183,7 +183,7 @@ impl Backend {
                             router.report_dial_failure(&route.tag, &route.egress);
                             if let Some(balancer_tag) = route.balancer.as_deref() {
                                 let mut tried = Vec::with_capacity(1 + MAX_BALANCER_RETRIES);
-                                tried.push(route.tag.clone());
+                                tried.push(route.tag.to_string());
                                 for _ in 0..MAX_BALANCER_RETRIES {
                                     let Some((alt_tag, alt_egress, alt_addrs)) = router
                                         .pick_balancer_retry(
@@ -196,7 +196,7 @@ impl Backend {
                                     else {
                                         break;
                                     };
-                                    tried.push(alt_tag.clone());
+                                    tried.push(alt_tag.to_string());
                                     let more_alts =
                                         router.has_balancer_alternative(balancer_tag, &tried);
                                     let attempt_started = tokio::time::Instant::now();
@@ -281,14 +281,16 @@ fn create_clash_handle(
     clash_api: Option<&Arc<ClashApiState>>,
     flow: Flow<'_>,
     target: &Target,
-    outbound_tag: Option<&str>,
+    outbound_tag: Option<&Arc<str>>,
 ) -> Option<ClashConnectionHandle> {
     let clash = clash_api?;
     let (host, dest_ip): (Arc<str>, Option<std::net::IpAddr>) = match &target.host {
         Host::Ip(ip) => (Arc::from(""), Some(*ip)),
         Host::Name(name) => (Arc::from(name.as_str()), None),
     };
-    let chains = outbound_tag.map(|t| vec![Arc::from(t)]).unwrap_or_default();
+    let chains = outbound_tag
+        .map(|t| vec![Arc::clone(t)])
+        .unwrap_or_default();
     Some(clash.track_connection_handle(
         "tcp",
         flow.inbound,

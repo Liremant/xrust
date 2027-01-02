@@ -842,13 +842,9 @@ impl PortalWorker {
                             }
                             let send_failed = match dispatch {
                                 Some(Dispatch::Tcp(tx)) => tx.send(data).await.is_err(),
-                                Some(Dispatch::Udp(tx, target)) => tx
-                                    .send(Packet {
-                                        target,
-                                        data: data.to_vec(),
-                                    })
-                                    .await
-                                    .is_err(),
+                                Some(Dispatch::Udp(tx, target)) => {
+                                    tx.send(Packet { target, data }).await.is_err()
+                                }
                                 None => false,
                             };
                             if send_failed {
@@ -1609,7 +1605,7 @@ impl BridgeInput {
                 ensure!(data.len() <= 65_507, "oversized UDP packet");
                 let packet = Packet {
                     target: target.unwrap_or_else(|| default.clone()),
-                    data: data.to_vec(),
+                    data,
                 };
                 match packets.try_send(packet) {
                     Ok(()) => Ok(()),

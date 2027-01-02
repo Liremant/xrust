@@ -485,7 +485,7 @@ async fn h2mux_tcp_udp_and_padding_round_trip() -> Result<()> {
             .write_all(&datagram(Some(&udp_target), b"ping-udp")?)
             .await?;
         let got = packet(&mut udp_stream, None).await?;
-        assert_eq!(got.data, b"ping-udp");
+        assert_eq!(&got.data[..], b"ping-udp");
         drop(udp_stream);
         Ok::<_, anyhow::Error>(())
     })

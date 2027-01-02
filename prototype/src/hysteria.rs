@@ -1399,11 +1399,8 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
             continue;
         };
         uplink.activity.touch();
-        // The datagram's own buffer becomes the packet when nothing else holds it.
-        let _ = uplink.packets.try_send(Packet {
-            target,
-            data: data.into(),
-        });
+        // Zero-copy: pass the QUIC datagram's `Bytes` payload directly.
+        let _ = uplink.packets.try_send(Packet { target, data });
     }
 }
 
@@ -1462,7 +1459,7 @@ impl Replies {
                     fragment: 0,
                     count: 1,
                     address: address.to_string(),
-                    data: reply.data.into(),
+                    data: reply.data,
                 };
                 datagram
                     .fragments(limit, next)

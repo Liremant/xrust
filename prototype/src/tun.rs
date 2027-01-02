@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use ipnet::IpNet;
 use serde::Deserialize;
 use smoltcp::iface::SocketSet;
@@ -323,7 +324,7 @@ impl Drop for TunUdpSession {
 pub(crate) struct TunUdpReply {
     pub(crate) src: SocketAddr,
     pub(crate) dst: SocketAddr,
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Bytes,
 }
 
 /// Distinguishes `smoltcp`-originated TX buffers (which return to `ChannelDevice::tx_free`)
@@ -995,7 +996,7 @@ mod unix {
                         host: Host::Ip(dst.ip()),
                         port: dst.port(),
                     },
-                    data: payload.to_vec(),
+                    data: Bytes::copy_from_slice(payload),
                 });
             }
             udp_lru.push_back((src, generation));

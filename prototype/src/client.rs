@@ -819,7 +819,10 @@ async fn associate(
                     if source.is_none() {
                         source = Some(from);
                     }
-                    let packet = Packet { target, data: body.to_vec() };
+                    let packet = Packet {
+                        target,
+                        data: bytes::Bytes::copy_from_slice(body),
+                    };
                     if packets.send(packet).await.is_err() {
                         break;
                     }

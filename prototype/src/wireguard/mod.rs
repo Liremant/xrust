@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use serde::Deserialize;
 use smoltcp::iface::SocketSet;
@@ -1917,7 +1917,7 @@ pub(crate) struct InboundUdpReply {
     pub(crate) peer_idx: usize,
     pub(crate) src: SocketAddr,
     pub(crate) dst: SocketAddr,
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Bytes,
 }
 
 struct InboundUdpSession {
@@ -2371,7 +2371,7 @@ async fn handle_inbound_wire_packet(
                             host: Host::Ip(dst.ip()),
                             port: dst.port(),
                         },
-                        data: payload.to_vec(),
+                        data: Bytes::copy_from_slice(payload),
                     });
                 }
                 return;

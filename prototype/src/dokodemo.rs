@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -730,7 +731,7 @@ async fn serve_udp(
                             .tx
                             .try_send(Packet {
                                 target: fixed_target.clone(),
-                                data: data.to_vec(),
+                                data: Bytes::copy_from_slice(data),
                             })
                             .is_err()
                         {
@@ -744,7 +745,7 @@ async fn serve_udp(
                     if up_tx
                         .try_send(Packet {
                             target: fixed_target.clone(),
-                            data: data.to_vec(),
+                            data: Bytes::copy_from_slice(data),
                         })
                         .is_err()
                     {

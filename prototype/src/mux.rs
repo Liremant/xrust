@@ -38,6 +38,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_MAX_CHUNK: usize = 8192;
 const CLIENT_MAX_CONNECTIONS: usize = 1024;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const READ_SLAB_CAPACITY: usize = 64 * 1024;
 
 pub struct Context {
     pub inbound: Arc<Inbound>,
@@ -68,11 +69,20 @@ struct Frame {
     options: u8,
     network: Option<u8>,
     target: Option<Target>,
-    payload: Option<Vec<u8>>,
+    payload: Option<Bytes>,
 }
 
 impl Frame {
+    #[cfg(test)]
     async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<Self>> {
+        let mut slab = BytesMut::new();
+        Self::read_with_slab(reader, &mut slab).await
+    }
+
+    async fn read_with_slab(
+        reader: &mut (impl AsyncRead + Unpin),
+        slab: &mut BytesMut,
+    ) -> Result<Option<Self>> {
         let high = match reader.read_u8().await {
             Ok(byte) => byte,
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
@@ -106,9 +116,27 @@ impl Frame {
         };
         let payload = if options & DATA != 0 {
             let length = usize::from(reader.read_u16().await?);
-            let mut bytes = vec![0; length];
-            reader.read_exact(&mut bytes).await?;
-            Some(bytes)
+            if length == 0 {
+                Some(Bytes::new())
+            } else {
+                slab.clear();
+                if slab.capacity() < length {
+                    slab.reserve(length.max(READ_SLAB_CAPACITY));
+                }
+                let mut remaining = length;
+                while remaining > 0 {
+                    let n = reader.read_buf(&mut (&mut *slab).limit(remaining)).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "early eof reading Mux frame payload",
+                        )
+                        .into());
+                    }
+                    remaining -= n;
+                }
+                Some(slab.split_to(length).freeze())
+            }
         } else {
             None
         };
@@ -269,7 +297,7 @@ enum Input {
 impl Input {
     /// `inline`: the datagram may go out from the reader itself (nothing
     /// else is waiting to be read).
-    async fn send(&mut self, target: Option<Target>, data: Vec<u8>, inline: bool) -> Result<()> {
+    async fn send(&mut self, target: Option<Target>, data: Bytes, inline: bool) -> Result<()> {
         match self {
             Self::Tcp(stream) => {
                 ensure!(target.is_none(), "UDP target on a TCP Mux stream");
@@ -448,6 +476,7 @@ async fn dispatch<R: AsyncRead + Unpin>(
     // when it fires early, and `last` is refreshed only while no sub-stream
     // workers are active.
     let mut last = tokio::time::Instant::now();
+    let mut read_slab = BytesMut::new();
     loop {
         if workers.is_empty() {
             last = tokio::time::Instant::now();
@@ -460,7 +489,7 @@ async fn dispatch<R: AsyncRead + Unpin>(
             mut target,
             payload,
         } = {
-            let read = Frame::read(&mut reader);
+            let read = Frame::read_with_slab(&mut reader, &mut read_slab);
             tokio::pin!(read);
             loop {
                 tokio::select! {
@@ -840,12 +869,12 @@ impl Drop for UdpSessionEntry {
 }
 
 enum ClientSession {
-    Tcp(Arc<mpsc::Sender<Vec<u8>>>),
+    Tcp(Arc<mpsc::Sender<Bytes>>),
     Udp(Arc<UdpSessionEntry>),
 }
 
 enum CachedSession {
-    Tcp(Weak<mpsc::Sender<Vec<u8>>>),
+    Tcp(Weak<mpsc::Sender<Bytes>>),
     Udp(Weak<UdpSessionEntry>),
 }
 
@@ -900,8 +929,8 @@ impl<T: Send + 'static> ReserveSender<T> {
 struct MuxTcpStream {
     worker: Arc<MuxWorker>,
     id: u16,
-    rx: mpsc::Receiver<Vec<u8>>,
-    read_buf: Vec<u8>,
+    rx: mpsc::Receiver<Bytes>,
+    read_buf: Bytes,
     read_pos: usize,
     read_eof: bool,
     sender: ReserveSender<Vec<u8>>,
@@ -926,7 +955,7 @@ impl AsyncRead for MuxTcpStream {
             buf.put_slice(&avail[..n]);
             this.read_pos += n;
             if this.read_pos == this.read_buf.len() {
-                this.read_buf = Vec::new();
+                this.read_buf = Bytes::new();
                 this.read_pos = 0;
             }
             read_any = true;
@@ -1107,12 +1136,13 @@ impl MuxWorker {
             let cancel = cancel.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::with_capacity(READ_BUFFER, reader);
+                let mut read_slab = BytesMut::new();
                 let mut last_session: Option<(u16, CachedSession)> = None;
                 loop {
                     let frame = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
-                        res = Frame::read(&mut reader) => match res {
+                        res = Frame::read_with_slab(&mut reader, &mut read_slab) => match res {
                             Ok(Some(f)) => f,
                             Ok(None) | Err(_) => break,
                         },
@@ -1133,7 +1163,7 @@ impl MuxWorker {
                                 continue;
                             };
                             enum Dispatch {
-                                Tcp(Arc<mpsc::Sender<Vec<u8>>>),
+                                Tcp(Arc<mpsc::Sender<Bytes>>),
                                 Udp(Arc<UdpSessionEntry>),
                             }
                             let mut dispatch = match &last_session {
@@ -1335,7 +1365,7 @@ impl MuxWorker {
         self: &Arc<Self>,
         target: &Target,
     ) -> std::result::Result<Box<dyn Tunnel>, OpenError> {
-        let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (rx_tx, rx_rx) = mpsc::channel::<Bytes>(32);
         let id = self.allocate_session(ClientSession::Tcp(Arc::new(rx_tx)))?;
 
         let new_frame = encode_new_tcp(id, target, None);
@@ -1350,7 +1380,7 @@ impl MuxWorker {
             worker: self.clone(),
             id,
             rx: rx_rx,
-            read_buf: Vec::new(),
+            read_buf: Bytes::new(),
             read_pos: 0,
             read_eof: false,
             sender: ReserveSender::new(self.tx.clone()),
@@ -1691,7 +1721,7 @@ pub(crate) mod tests {
         let (tx, mut rx) = mpsc::channel::<Reply>(64);
         let packet = |n: u8| Packet {
             target: udp_target(),
-            data: vec![n; 100],
+            data: Bytes::from(vec![n; 100]),
         };
         tx.send(Reply::Udp(2, packet(2))).await.unwrap();
         tx.send(Reply::Frame(response(3, None, None, true)))
@@ -2113,8 +2143,8 @@ pub(crate) mod tests {
 
         let target = Target::socket(udp_addr);
         let gid = xudp_global_id("udp:127.0.0.1:50000");
-        let (mut tx1, mut rx1) = client.open_udp(&target, gid, &dial).await.unwrap();
-        let (mut tx2, mut rx2) = client.open_udp(&target, gid, &dial).await.unwrap();
+        let (tx1, mut rx1) = client.open_udp(&target, gid, &dial).await.unwrap();
+        let (tx2, mut rx2) = client.open_udp(&target, gid, &dial).await.unwrap();
         assert_eq!(
             dials.load(Ordering::SeqCst),
             1,
@@ -2129,17 +2159,17 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(p1.data, b"ping-1");
+        assert_eq!(&p1.data[..], b"ping-1");
         let p1b = timeout(Duration::from_secs(2), rx1.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(p1b.data, b"ping-1b");
+        assert_eq!(&p1b.data[..], b"ping-1b");
         let p2 = timeout(Duration::from_secs(2), rx2.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(p2.data, b"ping-2");
+        assert_eq!(&p2.data[..], b"ping-2");
     }
 
     /// Datagrams of a sub-stream reach the destination in order, whether the
@@ -2257,11 +2287,11 @@ pub(crate) mod tests {
             got.insert(pkt.target, pkt.data);
         }
         assert_eq!(
-            got.get(&target_a).map(Vec::as_slice),
+            got.get(&target_a).map(Bytes::as_ref),
             Some(b"hello-a".as_slice())
         );
         assert_eq!(
-            got.get(&target_b).map(Vec::as_slice),
+            got.get(&target_b).map(Bytes::as_ref),
             Some(b"hello-b".as_slice())
         );
     }
@@ -2298,7 +2328,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(pkt.data, b"before-reset");
+        assert_eq!(&pkt.data[..], b"before-reset");
 
         client.reset_connections();
         assert!(tx.is_closed(), "sender must observe worker close");
@@ -2459,7 +2489,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(pkt.data, b"live");
+        assert_eq!(&pkt.data[..], b"live");
 
         timeout(Duration::from_secs(2), async {
             while !tx1.is_closed() {

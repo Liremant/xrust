@@ -1276,7 +1276,7 @@ async fn handle_inbound_connection(
                                 cached.activity.touch();
                                 let _ = tx.try_send(UdpPacket {
                                     target,
-                                    data: Vec::from(payload),
+                                    data: payload,
                                 });
                                 continue;
                             }
@@ -1453,7 +1453,7 @@ fn handle_inbound_uni_req(
                     cached.activity.touch();
                     let _ = tx.try_send(UdpPacket {
                         target,
-                        data: Vec::from(payload),
+                        data: payload,
                     });
                     return;
                 }
@@ -1532,10 +1532,7 @@ fn dispatch_inbound_udp(
 ) -> Option<CachedUdpSession> {
     let handle = ensure_inbound_udp_assoc(connection, session, udp_sessions, closed_rx, assoc_id)?;
     handle.activity.touch();
-    let _ = handle.tx.try_send(UdpPacket {
-        target,
-        data: Vec::from(data),
-    });
+    let _ = handle.tx.try_send(UdpPacket { target, data });
     Some(CachedUdpSession {
         assoc_id,
         tx: handle.tx.downgrade(),

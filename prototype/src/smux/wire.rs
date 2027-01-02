@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use anyhow::{Result, bail, ensure};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 use crate::egress::{put_socks_target, read_socks_target};
@@ -526,6 +526,42 @@ pub(super) async fn request(r: &mut (impl AsyncRead + Unpin)) -> Result<(u16, Ta
     Ok((flags, target))
 }
 
+const PACKET_SLAB_CAP: usize = 64 * 1024;
+
+pub(super) async fn packet_with_slab(
+    r: &mut (impl AsyncRead + Unpin),
+    fixed: Option<&Target>,
+    slab: &mut BytesMut,
+) -> Result<Packet> {
+    let target = match fixed {
+        Some(t) => t.clone(),
+        None => destination(r).await?,
+    };
+    let len = usize::from(r.read_u16().await?);
+    let data = if len == 0 {
+        Bytes::new()
+    } else {
+        slab.clear();
+        if slab.capacity() < len {
+            slab.reserve(len.max(PACKET_SLAB_CAP));
+        }
+        let mut remaining = len;
+        while remaining > 0 {
+            let n = r.read_buf(&mut (&mut *slab).limit(remaining)).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "early eof reading SMUX UDP packet payload",
+                )
+                .into());
+            }
+            remaining -= n;
+        }
+        slab.split_to(len).freeze()
+    };
+    Ok(Packet { target, data })
+}
+
 pub(crate) async fn packet(
     r: &mut (impl AsyncRead + Unpin),
     fixed: Option<&Target>,
@@ -536,7 +572,10 @@ pub(crate) async fn packet(
     };
     let mut data = vec![0; r.read_u16().await? as usize];
     r.read_exact(&mut data).await?;
-    Ok(Packet { target, data })
+    Ok(Packet {
+        target,
+        data: Bytes::from(data),
+    })
 }
 
 pub(crate) fn datagram_into(target: Option<&Target>, data: &[u8], out: &mut Vec<u8>) -> Result<()> {

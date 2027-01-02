@@ -21,6 +21,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use bytes::BytesMut;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Semaphore, mpsc};
@@ -366,7 +367,8 @@ where
     let (replies, mut down) = mpsc::channel::<udp::Packet>(16);
     let activity = udp::Activity::new();
     let upload = async {
-        while let Ok(packet) = wire::packet(&mut read, fixed.as_ref()).await {
+        let mut slab = BytesMut::new();
+        while let Ok(packet) = wire::packet_with_slab(&mut read, fixed.as_ref(), &mut slab).await {
             activity.touch();
             if tx.send(packet).await.is_err() {
                 break;
