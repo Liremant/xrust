@@ -3950,6 +3950,7 @@ impl StreamSettings {
                     );
                     let mut tls_settings = self.take_tls_settings()?;
                     tls_settings.ktls |= self.sockopt.ktls;
+                    self.sockopt.ktls |= tls_settings.ktls;
                     let tls = tls_settings.compile()?;
                     Ok(Transport::HttpUpgradeTls { tls, settings })
                 }
@@ -4002,6 +4003,7 @@ impl StreamSettings {
                 );
                 let mut tls_settings = self.take_tls_settings()?;
                 tls_settings.ktls |= self.sockopt.ktls;
+                self.sockopt.ktls |= tls_settings.ktls;
                 let tls = tls_settings.compile()?;
                 Ok(Transport::WebSocketTls { tls, settings })
             }
@@ -4116,6 +4118,7 @@ impl StreamSettings {
                     });
                 }
                 tls.ktls |= self.sockopt.ktls;
+                self.sockopt.ktls |= tls.ktls;
                 Ok(Transport::Tls {
                     tls: tls.compile()?,
                     xhttp,

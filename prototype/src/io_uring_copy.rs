@@ -1335,8 +1335,8 @@ mod tests {
 
     #[tokio::test]
     async fn fallback_relay_over_duplex_streams() -> io::Result<()> {
-        let (mut client_a, mut relay_a) = tokio::io::duplex(8 * 1024);
-        let (mut relay_b, mut client_b) = tokio::io::duplex(8 * 1024);
+        let (client_a, mut relay_a) = tokio::io::duplex(8 * 1024);
+        let (mut relay_b, client_b) = tokio::io::duplex(8 * 1024);
 
         let up_payload: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
         let down_payload: Vec<u8> = (0..49_152).map(|i| ((i * 7) % 241) as u8).collect();

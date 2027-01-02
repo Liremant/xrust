@@ -272,9 +272,44 @@ impl TlsInputBuffer for Input {
     }
 }
 
+/// Per-side metadata extraction needed when transitioning from userspace rustls
+/// to Linux kernel TLS (`SOL_TLS` / `TLS_TX` + `TLS_RX`).
+pub trait KtlsSide: SideData {
+    fn extract_server_name(&self) -> Option<Box<str>>;
+}
+
+impl KtlsSide for ServerSide {
+    fn extract_server_name(&self) -> Option<Box<str>> {
+        self.server_name()
+            .map(|name| Box::<str>::from(name.as_ref()))
+    }
+}
+
+impl KtlsSide for ClientSide {
+    fn extract_server_name(&self) -> Option<Box<str>> {
+        None
+    }
+}
+
+struct KtlsMetadata {
+    version: rustls::enums::ProtocolVersion,
+    cipher_suite: rustls::SupportedCipherSuite,
+    kx_group: Option<rustls::crypto::kx::NamedGroup>,
+    alpn: Option<Box<str>>,
+    server_name: Option<Box<str>>,
+}
+
+enum TlsState<Side: SideData> {
+    Userspace(Box<Connection<Side, Tcp>>),
+    /// Bidirectional kernel TLS (`TLS_TX` + `TLS_RX`) is installed on `self.socket`.
+    Ktls(Box<KtlsMetadata>),
+    /// Post-extraction failure sentinel; all subsequent I/O fails cleanly.
+    Failed,
+}
+
 pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
     socket: Io,
-    conn: Box<Connection<Side, Tcp>>,
+    conn: TlsState<Side>,
     input: Input,
     plaintext: Vec<u8>,
     plaintext_offset: usize,
@@ -283,6 +318,7 @@ pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
     direct_read: Arc<AtomicBool>,
     direct_write: Arc<AtomicBool>,
     splice_boundary: Option<Arc<AtomicBool>>,
+    secret_extraction_enabled: bool,
     closing: bool,
 }
 
@@ -334,14 +370,19 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
         conn.set_reality_server_hello_template(&flight.server_hello)
             .and_then(|()| conn.set_reality_record_shape(flight.shape))
             .map_err(io::Error::other)?;
-        Self::handshake(socket, preface, conn, Vec::new(), fragment).await
+        Self::handshake(socket, preface, conn, Vec::new(), fragment, false).await
     }
 
     /// Queues the empty records a target would send after its handshake.
     pub async fn send_padding(&mut self, record_lengths: &[usize]) -> io::Result<()> {
+        let TlsState::Userspace(conn) = &mut self.conn else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "cannot send REALITY padding when kTLS is active",
+            ));
+        };
         for &length in record_lengths {
-            self.conn
-                .send_reality_padding(length, &mut self.outgoing)
+            conn.send_reality_padding(length, &mut self.outgoing)
                 .map_err(io::Error::other)?;
         }
         self.flush().await
@@ -363,12 +404,14 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
         preface: Vec<u8>,
         fragment: Option<&Fragment>,
     ) -> io::Result<Self> {
+        let secret_extraction_enabled = config.enable_secret_extraction;
         Self::handshake(
             socket,
             preface,
             Connection::new(config).map_err(io::Error::other)?,
             Vec::new(),
             fragment,
+            secret_extraction_enabled,
         )
         .await
     }
@@ -409,6 +452,25 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
     /// The first bytes from the client, still unread afterwards.
     pub async fn peek(&mut self) -> io::Result<&[u8]> {
         while self.plaintext_offset == self.plaintext.len() {
+            if matches!(self.conn, TlsState::Ktls(_)) {
+                if self.plaintext.capacity() == 0 {
+                    self.plaintext = take_tls_buf(MIN_READ);
+                }
+                self.plaintext.clear();
+                self.plaintext_offset = 0;
+                let got = std::future::poll_fn(|cx| {
+                    let spare = self.plaintext.spare_capacity_mut();
+                    let mut buf = ReadBuf::uninit(spare);
+                    ready!(Pin::new(&mut self.socket).poll_read(cx, &mut buf))?;
+                    Poll::Ready(Ok::<usize, io::Error>(buf.filled().len()))
+                })
+                .await?;
+                // SAFETY: `poll_read` initialized `got` bytes at the start of `spare`.
+                unsafe {
+                    self.plaintext.set_len(got);
+                }
+                break;
+            }
             std::future::poll_fn(|cx| self.poll_flush_pending(cx)).await?;
             if !std::future::poll_fn(|cx| self.poll_record(cx)).await? {
                 break;
@@ -418,17 +480,15 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
     }
 
     pub fn server_name(&self) -> &str {
-        self.conn
-            .side()
-            .server_name()
-            .map_or("", |name| name.as_ref())
+        match &self.conn {
+            TlsState::Userspace(conn) => conn.side().server_name().map_or("", |name| name.as_ref()),
+            TlsState::Ktls(meta) => meta.server_name.as_deref().unwrap_or(""),
+            TlsState::Failed => "",
+        }
     }
 
     pub fn alpn(&self) -> &str {
-        self.conn
-            .alpn_protocol()
-            .and_then(|protocol| std::str::from_utf8(protocol.as_ref()).ok())
-            .unwrap_or("")
+        self.alpn_protocol().unwrap_or("")
     }
 }
 
@@ -467,39 +527,102 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ClientSide, Io> {
         name: ServerName<'static>,
         fragment: Option<&Fragment>,
     ) -> io::Result<Self> {
+        let secret_extraction_enabled = config.enable_secret_extraction;
         let mut hello = Vec::new();
         let conn = config
             .connect(name)
             .build(&mut hello)
             .map_err(io::Error::other)?;
-        Self::handshake(socket, Vec::new(), conn, hello, fragment).await
+        Self::handshake(
+            socket,
+            Vec::new(),
+            conn,
+            hello,
+            fragment,
+            secret_extraction_enabled,
+        )
+        .await
     }
 }
 
 impl<Side: SideData, Io> TlsStream<Side, Io> {
+    /// Whether bidirectional Linux kernel TLS (`TLS_TX` + `TLS_RX`) is active.
+    pub fn is_ktls_active(&self) -> bool {
+        matches!(self.conn, TlsState::Ktls(_))
+    }
+
+    pub(crate) fn read_boundary(&self) -> bool {
+        self.plaintext_offset == self.plaintext.len() && self.input.pending() == 0
+    }
+
+    /// Platform-independent precondition check for safe kTLS secret extraction.
+    pub(crate) fn can_extract_ktls_preconditions(&self) -> bool {
+        if !self.secret_extraction_enabled {
+            return false;
+        }
+        let TlsState::Userspace(conn) = &self.conn else {
+            return false;
+        };
+        if conn.is_handshaking()
+            || self.closing
+            || self.direct_read.load(Ordering::Relaxed)
+            || self.direct_write.load(Ordering::Relaxed)
+            || self.input.pending() != 0
+            || self.write_offset < self.outgoing.len()
+            || self.plaintext_offset != self.plaintext.len()
+        {
+            return false;
+        }
+        let (Some(version), Some(suite)) =
+            (conn.protocol_version(), conn.negotiated_cipher_suite())
+        else {
+            return false;
+        };
+        crate::ktls::is_supported_version_and_cipher(version, suite)
+    }
+
     /// The key exchange group negotiated during the TLS handshake, if known.
     pub fn negotiated_key_exchange_group(&self) -> Option<rustls::crypto::kx::NamedGroup> {
-        self.conn
-            .negotiated_key_exchange_group()
-            .map(|group| group.name())
+        match &self.conn {
+            TlsState::Userspace(conn) => conn
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            TlsState::Ktls(meta) => meta.kx_group,
+            TlsState::Failed => None,
+        }
     }
 
     pub fn protocol_version(&self) -> Option<rustls::enums::ProtocolVersion> {
-        self.conn.protocol_version()
+        match &self.conn {
+            TlsState::Userspace(conn) => conn.protocol_version(),
+            TlsState::Ktls(meta) => Some(meta.version),
+            TlsState::Failed => None,
+        }
     }
 
     pub fn negotiated_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
-        self.conn.negotiated_cipher_suite()
+        match &self.conn {
+            TlsState::Userspace(conn) => conn.negotiated_cipher_suite(),
+            TlsState::Ktls(meta) => Some(meta.cipher_suite),
+            TlsState::Failed => None,
+        }
     }
 
     pub fn alpn_protocol(&self) -> Option<&str> {
-        self.conn
-            .alpn_protocol()
-            .and_then(|protocol| std::str::from_utf8(protocol.as_ref()).ok())
+        match &self.conn {
+            TlsState::Userspace(conn) => conn
+                .alpn_protocol()
+                .and_then(|protocol| std::str::from_utf8(protocol.as_ref()).ok()),
+            TlsState::Ktls(meta) => meta.alpn.as_deref(),
+            TlsState::Failed => None,
+        }
     }
 
     pub fn peer_certificates(&self) -> Vec<Vec<u8>> {
-        let Some(identity) = self.conn.peer_identity() else {
+        let TlsState::Userspace(conn) = &self.conn else {
+            return Vec::new();
+        };
+        let Some(identity) = conn.peer_identity() else {
             return Vec::new();
         };
         match &**identity {
@@ -517,7 +640,7 @@ impl<Side: SideData, Io> TlsStream<Side, Io> {
 
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
     pub fn direct_write_switch(&self) -> Option<DirectWrite> {
-        (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
+        (self.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
             DirectWrite {
                 switch: Arc::clone(&self.direct_write),
                 socket: None,
@@ -531,10 +654,29 @@ impl<Side: SideData> TlsStream<Side, TcpStream> {
         &self.socket
     }
 
+    /// Whether this stream can be unwrapped into a raw kTLS-offloaded `TcpStream`
+    /// for zero-copy `splice(2)` relay.
+    pub fn can_unwrap_ktls_socket(&self) -> bool {
+        self.is_ktls_active()
+            && self.read_boundary()
+            && self.write_offset == self.outgoing.len()
+            && !self.closing
+    }
+
+    /// Unwraps the underlying `TcpStream` when bidirectional kTLS is active and
+    /// all userspace buffers are drained.
+    pub fn into_ktls_socket(self) -> Option<TcpStream> {
+        if self.can_unwrap_ktls_socket() {
+            Some(self.socket)
+        } else {
+            None
+        }
+    }
+
     /// `None` unless the outer connection is TLS 1.3, as Vision requires.
     /// `shared` is the descriptor a [`SpliceReader`] already has, if any.
     pub fn direct_write(&self, shared: Option<Arc<std::net::TcpStream>>) -> Option<DirectWrite> {
-        (self.conn.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
+        (self.protocol_version() == Some(rustls::enums::ProtocolVersion::TLSv1_3)).then(|| {
             DirectWrite {
                 switch: Arc::clone(&self.direct_write),
                 // Only splice needs its own handle on the socket.
@@ -549,6 +691,109 @@ impl<Side: SideData> TlsStream<Side, TcpStream> {
     }
 }
 
+impl<Side: KtlsSide> TlsStream<Side, TcpStream> {
+    /// Checks whether all platform, kernel, cipher, and buffer preconditions
+    /// allow attempting kTLS secret extraction without risking userspace fallback.
+    pub fn can_attempt_ktls(&self) -> bool {
+        if !cfg!(target_os = "linux") || !crate::ktls::kernel_supported() {
+            return false;
+        }
+        if !self.can_extract_ktls_preconditions() {
+            return false;
+        }
+        self.protocol_version()
+            .zip(self.negotiated_cipher_suite())
+            .is_some_and(|(version, suite)| crate::ktls::is_cipher_usable_on_kernel(version, suite))
+    }
+
+    /// Attempts to extract TLS traffic secrets from `rustls::Connection` and
+    /// install bidirectional Linux kTLS (`TLS_TX` + `TLS_RX`) on `self.socket`.
+    ///
+    /// Returns `true` when bidirectional kTLS is active. On non-Linux hosts,
+    /// unsupported kernels/ciphers, or when userspace buffers are non-empty,
+    /// returns `false` without consuming `rustls::Connection` so the stream
+    /// stays in userspace TLS.
+    ///
+    /// **Safety**: Callers MUST NEVER invoke this on REALITY or Vision streams.
+    pub fn try_activate_ktls(&mut self) -> bool {
+        if !self.can_attempt_ktls() {
+            return false;
+        }
+        let meta = match &self.conn {
+            TlsState::Userspace(conn) => {
+                let (Some(version), Some(cipher_suite)) =
+                    (conn.protocol_version(), conn.negotiated_cipher_suite())
+                else {
+                    return false;
+                };
+                KtlsMetadata {
+                    version,
+                    cipher_suite,
+                    kx_group: conn
+                        .negotiated_key_exchange_group()
+                        .map(|group| group.name()),
+                    alpn: conn
+                        .alpn_protocol()
+                        .and_then(|protocol| std::str::from_utf8(protocol.as_ref()).ok())
+                        .map(Box::<str>::from),
+                    server_name: conn.side().extract_server_name(),
+                }
+            }
+            _ => return false,
+        };
+
+        let TlsState::Userspace(conn) = std::mem::replace(&mut self.conn, TlsState::Failed) else {
+            return false;
+        };
+
+        let secrets = match (*conn).dangerous_extract_secrets() {
+            Ok(secrets) => secrets,
+            Err(err) => {
+                crate::log::warn(
+                    "transport/internet/tls",
+                    &format!("kTLS secret extraction failed: {err}"),
+                );
+                return false;
+            }
+        };
+
+        match crate::ktls::try_enable_ktls_from_secrets(&self.socket, meta.version, secrets) {
+            Ok(state) if state.is_bidirectional() => {
+                self.input.start = self.input.filled;
+                self.input.release();
+                release_tls_buf(&mut self.plaintext);
+                self.plaintext_offset = 0;
+                release_tls_buf(&mut self.outgoing);
+                self.write_offset = 0;
+                self.conn = TlsState::Ktls(Box::new(meta));
+                if let Some(at_boundary) = &self.splice_boundary {
+                    at_boundary.store(self.read_boundary(), Ordering::Relaxed);
+                }
+                true
+            }
+            Ok(state) => {
+                crate::ktls::latch_cipher_unsupported(meta.version, meta.cipher_suite);
+                crate::log::warn(
+                    "transport/internet/tls",
+                    &format!(
+                        "kTLS could not activate bidirectionally ({state:?}); disabling kTLS for {:?}/{:?}",
+                        meta.version,
+                        meta.cipher_suite.suite()
+                    ),
+                );
+                false
+            }
+            Err(err) => {
+                crate::log::warn(
+                    "transport/internet/tls",
+                    &format!("kTLS socket configuration failed: {err}"),
+                );
+                false
+            }
+        }
+    }
+}
+
 impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side, Io> {
     async fn handshake(
         socket: Io,
@@ -556,10 +801,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         conn: Connection<Side, Tcp>,
         outgoing: Vec<u8>,
         mut fragment: Option<&Fragment>,
+        secret_extraction_enabled: bool,
     ) -> io::Result<Self> {
         let mut stream = Self {
             socket,
-            conn: Box::new(conn),
+            conn: TlsState::Userspace(Box::new(conn)),
             input: Input::new(preface),
             plaintext: Vec::new(),
             plaintext_offset: 0,
@@ -568,10 +814,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             direct_read: Arc::new(AtomicBool::new(false)),
             direct_write: Arc::new(AtomicBool::new(false)),
             splice_boundary: None,
+            secret_extraction_enabled,
             closing: false,
         };
         stream.flush_hello(&mut fragment).await?;
-        while stream.conn.is_handshaking() {
+        while matches!(&stream.conn, TlsState::Userspace(conn) if conn.is_handshaking()) {
             match std::future::poll_fn(|cx| stream.poll_record(cx)).await {
                 Ok(true) => {}
                 Ok(false) => return Err(ErrorKind::UnexpectedEof.into()),
@@ -623,10 +870,6 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             self.plaintext.clear();
             self.plaintext_offset = 0;
         }
-    }
-
-    fn read_boundary(&self) -> bool {
-        self.plaintext_offset == self.plaintext.len() && self.input.pending() == 0
     }
 
     fn release_idle_buffers(&mut self) {
@@ -699,7 +942,13 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         self.plaintext_offset = 0;
         input.end = input.record + size;
         let end = input.end;
-        let mut handler = self.conn.read_tls(input, &mut self.outgoing);
+        let TlsState::Userspace(conn) = &mut self.conn else {
+            return Poll::Ready(Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "kTLS activation failed after secret extraction",
+            )));
+        };
+        let mut handler = conn.read_tls(input, &mut self.outgoing);
         let mut tls_err = None;
         while let Some(payload) = handler.next_payload() {
             let payload = match payload {
@@ -759,6 +1008,12 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             self.outgoing
                 .reserve_exact(target.saturating_sub(self.outgoing.len()));
         }
+        let TlsState::Userspace(conn) = &mut self.conn else {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "kTLS activation failed after secret extraction",
+            ));
+        };
         let mut start = 0;
         while start < size {
             let mut end = (start + WRITE_RECORD).min(size);
@@ -769,8 +1024,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
                 [single] => rustls::crypto::cipher::OutboundPlain::Single(&single[start..end]),
                 _ => rustls::crypto::cipher::OutboundPlain::Multiple { chunks, start, end },
             };
-            self.conn
-                .write(plaintext, &mut self.outgoing)
+            conn.write(plaintext, &mut self.outgoing)
                 .map_err(io::Error::other)?;
             start = end;
         }
@@ -815,6 +1069,28 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
         let start = dst.filled().len();
         if this.plaintext_offset != this.plaintext.len() {
             this.take_plaintext(dst);
+            if matches!(this.conn, TlsState::Ktls(_)) {
+                if this.plaintext_offset == this.plaintext.len() && this.plaintext.capacity() > 0 {
+                    release_tls_buf(&mut this.plaintext);
+                    this.plaintext_offset = 0;
+                }
+                this.note_boundary();
+                return Poll::Ready(Ok(()));
+            }
+        }
+        match &this.conn {
+            TlsState::Ktls(_) => {
+                let res = Pin::new(&mut this.socket).poll_read(cx, dst);
+                this.note_boundary();
+                return res;
+            }
+            TlsState::Failed => {
+                return Poll::Ready(Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "kTLS activation failed after secret extraction",
+                )));
+            }
+            TlsState::Userspace(_) => {}
         }
         while this.plaintext_offset == this.plaintext.len() && dst.filled().len() == start {
             if this.direct_read.load(Ordering::Relaxed) {
@@ -883,6 +1159,16 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         src: &[u8],
     ) -> Poll<io::Result<usize>> {
         let stream = &mut *self;
+        match &stream.conn {
+            TlsState::Ktls(_) => return Pin::new(&mut stream.socket).poll_write(cx, src),
+            TlsState::Failed => {
+                return Poll::Ready(Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "kTLS activation failed after secret extraction",
+                )));
+            }
+            TlsState::Userspace(_) => {}
+        }
         ready!(stream.poll_flush_pending(cx))?;
         if stream.direct_write.load(Ordering::Relaxed) {
             return Pin::new(&mut stream.socket).poll_write(cx, src);
@@ -903,6 +1189,18 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
         slices: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let stream = &mut *self;
+        match &stream.conn {
+            TlsState::Ktls(_) => {
+                return Pin::new(&mut stream.socket).poll_write_vectored(cx, slices);
+            }
+            TlsState::Failed => {
+                return Poll::Ready(Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "kTLS activation failed after secret extraction",
+                )));
+            }
+            TlsState::Userspace(_) => {}
+        }
         ready!(stream.poll_flush_pending(cx))?;
         if stream.direct_write.load(Ordering::Relaxed) {
             return Pin::new(&mut stream.socket).poll_write_vectored(cx, slices);
@@ -926,21 +1224,43 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
     }
 
     fn is_write_vectored(&self) -> bool {
-        true
+        match &self.conn {
+            TlsState::Ktls(_) => self.socket.is_write_vectored(),
+            TlsState::Userspace(_) | TlsState::Failed => true,
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush_pending(cx)
+        match &self.conn {
+            TlsState::Ktls(_) => Pin::new(&mut self.socket).poll_flush(cx),
+            TlsState::Failed => Poll::Ready(Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "kTLS activation failed after secret extraction",
+            ))),
+            TlsState::Userspace(_) => self.poll_flush_pending(cx),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let stream = &mut *self;
-        if !stream.closing && !stream.direct_write.load(Ordering::Relaxed) {
-            stream
-                .conn
-                .send_close_notify(&mut stream.outgoing)
-                .map_err(io::Error::other)?;
-            stream.closing = true;
+        match &mut stream.conn {
+            TlsState::Ktls(_) => {
+                stream.closing = true;
+                return Pin::new(&mut stream.socket).poll_shutdown(cx);
+            }
+            TlsState::Failed => {
+                return Poll::Ready(Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "kTLS activation failed after secret extraction",
+                )));
+            }
+            TlsState::Userspace(conn) => {
+                if !stream.closing && !stream.direct_write.load(Ordering::Relaxed) {
+                    conn.send_close_notify(&mut stream.outgoing)
+                        .map_err(io::Error::other)?;
+                    stream.closing = true;
+                }
+            }
         }
         ready!(stream.poll_flush_pending(cx))?;
         Pin::new(&mut stream.socket).poll_shutdown(cx)
@@ -1026,6 +1346,7 @@ mod receive_tests {
         let (server, client) = tokio::join!(
             async {
                 let socket = Counted(listener.accept().await.unwrap().0, counter);
+                let secret_extraction = server.enable_secret_extraction;
                 let conn = Connection::new(Arc::new(server)).unwrap();
                 TlsStream::<ServerSide, Counted>::handshake(
                     socket,
@@ -1033,6 +1354,7 @@ mod receive_tests {
                     conn,
                     Vec::new(),
                     None,
+                    secret_extraction,
                 )
                 .await
                 .unwrap()
@@ -1471,5 +1793,130 @@ mod receive_tests {
     #[test]
     fn write_record_matches_standard_16kib_tls_record_size() {
         assert_eq!(WRITE_RECORD + 17, 16_384);
+    }
+
+    async fn tcp_pair(
+        enable_secret_extraction: bool,
+    ) -> (TlsStream<ServerSide>, TlsStream<ClientSide>) {
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let mut server = ServerConfig::builder(provider.clone())
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                key,
+            )
+            .unwrap();
+        server.send_tls13_tickets = rustls::server::Tls13Tickets { default: 0, max: 0 };
+        server.enable_secret_extraction = enable_secret_extraction;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let mut client = ClientConfig::builder(provider)
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+            .unwrap();
+        client.enable_secret_extraction = enable_secret_extraction;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (server, client) = tokio::join!(
+            async {
+                let (socket, _) = listener.accept().await.unwrap();
+                TlsStream::accept_masked(socket, Arc::new(server), Vec::new(), None)
+                    .await
+                    .unwrap()
+            },
+            async {
+                let socket = TcpStream::connect(address).await.unwrap();
+                let name = ServerName::try_from("example.test").unwrap();
+                TlsStream::connect(socket, Arc::new(client), name)
+                    .await
+                    .unwrap()
+            }
+        );
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn ktls_activation_preconditions_and_userspace_fallback() {
+        // 1. Without `enable_secret_extraction`, kTLS preconditions MUST reject activation
+        //    and leave the connection fully functional in userspace TLS.
+        let (mut server_disabled, mut client_disabled) = tcp_pair(false).await;
+        assert!(!server_disabled.can_extract_ktls_preconditions());
+        assert!(!client_disabled.can_extract_ktls_preconditions());
+        assert!(!server_disabled.try_activate_ktls());
+        assert!(!client_disabled.try_activate_ktls());
+        assert!(!server_disabled.is_ktls_active());
+        assert!(!client_disabled.is_ktls_active());
+
+        client_disabled
+            .write_all(b"userspace-still-works")
+            .await
+            .unwrap();
+        client_disabled.flush().await.unwrap();
+        let mut got = [0u8; 21];
+        server_disabled.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"userspace-still-works");
+
+        // 2. With `enable_secret_extraction`, clean post-handshake streams satisfy
+        //    preconditions, while Vision (`direct_read`), pending input, or closing
+        //    streams MUST refuse kTLS activation.
+        let (mut server, mut client) = tcp_pair(true).await;
+        assert!(server.can_extract_ktls_preconditions());
+        assert!(client.can_extract_ktls_preconditions());
+
+        server.direct_read_control().store(true, Ordering::Relaxed);
+        assert!(
+            !server.can_extract_ktls_preconditions(),
+            "Vision direct_read MUST block kTLS activation"
+        );
+        server.direct_read_control().store(false, Ordering::Relaxed);
+        assert!(server.can_extract_ktls_preconditions());
+
+        server.closing = true;
+        assert!(!server.can_extract_ktls_preconditions());
+        server.closing = false;
+
+        server.plaintext = vec![1, 2, 3];
+        server.plaintext_offset = 0;
+        assert!(!server.can_extract_ktls_preconditions());
+        server.plaintext.clear();
+
+        // 3. Attempting activation on non-Linux falls back cleanly to userspace TLS;
+        //    on Linux with kernel kTLS support, activates bidirectionally and transfers data.
+        let server_ktls = server.try_activate_ktls();
+        let client_ktls = client.try_activate_ktls();
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!server_ktls);
+            assert!(!client_ktls);
+            assert!(!server.is_ktls_active());
+            assert!(!client.is_ktls_active());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(server_ktls, server.is_ktls_active());
+            assert_eq!(client_ktls, client.is_ktls_active());
+            if server_ktls {
+                assert!(server.read_boundary());
+                assert!(server.can_unwrap_ktls_socket());
+            }
+        }
+
+        client.write_all(b"after-ktls-attempt").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf = [0u8; 18];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"after-ktls-attempt");
+
+        server.write_all(b"reply-ok").await.unwrap();
+        server.flush().await.unwrap();
+        let mut reply = [0u8; 8];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply-ok");
     }
 }

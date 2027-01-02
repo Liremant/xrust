@@ -915,6 +915,7 @@ impl ConfigReloader {
                             config_users,
                             &removed_users,
                         );
+                        self.state.prune_removed_users(&tag, config_users);
                     }
                     let mut updated = inbound;
                     updated.users = existing_users.clone();
@@ -982,10 +983,16 @@ impl ConfigReloader {
             summary.inbounds_updated += 1;
         }
         for (tag, (kind, sockets)) in replacements {
-            if let RunningKind::Vless { ref live, .. } = kind
-                && let Some(ptr) = vless_tls_ptr(&live.read().unwrap())
+            if let RunningKind::Vless {
+                ref live,
+                ref config_users,
+                ..
+            } = kind
             {
-                newly_constructed_tls.insert(ptr);
+                self.state.prune_removed_users(&tag, config_users);
+                if let Some(ptr) = vless_tls_ptr(&live.read().unwrap()) {
+                    newly_constructed_tls.insert(ptr);
+                }
             }
             self.start_bound(mgr, tag, kind, sockets);
             summary.inbounds_added += 1;
@@ -1073,6 +1080,11 @@ impl ConfigReloader {
             .write()
             .unwrap()
             .retain(|tag| desired_tags.contains(tag));
+        self.state
+            .removed_users
+            .write()
+            .unwrap()
+            .retain(|tag, _| desired_tags.contains(tag));
         Ok(summary)
     }
 
@@ -4833,5 +4845,116 @@ mod tests {
 
         reloader.stop_all().await;
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reload_prunes_removed_users_absent_from_new_config() {
+        let _log = crate::log::test_log_guard();
+        let vless_port = free_tcp_port();
+        let keep_user = uuid::Uuid::new_v4();
+        let removed_still_in_cfg = uuid::Uuid::new_v4();
+        let removed_dropped_from_cfg = uuid::Uuid::new_v4();
+
+        let make_cfg = |clients: serde_json::Value| {
+            serde_json::json!({
+                "inbounds": [
+                    {
+                        "tag": "vless-prune",
+                        "listen": "127.0.0.1",
+                        "port": vless_port,
+                        "protocol": "vless",
+                        "settings": {
+                            "decryption": "none",
+                            "clients": clients
+                        },
+                        "streamSettings": {"network": "tcp", "security": "none"}
+                    }
+                ],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            })
+        };
+
+        let initial_cfg = make_cfg(serde_json::json!([
+            {"id": keep_user.to_string(), "email": "keep@test"},
+            {"id": removed_still_in_cfg.to_string(), "email": "still@test"},
+            {"id": removed_dropped_from_cfg.to_string(), "email": "drop@test"}
+        ]));
+        let (reloader, state, _backend) = start_reloader_from_json(&initial_cfg).await;
+
+        let key_keep = crate::state::user_key(keep_user);
+        let key_still = crate::state::user_key(removed_still_in_cfg);
+        let key_drop = crate::state::user_key(removed_dropped_from_cfg);
+
+        // Simulate gRPC RemoveUser for both `removed_still_in_cfg` and `removed_dropped_from_cfg`.
+        {
+            let users = state
+                .inbounds
+                .read()
+                .unwrap()
+                .get("vless-prune")
+                .cloned()
+                .unwrap();
+            let mut guard = users.write().unwrap();
+            guard.remove(&key_still);
+            guard.remove(&key_drop);
+        }
+        {
+            let mut removed = state.removed_users.write().unwrap();
+            let set = removed.entry("vless-prune".to_owned()).or_default();
+            set.insert(key_still);
+            set.insert(key_drop);
+        }
+
+        // Reload 1: `removed_dropped_from_cfg` is no longer in the config;
+        // `removed_still_in_cfg` is still listed in the config so it stays suppressed.
+        let reload1_cfg = make_cfg(serde_json::json!([
+            {"id": keep_user.to_string(), "email": "keep@test"},
+            {"id": removed_still_in_cfg.to_string(), "email": "still@test"}
+        ]));
+        reloader.reload_value(reload1_cfg).await.unwrap();
+
+        {
+            let users = state
+                .inbounds
+                .read()
+                .unwrap()
+                .get("vless-prune")
+                .cloned()
+                .unwrap();
+            let guard = users.read().unwrap();
+            assert!(guard.contains_key(&key_keep));
+            assert!(
+                !guard.contains_key(&key_still),
+                "tombstoned user still in config must not be resurrected"
+            );
+            assert!(!guard.contains_key(&key_drop));
+        }
+        {
+            let removed = state.removed_users.read().unwrap();
+            let set = removed
+                .get("vless-prune")
+                .expect("still-present tombstoned user should remain tracked");
+            assert!(set.contains(&key_still));
+            assert!(
+                !set.contains(&key_drop),
+                "UUID dropped from config must be pruned from removed_users"
+            );
+        }
+
+        // Reload 2: `removed_still_in_cfg` is now also gone from config -> outer map entry removed.
+        let reload2_cfg = make_cfg(serde_json::json!([
+            {"id": keep_user.to_string(), "email": "keep@test"}
+        ]));
+        reloader.reload_value(reload2_cfg).await.unwrap();
+        assert!(
+            !state
+                .removed_users
+                .read()
+                .unwrap()
+                .contains_key("vless-prune"),
+            "empty removed_users tag entry must be pruned after reload"
+        );
+
+        reloader.stop_all().await;
     }
 }

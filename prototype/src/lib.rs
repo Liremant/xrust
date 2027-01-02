@@ -794,10 +794,6 @@ pub async fn run_cli() -> Result<()> {
             services.spawn(async move { handle.await? });
         }
     }
-    for inbound in std::mem::take(&mut config.masque) {
-        let traffic = config.state.stats.clone();
-        services.spawn(async move { inbound.serve(traffic).await });
-    }
     for inbound in std::mem::take(&mut config.shadowquic) {
         let inbound = Arc::new(inbound);
         let mut endpoints = Vec::with_capacity(inbound.addresses.len());
@@ -2115,7 +2111,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .await
         }
         Transport::WebSocketTls { tls, settings } => {
-            let stream = timeout(
+            let mut stream = timeout(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
@@ -2125,6 +2121,12 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
+            if inbound.socket_options.ktls
+                && let Some(tcp_tls) =
+                    (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+            {
+                tcp_tls.try_activate_ktls();
+            }
             let (stream, forwarded_ip) = timeout(
                 CONNECT_TIMEOUT,
                 ws::accept(
@@ -2147,7 +2149,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .await
         }
         Transport::HttpUpgradeTls { tls, settings } => {
-            let stream = timeout(
+            let mut stream = timeout(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
@@ -2157,6 +2159,12 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
+            if inbound.socket_options.ktls
+                && let Some(tcp_tls) =
+                    (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+            {
+                tcp_tls.try_activate_ktls();
+            }
             Box::pin(upgrade_session(
                 stream, settings, peer, listener, inbound, backend, traffic,
             ))
@@ -2164,7 +2172,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         Transport::Http3 { .. } => bail!("an HTTP/3 inbound takes no TCP connections"),
         Transport::Tls { tls, xhttp, grpc } => {
-            let stream = timeout(
+            let mut stream = timeout(
                 CONNECT_TIMEOUT,
                 TlsStream::accept_masked(
                     socket,
@@ -2174,6 +2182,13 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ),
             )
             .await??;
+            if (xhttp.is_some() || grpc.is_some())
+                && inbound.socket_options.ktls
+                && let Some(tcp_tls) =
+                    (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+            {
+                tcp_tls.try_activate_ktls();
+            }
             if let Some(settings) = xhttp {
                 return Box::pin(xhttp_session(
                     stream,
@@ -2924,7 +2939,7 @@ pub(crate) async fn vless_session(
 
 #[allow(clippy::too_many_arguments)]
 async fn vless_session_with_user(
-    stream: impl Tunnel,
+    mut stream: impl Tunnel,
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
@@ -2935,6 +2950,13 @@ async fn vless_session_with_user(
     prefetched_user: Option<(Uuid, state::User)>,
 ) -> Result<()> {
     if let Some(decryption) = &inbound.decryption {
+        if inbound.socket_options.ktls
+            && !matches!(inbound.transport, Transport::Reality { .. })
+            && let Some(tcp_tls) =
+                (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+        {
+            tcp_tls.try_activate_ktls();
+        }
         let deadline = request_timeout(&inbound.transport, &traffic.policy)
             .map(|limit| Instant::now() + limit);
         let encrypted = Box::pin(before(deadline, decryption.handshake(stream))).await??;
@@ -3055,6 +3077,15 @@ async fn vless_session_inner(
         (command == 4) == user.reverse_tag.is_some(),
         "VLESS reverse account/command mismatch"
     );
+    // Activate kernel TLS offload only after confirming Vision is NOT active
+    // and this is a standard TLS (never REALITY) TCP inbound.
+    if !vision
+        && inbound.socket_options.ktls
+        && !matches!(inbound.transport, Transport::Reality { .. })
+        && let Some(tcp_tls) = (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
+    {
+        tcp_tls.try_activate_ktls();
+    }
     let target = match command {
         1 | 2 => {
             let target = target.context("missing VLESS target")?;
@@ -4103,13 +4134,23 @@ async fn relay_plain_tcp_with_reply(
 ) -> Result<()> {
     let policy = origin.meter().policy().clone();
     let progress = half_close::Progress::default();
+    let can_splice_client = (&stream as &dyn std::any::Any).is::<TcpStream>()
+        || (&stream as &dyn std::any::Any)
+            .downcast_ref::<TlsStream>()
+            .is_some_and(TlsStream::can_unwrap_ktls_socket);
     if splice::enabled()
-        && (&stream as &dyn std::any::Any).is::<TcpStream>()
+        && can_splice_client
         && (&**origin.inner() as &dyn std::any::Any).is::<TcpStream>()
     {
-        let client: TcpStream = *(Box::new(stream) as Box<dyn std::any::Any>)
-            .downcast::<TcpStream>()
-            .unwrap();
+        let boxed = Box::new(stream) as Box<dyn std::any::Any>;
+        let client: TcpStream = match boxed.downcast::<TcpStream>() {
+            Ok(tcp) => *tcp,
+            Err(boxed) => boxed
+                .downcast::<TlsStream>()
+                .unwrap()
+                .into_ktls_socket()
+                .unwrap(),
+        };
         let (boxed_origin, meter) = origin.into_parts();
         let mut remote: TcpStream = *(boxed_origin as Box<dyn std::any::Any>)
             .downcast::<TcpStream>()
@@ -4790,10 +4831,21 @@ async fn relay_sniffed_tcp_level(
             policy.uplink_only_timeout(),
         );
         half_close::until_idle(relay, progress, idle).await
-    } else if splice::enabled() && (&stream as &dyn std::any::Any).is::<TcpStream>() {
-        let mut client: TcpStream = *(Box::new(stream) as Box<dyn std::any::Any>)
-            .downcast::<TcpStream>()
-            .unwrap();
+    } else if splice::enabled()
+        && ((&stream as &dyn std::any::Any).is::<TcpStream>()
+            || (&stream as &dyn std::any::Any)
+                .downcast_ref::<TlsStream>()
+                .is_some_and(TlsStream::can_unwrap_ktls_socket))
+    {
+        let boxed = Box::new(stream) as Box<dyn std::any::Any>;
+        let mut client: TcpStream = match boxed.downcast::<TcpStream>() {
+            Ok(tcp) => *tcp,
+            Err(boxed) => boxed
+                .downcast::<TlsStream>()
+                .unwrap()
+                .into_ktls_socket()
+                .unwrap(),
+        };
         let progress = half_close::Progress::default();
         let (mut origin, leftover_pending) = {
             let (c_read, _) = client.split();

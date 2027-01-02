@@ -10,7 +10,7 @@
 use std::fmt;
 use std::io;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -255,6 +255,13 @@ pub struct KtlsProbeResult {
     pub ulp_listed: bool,
 }
 
+impl KtlsProbeResult {
+    /// Returns `true` when the kernel supports attaching the `tls` ULP.
+    pub const fn is_available(self) -> bool {
+        self.supported
+    }
+}
+
 /// Current kTLS offload state on a TCP socket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum KtlsState {
@@ -310,6 +317,69 @@ pub fn configure_ktls(
         return Ok(KtlsState::Inactive);
     }
     imp::configure_ktls(stream, tx, rx)
+}
+
+/// Returns `true` if `version` and `cipher_suite` are supported by Linux kTLS
+/// (`TLS 1.2` / `TLS 1.3` with `AES-128-GCM`, `AES-256-GCM`, or `ChaCha20-Poly1305`).
+pub fn is_supported_version_and_cipher(
+    version: rustls::enums::ProtocolVersion,
+    cipher_suite: rustls::SupportedCipherSuite,
+) -> bool {
+    cipher_support_bit(version, cipher_suite).is_some()
+}
+
+/// Maps a supported `(ProtocolVersion, SupportedCipherSuite)` pair to a bit in
+/// `UNSUPPORTED_CIPHER_MASK` (`{TLS1.2, TLS1.3} x {AES128, AES256, ChaCha20}`).
+fn cipher_support_bit(
+    version: rustls::enums::ProtocolVersion,
+    cipher_suite: rustls::SupportedCipherSuite,
+) -> Option<u8> {
+    let ver_shift = match version {
+        rustls::enums::ProtocolVersion::TLSv1_2 => 0u8,
+        rustls::enums::ProtocolVersion::TLSv1_3 => 3u8,
+        _ => return None,
+    };
+    use rustls::crypto::CipherSuite;
+    let cipher_idx = match cipher_suite.suite() {
+        CipherSuite::TLS13_AES_128_GCM_SHA256
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS_DHE_RSA_WITH_AES_128_GCM_SHA256 => 0u8,
+        CipherSuite::TLS13_AES_256_GCM_SHA384
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS_DHE_RSA_WITH_AES_256_GCM_SHA384 => 1u8,
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        | CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        | CipherSuite::TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => 2u8,
+        _ => return None,
+    };
+    Some(1u8 << (ver_shift + cipher_idx))
+}
+
+/// Latched bitmask of `(version, cipher)` pairs that the running kernel rejected
+/// at `setsockopt(SOL_TLS, ...)` time, preventing subsequent connections from
+/// consuming `rustls::Connection` for an unsupported kernel cipher.
+static UNSUPPORTED_CIPHER_MASK: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn is_cipher_usable_on_kernel(
+    version: rustls::enums::ProtocolVersion,
+    cipher_suite: rustls::SupportedCipherSuite,
+) -> bool {
+    let Some(bit) = cipher_support_bit(version, cipher_suite) else {
+        return false;
+    };
+    (UNSUPPORTED_CIPHER_MASK.load(Ordering::Relaxed) & bit) == 0
+}
+
+pub(crate) fn latch_cipher_unsupported(
+    version: rustls::enums::ProtocolVersion,
+    cipher_suite: rustls::SupportedCipherSuite,
+) {
+    if let Some(bit) = cipher_support_bit(version, cipher_suite) {
+        UNSUPPORTED_CIPHER_MASK.fetch_or(bit, Ordering::Relaxed);
+    }
 }
 
 /// Converts `rustls` traffic secrets for a single direction into Linux kTLS
@@ -886,5 +956,30 @@ mod tests {
         let enabled_opts: crate::config::SocketOptions =
             serde_json::from_str(r#"{"ktls": true}"#).unwrap();
         assert!(enabled_opts.ktls);
+    }
+
+    #[test]
+    fn supported_version_and_cipher_classification() {
+        let probe = probe_kernel_support();
+        assert_eq!(probe.is_available(), probe.supported);
+
+        for &suite in rustls_aws_lc_rs::DEFAULT_TLS13_CIPHER_SUITES {
+            let supported = rustls::SupportedCipherSuite::Tls13(suite);
+            assert!(is_supported_version_and_cipher(
+                rustls::enums::ProtocolVersion::TLSv1_3,
+                supported,
+            ));
+            assert!(!is_supported_version_and_cipher(
+                rustls::enums::ProtocolVersion::TLSv1_1,
+                supported,
+            ));
+        }
+        for &suite in rustls_aws_lc_rs::DEFAULT_TLS12_CIPHER_SUITES {
+            let supported = rustls::SupportedCipherSuite::Tls12(suite);
+            assert!(is_supported_version_and_cipher(
+                rustls::enums::ProtocolVersion::TLSv1_2,
+                supported,
+            ));
+        }
     }
 }

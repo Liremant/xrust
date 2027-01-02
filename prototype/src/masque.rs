@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -707,27 +707,8 @@ impl tls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 }
 
-fn build_system_roots() -> Result<tls::RootCertStore> {
-    let mut roots = tls::RootCertStore::empty();
-    let certs = crate::dns::system_certificates()?
-        .into_iter()
-        .map(|c| tls::pki_types::CertificateDer::from(c.as_ref().to_vec()));
-    let (loaded, _) = roots.add_parsable_certificates(certs);
-    ensure!(loaded != 0, "system CA bundle has no usable certificates");
-    Ok(roots)
-}
-
 pub(crate) fn load_system_roots() -> Result<Arc<tls::RootCertStore>> {
-    if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
-        return Ok(Arc::new(build_system_roots()?));
-    }
-    static ROOTS_CACHE: OnceLock<Arc<tls::RootCertStore>> = OnceLock::new();
-    if let Some(cached) = ROOTS_CACHE.get() {
-        return Ok(Arc::clone(cached));
-    }
-    let loaded = Arc::new(build_system_roots()?);
-    let _ = ROOTS_CACHE.set(Arc::clone(&loaded));
-    Ok(loaded)
+    crate::dns::system_quinn_roots()
 }
 
 fn check_auth(headers: &http::HeaderMap, expected_token: Option<&str>) -> bool {

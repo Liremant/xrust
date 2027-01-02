@@ -569,13 +569,22 @@ fn proxy_stream(
         .compile()?,
         other => bail!("unsupported socks/http outbound security {other}"),
     };
-    if let VlessSecurity::Tls { config, alpn, .. } = &mut security
+    if let VlessSecurity::Tls {
+        config,
+        reality,
+        alpn,
+        ..
+    } = &mut security
         && let Some(config) = Arc::get_mut(config)
     {
         config.alpn_protocols = alpn
             .iter()
             .map(|text| text.as_bytes().to_vec().into())
             .collect();
+        if parsed.sockopt.ktls && !*reality {
+            crate::ktls::warn_if_kernel_unsupported("outbound TLS");
+            config.enable_secret_extraction = true;
+        }
     }
     if parsed.sockopt.domain_strategy.resolves() || !parsed.sockopt.dialer_proxy.is_empty() {
         crate::log::warn(
@@ -605,6 +614,7 @@ async fn connect_proxy(
         VlessSecurity::Tls {
             config,
             name,
+            reality,
             ech_resolver,
             require_mlkem,
             ..
@@ -613,7 +623,7 @@ async fn connect_proxy(
                 Some(resolver) => resolver.resolve_config(config).await?,
                 None => config.clone(),
             };
-            let tls = TlsStream::connect_masked(tcp, tls_config, name.clone(), None).await?;
+            let mut tls = TlsStream::connect_masked(tcp, tls_config, name.clone(), None).await?;
             if *require_mlkem
                 && tls.negotiated_key_exchange_group()
                     != Some(rustls::crypto::kx::NamedGroup::X25519MLKEM768)
@@ -621,6 +631,9 @@ async fn connect_proxy(
                 bail!(
                     "outbound requires X25519MLKEM768 key exchange, but peer negotiated a classical group"
                 );
+            }
+            if sockopt.ktls && !*reality {
+                tls.try_activate_ktls();
             }
             Box::new(tls)
         }
@@ -2589,6 +2602,9 @@ struct OutboundSockopt {
     _tcp_mptcp: bool,
     #[serde(default, rename = "tcpWindowClamp")]
     _tcp_window_clamp: i32,
+    /// Opt-in Linux Kernel TLS (kTLS) offload for non-Vision, non-REALITY TLS outbounds.
+    #[serde(default)]
+    ktls: bool,
     #[serde(skip)]
     bind: Option<IpAddr>,
 }
@@ -2848,6 +2864,10 @@ impl VlessProxy {
             // only the key share of the group the server picked last time, dropping
             // X25519MLKEM768, which a Go REALITY server requires.
             cfg.resumption = rustls::client::Resumption::disabled();
+            if stream.sockopt.ktls && !*reality && !vision {
+                crate::ktls::warn_if_kernel_unsupported("outbound TLS");
+                cfg.enable_secret_extraction = true;
+            }
         }
         let finalmask = stream.finalmask.unwrap_or_default();
         let mut finalmask = finalmask;
@@ -3209,11 +3229,19 @@ impl VlessProxy {
             Some(resolver) => resolver.resolve_config(config).await?,
             None => config.clone(),
         };
-        let stream =
+        let mut stream =
             TlsStream::connect_masked(socket, tls_config, name.clone(), self.fragment.as_deref())
                 .await
                 .map_err(anyhow::Error::from)?;
         self.check_mlkem(&stream)?;
+        if self.sockopt.ktls
+            && !self.vision
+            && matches!(self.security, VlessSecurity::Tls { reality: false, .. })
+            && let Some(tcp_tls) =
+                (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream<ClientSide>>()
+        {
+            tcp_tls.try_activate_ktls();
+        }
         Ok(stream)
     }
 
@@ -3786,6 +3814,7 @@ impl EchResolver {
         )?;
         tls.alpn_protocols = fallback.alpn_protocols.clone();
         tls.resumption = rustls::client::Resumption::disabled();
+        tls.enable_secret_extraction = fallback.enable_secret_extraction;
         let arc = Arc::new(tls);
         let ttl_secs = u64::from(ttl).clamp(60, 3600);
         *guard = Some(EchCacheEntry {
@@ -5998,5 +6027,89 @@ mod send_through_tests {
                 "expected error for {bad_field}"
             );
         }
+    }
+
+    #[test]
+    fn outbound_sockopt_ktls_enables_secret_extraction_only_for_non_vision_tls() {
+        let non_vision_tls: Outbound = serde_json::from_value(json!({
+            "tag": "vless-tls-ktls",
+            "protocol": "vless",
+            "settings": {
+                "address": "example.com",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000001",
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "example.com",
+                    "pinnedPeerCertSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "sockopt": { "ktls": true }
+            }
+        }))
+        .unwrap();
+        let Egress::Vless(proxy) = Egress::compile(non_vision_tls).unwrap() else {
+            panic!("expected vless egress");
+        };
+        assert!(
+            proxy.tls_client().unwrap().enable_secret_extraction,
+            "non-Vision TLS outbound with sockopt.ktls must enable secret extraction"
+        );
+
+        let vision_tls: Outbound = serde_json::from_value(json!({
+            "tag": "vless-vision-ktls",
+            "protocol": "vless",
+            "settings": {
+                "address": "example.com",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000001",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "example.com",
+                    "pinnedPeerCertSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "sockopt": { "ktls": true }
+            }
+        }))
+        .unwrap();
+        let Egress::Vless(vision_proxy) = Egress::compile(vision_tls).unwrap() else {
+            panic!("expected vless egress");
+        };
+        assert!(
+            !vision_proxy.tls_client().unwrap().enable_secret_extraction,
+            "Vision TLS outbound MUST NEVER enable kTLS secret extraction"
+        );
+
+        let default_tls: Outbound = serde_json::from_value(json!({
+            "tag": "vless-tls-default",
+            "protocol": "vless",
+            "settings": {
+                "address": "example.com",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000001",
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "example.com",
+                    "pinnedPeerCertSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                }
+            }
+        }))
+        .unwrap();
+        let Egress::Vless(default_proxy) = Egress::compile(default_tls).unwrap() else {
+            panic!("expected vless egress");
+        };
+        assert!(!default_proxy.tls_client().unwrap().enable_secret_extraction);
     }
 }
