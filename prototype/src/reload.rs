@@ -195,10 +195,52 @@ async fn stop_many_accepting(items: Vec<RunningInbound>) -> Vec<quinn::Endpoint>
         .collect()
 }
 
+struct RunningMasque {
+    addr: SocketAddr,
+    fingerprint: String,
+    endpoint: quinn::Endpoint,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl RunningMasque {
+    fn signal(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    async fn stop(mut self) {
+        self.signal();
+        self.endpoint.close(0u32.into(), b"reload");
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+    }
+
+    async fn stop_accepting(mut self) -> quinn::Endpoint {
+        self.signal();
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        self.endpoint
+    }
+}
+
 #[derive(Default)]
 struct InboundManager {
     shutting_down: bool,
     running: HashMap<String, RunningInbound>,
+    masque: HashMap<String, RunningMasque>,
     /// Raw config of dokodemo/wireguard inbounds as last applied by a reload, so an
     /// unchanged one is not torn down (and its UDP peers dropped) by every reload.
     fingerprints: HashMap<String, String>,
@@ -289,8 +331,23 @@ impl ConfigReloader {
             let sockets = kind.prepare()?;
             prepared.push((tag, kind, sockets));
         }
+        let mut prepared_masque = Vec::new();
+        for inbound in std::mem::take(&mut config.masque) {
+            let tag = inbound.config.tag.clone();
+            anyhow::ensure!(
+                !mgr.running.contains_key(&tag) && !mgr.masque.contains_key(&tag),
+                "inbound already exists"
+            );
+            let addr = inbound.listen_addr()?;
+            let fingerprint = serde_json::to_string(&inbound.config).unwrap_or_default();
+            let endpoint = inbound.bind_endpoint()?;
+            prepared_masque.push((tag, addr, fingerprint, inbound, endpoint));
+        }
         for (tag, kind, sockets) in prepared {
             self.start_bound(&mut mgr, tag, kind, sockets);
+        }
+        for (tag, addr, fingerprint, inbound, endpoint) in prepared_masque {
+            self.start_masque_bound(&mut mgr, tag, addr, fingerprint, inbound, endpoint);
         }
         for bridge in std::mem::take(&mut config.reverse_bridges) {
             self.start_reverse_bridge(&mut mgr, bridge);
@@ -325,8 +382,20 @@ impl ConfigReloader {
         let mut mgr = self.inbounds.lock().await;
         mgr.shutting_down = true;
         let drained: Vec<RunningInbound> = mgr.running.drain().map(|(_, v)| v).collect();
+        let drained_masque: Vec<RunningMasque> = mgr.masque.drain().map(|(_, v)| v).collect();
         drop(mgr);
-        stop_many_accepting(drained).await
+        let mut endpoints = stop_many_accepting(drained).await;
+        for m in &drained_masque {
+            m.signal();
+        }
+        let masque_endpoints = futures_util::future::join_all(
+            drained_masque
+                .into_iter()
+                .map(RunningMasque::stop_accepting),
+        )
+        .await;
+        endpoints.extend(masque_endpoints);
+        endpoints
     }
 
     /// Starts an inbound received through `HandlerService.AddInbound`.
@@ -389,16 +458,20 @@ impl ConfigReloader {
     /// the users and updates `state.dynamic_inbounds`/`removed_inbounds`.
     pub async fn stop_inbound(&self, tag: &str) -> bool {
         let mut mgr = self.inbounds.lock().await;
-        let Some(running) = mgr.running.remove(tag) else {
-            return false;
-        };
-        mgr.fingerprints.remove(tag);
-        if let Backend::Native(router) = self.backend.as_ref() {
-            router.remove_local(tag);
+        if let Some(running) = mgr.running.remove(tag) {
+            mgr.fingerprints.remove(tag);
+            if let Backend::Native(router) = self.backend.as_ref() {
+                router.remove_local(tag);
+            }
+            self.remove_state_tag(tag);
+            running.stop().await;
+            return true;
         }
-        self.remove_state_tag(tag);
-        running.stop().await;
-        true
+        if let Some(masque) = mgr.masque.remove(tag) {
+            masque.stop().await;
+            return true;
+        }
+        false
     }
 
     /// Monitors inbound listener tasks. When a single inbound exits on its own,
@@ -432,8 +505,31 @@ impl ConfigReloader {
             for tag in dead_tags {
                 mgr.running.remove(&tag);
             }
+            let mut dead_masque = Vec::new();
+            for (tag, running) in &mut mgr.masque {
+                if running.task.as_ref().is_some_and(|t| t.is_finished()) {
+                    let context = format!(
+                        "masque inbound '{}' unexpectedly exited",
+                        crate::state::display_tag(tag)
+                    );
+                    if let Some(task) = running.task.take() {
+                        let err = match task.await {
+                            Ok(Ok(())) => anyhow::anyhow!(context),
+                            Ok(Err(error)) => error.context(context),
+                            Err(error) => anyhow::Error::new(error).context(context),
+                        };
+                        crate::log::error("inbound", &format!("{err:#}"));
+                        last_error = Some(err);
+                    }
+                    dead_masque.push(tag.clone());
+                }
+            }
+            for tag in dead_masque {
+                mgr.masque.remove(&tag);
+            }
             if let Some(err) = last_error
                 && mgr.running.is_empty()
+                && mgr.masque.is_empty()
             {
                 return err;
             }
@@ -465,7 +561,10 @@ impl ConfigReloader {
     /// Reloads from explicit config file paths.
     pub async fn reload_from_paths(self: &Arc<Self>, paths: &[String]) -> Result<ReloadSummary> {
         // Snapshot BEFORE reading: a write that lands after the read must still look changed.
-        let snapshot = snapshot_watch_mtimes(paths);
+        let paths_for_stat = paths.to_vec();
+        let snapshot = tokio::task::spawn_blocking(move || snapshot_watch_mtimes(&paths_for_stat))
+            .await
+            .context("snapshot watch mtimes task failed")?;
         let value = config::read_and_merge(paths).await?;
         self.run_reload(value, Some((paths.to_vec(), snapshot)))
             .await
@@ -572,6 +671,9 @@ impl ConfigReloader {
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut parsed: ReloadConfig =
                     config::parse_reload_parts_allowing(value, &allowed_internal)?;
+                for masque_inbound in &parsed.masque {
+                    masque_inbound.listen_addr()?;
+                }
                 let new_prints = inbound_fingerprints(&parsed.inbound_views);
                 let prepared_log = parsed.log.as_ref().map(crate::log::prepare).transpose()?;
 
@@ -638,6 +740,7 @@ impl ConfigReloader {
             .chain(parsed.hysteria.iter().map(|i| i.tag.as_str()))
             .chain(parsed.wireguard.iter().map(|i| i.tag.as_str()))
             .chain(parsed.tun.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.masque.iter().map(|i| i.config.tag.as_str()))
             .chain(parsed.reverse_bridges.iter().map(|b| b.tag.as_str()))
         {
             desired_tags.insert(tag.to_owned());
@@ -774,6 +877,7 @@ impl ConfigReloader {
         }
 
         // Only infallible publication and task spawning remain.
+        let mut newly_constructed_tls = HashSet::new();
         for inbound in live {
             let tag = inbound.tag().to_owned();
             let running = mgr.running.get_mut(&tag).expect("retained listener");
@@ -815,6 +919,9 @@ impl ConfigReloader {
                     let mut updated = inbound;
                     updated.users = existing_users.clone();
                     register_vless_tls(&self.cert_reloader, &updated);
+                    if let Some(ptr) = vless_tls_ptr(&updated) {
+                        newly_constructed_tls.insert(ptr);
+                    }
                     if let (endpoints, Transport::Http3 { server, .. }) =
                         (running.endpoints.as_slice(), &updated.transport)
                     {
@@ -875,8 +982,64 @@ impl ConfigReloader {
             summary.inbounds_updated += 1;
         }
         for (tag, (kind, sockets)) in replacements {
+            if let RunningKind::Vless { ref live, .. } = kind
+                && let Some(ptr) = vless_tls_ptr(&live.read().unwrap())
+            {
+                newly_constructed_tls.insert(ptr);
+            }
             self.start_bound(mgr, tag, kind, sockets);
             summary.inbounds_added += 1;
+        }
+
+        // Apply MASQUE inbounds (diff, stop removed/changed, bind and start new/updated).
+        let mut desired_masque: HashMap<
+            String,
+            (crate::masque::MasqueInbound, SocketAddr, String),
+        > = HashMap::new();
+        for inbound in parsed.masque {
+            let tag = inbound.config.tag.clone();
+            let addr = inbound.listen_addr()?;
+            let fingerprint = serde_json::to_string(&inbound.config).unwrap_or_default();
+            desired_masque.insert(tag, (inbound, addr, fingerprint));
+        }
+        let masque_to_stop: Vec<String> = mgr
+            .masque
+            .iter()
+            .filter(|(tag, running)| {
+                desired_masque
+                    .get(*tag)
+                    .is_none_or(|(_, addr, fp)| *addr != running.addr || *fp != running.fingerprint)
+            })
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        let mut replaced_masque_tags = HashSet::new();
+        for tag in masque_to_stop {
+            if let Some(old) = mgr.masque.remove(&tag) {
+                old.stop().await;
+                if desired_masque.contains_key(&tag) {
+                    replaced_masque_tags.insert(tag);
+                } else {
+                    summary.inbounds_removed += 1;
+                }
+            }
+        }
+        for (tag, (inbound, addr, fingerprint)) in desired_masque {
+            if mgr.masque.contains_key(&tag) {
+                continue;
+            }
+            let endpoint = inbound.bind_endpoint().with_context(|| {
+                format!(
+                    "prepare MASQUE inbound '{}'",
+                    crate::state::display_tag(&tag)
+                )
+            })?;
+            let was_replaced = replaced_masque_tags.contains(&tag);
+            self.start_masque_bound(mgr, tag, addr, fingerprint, inbound, endpoint);
+            if was_replaced {
+                summary.inbounds_updated += 1;
+            } else {
+                summary.inbounds_added += 1;
+            }
         }
 
         // Apply reverse bridges.
@@ -897,10 +1060,11 @@ impl ConfigReloader {
             .collect();
 
         let cert_reloader = self.cert_reloader.clone();
-        summary.certs_reloaded =
-            tokio::task::spawn_blocking(move || cert_reloader.reload_all() as u32)
-                .await
-                .context("cert reload task failed")?;
+        summary.certs_reloaded = tokio::task::spawn_blocking(move || {
+            cert_reloader.reload_all_except(&newly_constructed_tls) as u32
+        })
+        .await
+        .context("cert reload task failed")?;
         // A tag removed through the API is only hidden until a reload; once it
         // is gone from the profile as well, clear the marker so it can be added
         // back through the API without a process restart.
@@ -917,6 +1081,36 @@ impl ConfigReloader {
         self.state.shadowsocks.write().unwrap().remove(tag);
         self.state.ss2022.write().unwrap().remove(tag);
         self.state.hysteria.write().unwrap().remove(tag);
+    }
+
+    fn start_masque_bound(
+        &self,
+        mgr: &mut InboundManager,
+        tag: String,
+        addr: SocketAddr,
+        fingerprint: String,
+        inbound: crate::masque::MasqueInbound,
+        endpoint: quinn::Endpoint,
+    ) {
+        self.state.removed_inbounds.write().unwrap().remove(&tag);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let traffic = self.state.stats.clone();
+        let endpoint_for_serve = endpoint.clone();
+        let task = tokio::spawn(async move {
+            inbound
+                .serve_bound(endpoint_for_serve, traffic, shutdown_rx)
+                .await
+        });
+        mgr.masque.insert(
+            tag,
+            RunningMasque {
+                addr,
+                fingerprint,
+                endpoint,
+                shutdown_tx,
+                task: Some(task),
+            },
+        );
     }
 
     fn start_reverse_bridge(&self, mgr: &mut InboundManager, bridge: crate::reverse::Bridge) {
@@ -943,7 +1137,13 @@ impl ConfigReloader {
         if paths.is_empty() {
             return None;
         }
-        let current = snapshot_watch_mtimes(&paths);
+        let paths_for_stat = paths.clone();
+        let current =
+            match tokio::task::spawn_blocking(move || snapshot_watch_mtimes(&paths_for_stat)).await
+            {
+                Ok(mtimes) => mtimes,
+                Err(_) => return None,
+            };
         let changed = {
             let prev = self.last_mtimes.lock().unwrap();
             *prev != current
@@ -1106,6 +1306,15 @@ fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
             cert_reloader.register(tls);
         }
         _ => {}
+    }
+}
+
+fn vless_tls_ptr(inbound: &Inbound) -> Option<usize> {
+    match &inbound.transport {
+        Transport::Tls { tls, .. }
+        | Transport::WebSocketTls { tls, .. }
+        | Transport::HttpUpgradeTls { tls, .. } => Some(Arc::as_ptr(tls) as usize),
+        _ => None,
     }
 }
 

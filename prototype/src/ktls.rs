@@ -7,11 +7,13 @@
 //! both TX and RX are offloaded — with automatic graceful fallback to
 //! userspace TLS on non-Linux targets or unsupported kernels.
 
+use std::fmt;
 use std::io;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// Linux `SOL_TLS` socket option level (`<linux/socket.h>`).
@@ -43,9 +45,18 @@ pub struct TlsCryptoInfo {
     pub cipher_type: u16,
 }
 
+fn zeroize_slice(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, aligned mutable reference to initialized memory.
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+}
+
 /// Linux `struct tls12_crypto_info_aes_gcm_128`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tls12CryptoInfoAesGcm128 {
     pub info: TlsCryptoInfo,
     pub iv: [u8; 8],
@@ -54,9 +65,32 @@ pub struct Tls12CryptoInfoAesGcm128 {
     pub rec_seq: [u8; 8],
 }
 
+impl fmt::Debug for Tls12CryptoInfoAesGcm128 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tls12CryptoInfoAesGcm128")
+            .field("version", &self.info.version)
+            .field("cipher_type", &self.info.cipher_type)
+            .field("iv", &"[REDACTED]")
+            .field("key", &"[REDACTED]")
+            .field("salt", &"[REDACTED]")
+            .field("rec_seq", &self.rec_seq)
+            .finish()
+    }
+}
+
+impl Drop for Tls12CryptoInfoAesGcm128 {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.key);
+        zeroize_slice(&mut self.iv);
+        zeroize_slice(&mut self.salt);
+        zeroize_slice(&mut self.rec_seq);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 /// Linux `struct tls12_crypto_info_aes_gcm_256`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tls12CryptoInfoAesGcm256 {
     pub info: TlsCryptoInfo,
     pub iv: [u8; 8],
@@ -65,9 +99,32 @@ pub struct Tls12CryptoInfoAesGcm256 {
     pub rec_seq: [u8; 8],
 }
 
+impl fmt::Debug for Tls12CryptoInfoAesGcm256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tls12CryptoInfoAesGcm256")
+            .field("version", &self.info.version)
+            .field("cipher_type", &self.info.cipher_type)
+            .field("iv", &"[REDACTED]")
+            .field("key", &"[REDACTED]")
+            .field("salt", &"[REDACTED]")
+            .field("rec_seq", &self.rec_seq)
+            .finish()
+    }
+}
+
+impl Drop for Tls12CryptoInfoAesGcm256 {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.key);
+        zeroize_slice(&mut self.iv);
+        zeroize_slice(&mut self.salt);
+        zeroize_slice(&mut self.rec_seq);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 /// Linux `struct tls12_crypto_info_chacha20_poly1305`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tls12CryptoInfoChacha20Poly1305 {
     pub info: TlsCryptoInfo,
     pub iv: [u8; 12],
@@ -76,12 +133,47 @@ pub struct Tls12CryptoInfoChacha20Poly1305 {
     pub rec_seq: [u8; 8],
 }
 
+impl fmt::Debug for Tls12CryptoInfoChacha20Poly1305 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tls12CryptoInfoChacha20Poly1305")
+            .field("version", &self.info.version)
+            .field("cipher_type", &self.info.cipher_type)
+            .field("iv", &"[REDACTED]")
+            .field("key", &"[REDACTED]")
+            .field("salt", &"[REDACTED]")
+            .field("rec_seq", &self.rec_seq)
+            .finish()
+    }
+}
+
+impl Drop for Tls12CryptoInfoChacha20Poly1305 {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.key);
+        zeroize_slice(&mut self.iv);
+        zeroize_slice(&mut self.salt);
+        zeroize_slice(&mut self.rec_seq);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 /// Safe Rust representation of kTLS cipher parameters for a single direction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum KtlsCryptoInfo {
     AesGcm128(Tls12CryptoInfoAesGcm128),
     AesGcm256(Tls12CryptoInfoAesGcm256),
     ChaCha20Poly1305(Tls12CryptoInfoChacha20Poly1305),
+}
+
+impl fmt::Debug for KtlsCryptoInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AesGcm128(inner) => f.debug_tuple("AesGcm128").field(inner).finish(),
+            Self::AesGcm256(inner) => f.debug_tuple("AesGcm256").field(inner).finish(),
+            Self::ChaCha20Poly1305(inner) => {
+                f.debug_tuple("ChaCha20Poly1305").field(inner).finish()
+            }
+        }
+    }
 }
 
 impl KtlsCryptoInfo {
@@ -220,21 +312,153 @@ pub fn configure_ktls(
     imp::configure_ktls(stream, tx, rx)
 }
 
+/// Converts `rustls` traffic secrets for a single direction into Linux kTLS
+/// crypto parameters.
+///
+/// Returns `None` for unsupported protocol versions or cipher suites.
+pub fn crypto_info_from_traffic_secrets(
+    version: rustls::enums::ProtocolVersion,
+    seq: u64,
+    secrets: &rustls::ConnectionTrafficSecrets,
+) -> Option<KtlsCryptoInfo> {
+    let wire_version = match version {
+        rustls::enums::ProtocolVersion::TLSv1_2 => TLS_1_2_VERSION,
+        rustls::enums::ProtocolVersion::TLSv1_3 => TLS_1_3_VERSION,
+        _ => return None,
+    };
+    let rec_seq = seq.to_be_bytes();
+    match secrets {
+        rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+            let key_bytes: [u8; 16] = key.as_ref().try_into().ok()?;
+            let iv_bytes = iv.as_ref();
+            if iv_bytes.len() != 12 {
+                return None;
+            }
+            let salt: [u8; 4] = iv_bytes[..4].try_into().ok()?;
+            let explicit_iv: [u8; 8] = iv_bytes[4..12].try_into().ok()?;
+            Some(KtlsCryptoInfo::aes_gcm_128(
+                wire_version,
+                key_bytes,
+                explicit_iv,
+                salt,
+                rec_seq,
+            ))
+        }
+        rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+            let key_bytes: [u8; 32] = key.as_ref().try_into().ok()?;
+            let iv_bytes = iv.as_ref();
+            if iv_bytes.len() != 12 {
+                return None;
+            }
+            let salt: [u8; 4] = iv_bytes[..4].try_into().ok()?;
+            let explicit_iv: [u8; 8] = iv_bytes[4..12].try_into().ok()?;
+            Some(KtlsCryptoInfo::aes_gcm_256(
+                wire_version,
+                key_bytes,
+                explicit_iv,
+                salt,
+                rec_seq,
+            ))
+        }
+        rustls::ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+            let key_bytes: [u8; 32] = key.as_ref().try_into().ok()?;
+            let iv_bytes: [u8; 12] = iv.as_ref().try_into().ok()?;
+            Some(KtlsCryptoInfo::chacha20_poly1305(
+                wire_version,
+                key_bytes,
+                iv_bytes,
+                rec_seq,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Attempts to configure kTLS on `stream` from secrets extracted via
+/// `rustls::Connection::dangerous_extract_secrets`.
+///
+/// Returns `Ok(KtlsState::Inactive)` when the kernel does not support kTLS or
+/// the negotiated version/cipher cannot be offloaded.
+pub fn try_enable_ktls_from_secrets(
+    stream: &TcpStream,
+    version: rustls::enums::ProtocolVersion,
+    secrets: rustls::ExtractedSecrets,
+) -> io::Result<KtlsState> {
+    if !kernel_supported() {
+        return Ok(KtlsState::Inactive);
+    }
+    let (tx_seq, tx_secrets) = secrets.tx;
+    let (rx_seq, rx_secrets) = secrets.rx;
+    let tx = crypto_info_from_traffic_secrets(version, tx_seq, &tx_secrets);
+    let rx = crypto_info_from_traffic_secrets(version, rx_seq, &rx_secrets);
+    if tx.is_none() || rx.is_none() {
+        return Ok(KtlsState::Inactive);
+    }
+    configure_ktls(stream, tx.as_ref(), rx.as_ref())
+}
+
+/// Logs a one-time warning when `sockopt.ktls: true` is configured on a host
+/// where the kernel does not support kTLS.
+pub fn warn_if_kernel_unsupported(context: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !kernel_supported() && !WARNED.swap(true, Ordering::Relaxed) {
+        crate::log::warn(
+            "transport/internet/tls",
+            &format!(
+                "sockopt.ktls is enabled for {context}, but host kernel does not support kTLS; falling back to userspace TLS"
+            ),
+        );
+    }
+}
+
 /// Relays traffic bidirectionally between `a` and `b` using zero-copy
 /// `splice(2)` when `ktls_state` is bidirectionally active and `splice` is
-/// enabled; otherwise falls back to userspace copy.
+/// enabled; otherwise falls back to userspace copy with idle-timeout enforcement.
+///
+/// Returns `(path, a_to_b_bytes, b_to_a_bytes)`. On the [`RelayPath::KtlsSplice`]
+/// path, `crate::splice::copy_tcp` does not report byte counts so `(0, 0)` is returned.
 pub async fn copy_ktls_or_fallback(
     a: &mut TcpStream,
     b: &mut TcpStream,
     ktls_state: KtlsState,
     idle: Duration,
-) -> io::Result<RelayPath> {
+) -> io::Result<(RelayPath, u64, u64)> {
     if ktls_state.is_bidirectional() && crate::splice::enabled() {
         crate::splice::copy_tcp(a, b, idle).await?;
-        return Ok(RelayPath::KtlsSplice);
+        return Ok((RelayPath::KtlsSplice, 0, 0));
     }
-    let _ = tokio::io::copy_bidirectional(a, b).await?;
-    Ok(RelayPath::UserspaceFallback)
+
+    let progress = crate::half_close::Progress::default();
+    let a_to_b = AtomicU64::new(0);
+    let b_to_a = AtomicU64::new(0);
+    let (mut a_read, mut a_write) = a.split();
+    let (mut b_read, mut b_write) = b.split();
+
+    let up_progress = progress.clone();
+    let up = async {
+        let n = crate::half_close::copy_progress(&mut a_read, &mut b_write, up_progress).await?;
+        a_to_b.store(n, Ordering::Relaxed);
+        b_write.shutdown().await
+    };
+    let down_progress = progress.clone();
+    let down = async {
+        let n = crate::half_close::copy_progress(&mut b_read, &mut a_write, down_progress).await?;
+        b_to_a.store(n, Ordering::Relaxed);
+        a_write.shutdown().await
+    };
+
+    crate::half_close::until_idle(
+        crate::half_close::join(up, down, progress.clone()),
+        progress,
+        idle,
+    )
+    .await?;
+
+    Ok((
+        RelayPath::UserspaceFallback,
+        a_to_b.load(Ordering::Relaxed),
+        b_to_a.load(Ordering::Relaxed),
+    ))
 }
 
 /// Generic userspace TLS fallback relay for arbitrary `AsyncRead + AsyncWrite`
@@ -513,11 +737,145 @@ mod tests {
             Ok::<_, io::Error>(())
         });
 
-        let path = relay.await.unwrap()?;
+        let result = relay.await.unwrap()?;
         c_task.await.unwrap()?;
         o_task.await.unwrap()?;
-        assert_eq!(path, RelayPath::UserspaceFallback);
+        assert_eq!(result, (RelayPath::UserspaceFallback, 19, 17));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn userspace_fallback_enforces_idle_timeout() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let (_client, (mut relay_a, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+        let (mut relay_b, (_origin, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+
+        let err = copy_ktls_or_fallback(
+            &mut relay_a,
+            &mut relay_b,
+            KtlsState::Inactive,
+            Duration::from_millis(100),
+        )
+        .await
+        .expect_err("stalled userspace fallback relay must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn crypto_info_debug_redacts_secrets() {
+        let infos = [
+            KtlsCryptoInfo::aes_gcm_128(
+                TLS_1_3_VERSION,
+                [0xAB; 16],
+                [0xCD; 8],
+                [0xEF; 4],
+                [0, 0, 0, 0, 0, 0, 0, 1],
+            ),
+            KtlsCryptoInfo::aes_gcm_256(
+                TLS_1_3_VERSION,
+                [0xAB; 32],
+                [0xCD; 8],
+                [0xEF; 4],
+                [0, 0, 0, 0, 0, 0, 0, 2],
+            ),
+            KtlsCryptoInfo::chacha20_poly1305(
+                TLS_1_3_VERSION,
+                [0xAB; 32],
+                [0xCD; 12],
+                [0, 0, 0, 0, 0, 0, 0, 3],
+            ),
+        ];
+
+        for info in &infos {
+            let formatted = format!("{info:?}");
+            assert!(
+                formatted.contains("[REDACTED]"),
+                "expected redacted marker in {formatted}"
+            );
+            let lower = formatted.to_ascii_lowercase();
+            for forbidden in ["171", "205", "239", "ab", "cd", "ef"] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "secret byte representation {forbidden:?} leaked in {formatted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crypto_info_from_traffic_secrets_maps_supported_ciphers() {
+        use rustls::crypto::cipher::{AeadKey, Iv};
+
+        let iv_bytes = [
+            0x01, 0x02, 0x03, 0x04, // salt
+            0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, // explicit iv
+        ];
+
+        let aes128 = rustls::ConnectionTrafficSecrets::Aes128Gcm {
+            key: AeadKey::from([0x11; 16]),
+            iv: Iv::from(iv_bytes),
+        };
+        let mapped_128 =
+            crypto_info_from_traffic_secrets(rustls::enums::ProtocolVersion::TLSv1_3, 42, &aes128)
+                .expect("TLS 1.3 AES-128-GCM should map");
+        match mapped_128 {
+            KtlsCryptoInfo::AesGcm128(c) => {
+                assert_eq!(c.info.version, TLS_1_3_VERSION);
+                assert_eq!(c.info.cipher_type, TLS_CIPHER_AES_GCM_128);
+                assert_eq!(c.key, [0x11; 16]);
+                assert_eq!(c.salt, [0x01, 0x02, 0x03, 0x04]);
+                assert_eq!(c.iv, [0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c]);
+                assert_eq!(c.rec_seq, 42u64.to_be_bytes());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let aes256 = rustls::ConnectionTrafficSecrets::Aes256Gcm {
+            key: AeadKey::from([0x22; 32]),
+            iv: Iv::from(iv_bytes),
+        };
+        let mapped_256 =
+            crypto_info_from_traffic_secrets(rustls::enums::ProtocolVersion::TLSv1_2, 7, &aes256)
+                .expect("TLS 1.2 AES-256-GCM should map");
+        match mapped_256 {
+            KtlsCryptoInfo::AesGcm256(c) => {
+                assert_eq!(c.info.version, TLS_1_2_VERSION);
+                assert_eq!(c.info.cipher_type, TLS_CIPHER_AES_GCM_256);
+                assert_eq!(c.key, [0x22; 32]);
+                assert_eq!(c.salt, [0x01, 0x02, 0x03, 0x04]);
+                assert_eq!(c.iv, [0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c]);
+                assert_eq!(c.rec_seq, 7u64.to_be_bytes());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let chacha = rustls::ConnectionTrafficSecrets::Chacha20Poly1305 {
+            key: AeadKey::from([0x33; 32]),
+            iv: Iv::from(iv_bytes),
+        };
+        let mapped_chacha =
+            crypto_info_from_traffic_secrets(rustls::enums::ProtocolVersion::TLSv1_3, 99, &chacha)
+                .expect("TLS 1.3 ChaCha20-Poly1305 should map");
+        match mapped_chacha {
+            KtlsCryptoInfo::ChaCha20Poly1305(c) => {
+                assert_eq!(c.info.version, TLS_1_3_VERSION);
+                assert_eq!(c.info.cipher_type, TLS_CIPHER_CHACHA20_POLY1305);
+                assert_eq!(c.key, [0x33; 32]);
+                assert_eq!(c.iv, iv_bytes);
+                assert_eq!(c.rec_seq, 99u64.to_be_bytes());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        assert!(
+            crypto_info_from_traffic_secrets(rustls::enums::ProtocolVersion::TLSv1_1, 0, &aes128)
+                .is_none()
+        );
     }
 
     #[test]

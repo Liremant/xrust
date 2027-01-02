@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,7 @@ use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -42,7 +43,13 @@ const LOG_TAG: &str = "transport/internet/tls/acme";
 const DEFAULT_RENEW_BEFORE_DAYS: u32 = 7;
 const RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP01_CONN_TIMEOUT: Duration = Duration::from_secs(5);
 const CERTBOT_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ACME_TLS_CACHE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
 fn default_acme_provider() -> String {
     "certbot".to_owned()
@@ -144,15 +151,19 @@ impl AcmeConfig {
             "letsencrypt-staging" => Ok(Some(override_url.unwrap_or_else(|| {
                 "https://acme-staging-v02.api.letsencrypt.org/directory".to_owned()
             }))),
-            "zerossl" => Ok(Some(override_url.unwrap_or_else(|| {
-                "https://acme.zerossl.com/v2/DV90".to_owned()
-            }))),
+            "zerossl" => {
+                Ok(Some(override_url.unwrap_or_else(|| {
+                    "https://acme.zerossl.com/v2/DV90".to_owned()
+                })))
+            }
             "google" => Ok(Some(override_url.unwrap_or_else(|| {
                 "https://dv.acme-v02.api.pki.goog/directory".to_owned()
             }))),
-            "buypass" => Ok(Some(override_url.unwrap_or_else(|| {
-                "https://api.buypass.com/acme/directory".to_owned()
-            }))),
+            "buypass" => {
+                Ok(Some(override_url.unwrap_or_else(|| {
+                    "https://api.buypass.com/acme/directory".to_owned()
+                })))
+            }
             "custom" => {
                 let url = override_url
                     .context("tlsSettings.acme.directoryUrl is required for provider \"custom\"")?;
@@ -196,10 +207,7 @@ pub fn cert_remaining_days_from_pem(pem_bytes: &[u8], now: SystemTime) -> Result
     let (_, cert) = x509_parser::parse_x509_certificate(cert_block.contents())
         .map_err(|e| anyhow!("parse X.509 certificate: {e}"))?;
     let not_after = cert.validity().not_after.timestamp();
-    let now_secs = now
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let now_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let diff = not_after - now_secs;
     Ok(diff.div_euclid(86_400))
 }
@@ -248,7 +256,13 @@ pub async fn ensure_certificate_graceful(
     if !config.enabled {
         return false;
     }
-    if !needs_renewal(cert_path, config.renew_before_days) {
+    let cert_path_owned = cert_path.to_path_buf();
+    let renew_before_days = config.renew_before_days;
+    let should_renew =
+        tokio::task::spawn_blocking(move || needs_renewal(&cert_path_owned, renew_before_days))
+            .await
+            .unwrap_or(true);
+    if !should_renew {
         return false;
     }
     match issue_certificate(config, cert_path, key_path).await {
@@ -276,22 +290,48 @@ pub async fn ensure_certificate_graceful(
     }
 }
 
-/// Spawns a background renewal loop that periodically checks certificate expiry,
-/// renews when remaining days < `renewBeforeDays`, and hot-reloads `acceptor`.
+/// Spawns a background renewal loop that runs an initial asynchronous check on
+/// startup/reload and then periodically checks certificate expiry, renewing when
+/// remaining days < `renewBeforeDays` and hot-reloading `acceptor`.
+///
+/// Holds a `Weak` reference so old renewal loops exit automatically once their
+/// `ReloadableTlsAcceptor` is dropped (e.g. after config reload or aborted Phase 1).
 pub fn spawn_renewal_task(
     config: AcmeConfig,
     cert_path: PathBuf,
     key_path: PathBuf,
-    acceptor: Arc<ReloadableTlsAcceptor>,
+    acceptor: std::sync::Weak<ReloadableTlsAcceptor>,
 ) {
     tokio::spawn(async move {
+        if acceptor.upgrade().is_none() {
+            return;
+        }
+        if ensure_certificate_graceful(&config, &cert_path, &key_path).await {
+            let Some(acc) = acceptor.upgrade() else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = acc.reload_now();
+            })
+            .await;
+        }
+
         let mut interval = tokio::time::interval(RENEWAL_CHECK_INTERVAL);
-        // First tick fires immediately; skip it because startup already ran once.
+        // First tick fires immediately; skip it because the initial check above just ran.
         interval.tick().await;
         loop {
             interval.tick().await;
+            if acceptor.upgrade().is_none() {
+                return;
+            }
             if ensure_certificate_graceful(&config, &cert_path, &key_path).await {
-                let _ = acceptor.reload_now();
+                let Some(acc) = acceptor.upgrade() else {
+                    return;
+                };
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = acc.reload_now();
+                })
+                .await;
             }
         }
     });
@@ -313,9 +353,8 @@ pub fn build_fallback_self_signed_config(
     let certified = rcgen::generate_simple_self_signed(sans)
         .context("generate temporary fallback self-signed certificate")?;
     let cert_der = certified.cert.der().clone();
-    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        certified.signing_key.serialize_der().into(),
-    );
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
     let identity = Arc::new(
         rustls::crypto::Identity::from_cert_chain(vec![cert_der])
             .context("empty fallback cert chain")?,
@@ -349,11 +388,7 @@ pub async fn issue_certificate(
 }
 
 /// Builds the CLI arguments for `certbot certonly`.
-pub fn build_certbot_args(
-    config: &AcmeConfig,
-    cert_path: &Path,
-    key_path: &Path,
-) -> Vec<String> {
+pub fn build_certbot_args(config: &AcmeConfig, cert_path: &Path, key_path: &Path) -> Vec<String> {
     let mut args = vec![
         "certonly".to_owned(),
         "--non-interactive".to_owned(),
@@ -378,7 +413,11 @@ pub fn build_certbot_args(
     }
 
     if let (Some(kid), Some(hmac_key)) = (
-        config.eab_kid.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        config
+            .eab_kid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
         config
             .eab_hmac_key
             .as_deref()
@@ -442,16 +481,14 @@ async fn run_certbot_issuance(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<()> {
-    if let Some(parent) = cert_path.parent() {
+    if let Some(parent) = cert_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    if let Some(parent) = key_path.parent() {
+    if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
     let args = build_certbot_args(config, cert_path, key_path);
-    let child = tokio::process::Command::new("certbot")
-        .args(&args)
-        .output();
+    let child = tokio::process::Command::new("certbot").args(&args).output();
     let output = tokio::time::timeout(CERTBOT_TIMEOUT, child)
         .await
         .context("certbot timed out")?
@@ -527,8 +564,14 @@ impl AcmeClient {
         let directory: AcmeDirectory =
             serde_json::from_slice(&resp.body).context("parse ACME directory JSON")?;
 
-        let key_pair = load_or_generate_account_key(account_key_path)?;
-        let (jwk, thumbprint) = compute_jwk_and_thumbprint(&key_pair)?;
+        let account_key_path_owned = account_key_path.to_path_buf();
+        let (key_pair, jwk, thumbprint) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let key_pair = load_or_generate_account_key(&account_key_path_owned)?;
+            let (jwk, thumbprint) = compute_jwk_and_thumbprint(&key_pair)?;
+            Ok((key_pair, jwk, thumbprint))
+        })
+        .await
+        .context("ACME account key task panicked")??;
 
         Ok(Self {
             directory,
@@ -552,7 +595,12 @@ impl AcmeClient {
         Ok(nonce)
     }
 
-    async fn post_jws(&mut self, url: &str, payload: Option<&Value>, use_jwk: bool) -> Result<HttpResponse> {
+    async fn post_jws(
+        &mut self,
+        url: &str,
+        payload: Option<&Value>,
+        use_jwk: bool,
+    ) -> Result<HttpResponse> {
         let nonce = self.fetch_nonce().await?;
         let protected = if use_jwk {
             json!({
@@ -609,7 +657,11 @@ impl AcmeClient {
         }
 
         if let (Some(eab_kid), Some(eab_hmac_key)) = (
-            config.eab_kid.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            config
+                .eab_kid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             config
                 .eab_hmac_key
                 .as_deref()
@@ -626,7 +678,9 @@ impl AcmeClient {
         }
 
         let url = self.directory.new_account.clone();
-        let resp = self.post_jws(&url, Some(&Value::Object(payload)), true).await?;
+        let resp = self
+            .post_jws(&url, Some(&Value::Object(payload)), true)
+            .await?;
         ensure!(
             (200..300).contains(&resp.status),
             "ACME newAccount failed with HTTP {}: {}",
@@ -728,7 +782,11 @@ async fn run_acme_v2_issuance(
         .collect();
     let new_order_url = client.directory.new_order.clone();
     let order_resp = client
-        .post_jws(&new_order_url, Some(&json!({"identifiers": identifiers})), false)
+        .post_jws(
+            &new_order_url,
+            Some(&json!({"identifiers": identifiers})),
+            false,
+        )
         .await?;
     ensure!(
         (200..300).contains(&order_resp.status),
@@ -777,8 +835,11 @@ async fn run_acme_v2_issuance(
                 let listener = TcpListener::bind("0.0.0.0:80")
                     .await
                     .context("bind temporary HTTP-01 listener on 0.0.0.0:80")?;
-                let server_task = tokio::spawn(serve_http01_challenge(listener, token, ka, stop_rx));
-                let trigger_res = client.post_jws(&challenge.url, Some(&json!({})), false).await;
+                let server_task =
+                    tokio::spawn(serve_http01_challenge(listener, token, ka, stop_rx));
+                let trigger_res = client
+                    .post_jws(&challenge.url, Some(&json!({})), false)
+                    .await;
                 let poll_res = if trigger_res.is_ok() {
                     poll_authorization(&mut client, authz_url).await
                 } else {
@@ -792,16 +853,18 @@ async fn run_acme_v2_issuance(
             "dns-01" => {
                 let txt_value =
                     URL_SAFE_NO_PAD.encode(digest::digest(&SHA256, key_auth.as_bytes()).as_ref());
-                let record_id =
-                    dns01_present(config, &authz.identifier.value, &txt_value).await?;
+                let record_id = dns01_present(config, &authz.identifier.value, &txt_value).await?;
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let trigger_res = client.post_jws(&challenge.url, Some(&json!({})), false).await;
+                let trigger_res = client
+                    .post_jws(&challenge.url, Some(&json!({})), false)
+                    .await;
                 let poll_res = if trigger_res.is_ok() {
                     poll_authorization(&mut client, authz_url).await
                 } else {
                     Ok(())
                 };
-                let _ = dns01_cleanup(config, &authz.identifier.value, &txt_value, &record_id).await;
+                let _ =
+                    dns01_cleanup(config, &authz.identifier.value, &txt_value, &record_id).await;
                 trigger_res?;
                 poll_res?;
             }
@@ -814,16 +877,24 @@ async fn run_acme_v2_issuance(
         }
     }
 
-    // Generate domain key + CSR via rcgen
-    let mut csr_params = rcgen::CertificateParams::new(config.domains.clone())
-        .context("build CSR parameters")?;
-    csr_params.distinguished_name = rcgen::DistinguishedName::new();
-    let domain_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-        .context("generate domain ECDSA P-256 key")?;
-    let csr = csr_params
-        .serialize_request(&domain_key)
-        .context("serialize CSR")?;
-    let csr_b64 = URL_SAFE_NO_PAD.encode(csr.der());
+    // Generate domain key + CSR via rcgen off the async worker threads
+    let domains = config.domains.clone();
+    let (domain_key_pem, csr_b64) =
+        tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+            let mut csr_params =
+                rcgen::CertificateParams::new(domains).context("build CSR parameters")?;
+            csr_params.distinguished_name = rcgen::DistinguishedName::new();
+            let domain_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                .context("generate domain ECDSA P-256 key")?;
+            let csr = csr_params
+                .serialize_request(&domain_key)
+                .context("serialize CSR")?;
+            let csr_b64 = URL_SAFE_NO_PAD.encode(csr.der());
+            let key_pem = domain_key.serialize_pem();
+            Ok((key_pem, csr_b64))
+        })
+        .await
+        .context("domain key and CSR generation task panicked")??;
 
     // Finalize order
     let fin_resp = client
@@ -847,9 +918,16 @@ async fn run_acme_v2_issuance(
         cert_resp.status
     );
 
-    let key_pem = domain_key.serialize_pem();
-    atomic_write_file(key_path, key_pem.as_bytes(), true)?;
-    atomic_write_file(cert_path, &cert_resp.body, false)?;
+    let key_path_owned = key_path.to_path_buf();
+    let cert_path_owned = cert_path.to_path_buf();
+    let cert_bytes = cert_resp.body;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        atomic_write_file(&key_path_owned, domain_key_pem.as_bytes(), true)?;
+        atomic_write_file(&cert_path_owned, &cert_bytes, false)?;
+        Ok(())
+    })
+    .await
+    .context("certificate write task panicked")??;
     Ok(())
 }
 
@@ -903,20 +981,26 @@ async fn serve_http01_challenge(
                 let path = expected_path.clone();
                 let body = key_auth.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let resp = if req.contains(&path) {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    } else {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_owned()
-                    };
-                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = tokio::time::timeout(HTTP01_CONN_TIMEOUT, async move {
+                        let mut buf = [0u8; 1024];
+                        let n = match stream.read(&mut buf).await {
+                            Ok(n) => n,
+                            Err(_) => return,
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req.contains(&path) {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        };
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    })
+                    .await;
                 });
             }
         }
@@ -937,6 +1021,26 @@ fn root_domain(domain: &str) -> String {
     }
 }
 
+/// Generates DNS zone candidates by walking domain labels from most-specific
+/// down to the 2-label root (e.g. `a.b.example.co.uk` ->
+/// `["a.b.example.co.uk", "b.example.co.uk", "example.co.uk", "co.uk"]`).
+fn zone_candidates(domain: &str) -> Vec<String> {
+    let trimmed = domain.trim().trim_start_matches("*.").trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if parts.len() <= 2 {
+        return vec![parts.join(".")];
+    }
+    (0..=parts.len() - 2)
+        .map(|start| parts[start..].join("."))
+        .collect()
+}
+
 async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Result<String> {
     let provider = config
         .dns_provider
@@ -945,8 +1049,9 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
         .filter(|s| !s.is_empty())
         .context("tlsSettings.acme.dnsProvider is required for dns-01 challenge")?
         .to_ascii_lowercase();
-    let fqdn = format!("_acme-challenge.{}", domain.trim().trim_start_matches("*."));
-    let zone_name = root_domain(domain);
+    let clean_domain = domain.trim().trim_start_matches("*.").trim_end_matches('.');
+    let fqdn = format!("_acme-challenge.{clean_domain}");
+    let candidates = zone_candidates(domain);
 
     match provider.as_str() {
         "cloudflare" => {
@@ -964,13 +1069,24 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
             }
             let hdr_refs: Vec<(&str, &str)> =
                 auth_headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let zone_url = format!("https://api.cloudflare.com/client/v4/zones?name={zone_name}");
-            let zresp = http_request("GET", &zone_url, &hdr_refs, None).await?;
-            let zjson: Value = serde_json::from_slice(&zresp.body)?;
-            let zone_id = zjson["result"][0]["id"]
-                .as_str()
-                .context("cloudflare zone not found")?
-                .to_owned();
+            let mut found_zone_id: Option<String> = None;
+            for candidate in &candidates {
+                let zone_url =
+                    format!("https://api.cloudflare.com/client/v4/zones?name={candidate}");
+                let zresp = http_request("GET", &zone_url, &hdr_refs, None).await?;
+                if !(200..300).contains(&zresp.status) {
+                    continue;
+                }
+                if let Ok(zjson) = serde_json::from_slice::<Value>(&zresp.body)
+                    && let Some(id) = zjson["result"][0]["id"].as_str()
+                    && !id.is_empty()
+                {
+                    found_zone_id = Some(id.to_owned());
+                    break;
+                }
+            }
+            let zone_id =
+                found_zone_id.with_context(|| format!("cloudflare zone not found for {domain}"))?;
             let create_url =
                 format!("https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records");
             let body = serde_json::to_vec(&json!({
@@ -995,6 +1111,19 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
                 .filter(|s| !s.is_empty())
                 .context("digitalocean DNS-01 requires apiToken")?;
             let auth = format!("Bearer {token}");
+            let mut found_zone: Option<String> = None;
+            for candidate in &candidates {
+                let zone_url = format!("https://api.digitalocean.com/v2/domains/{candidate}");
+                let zresp =
+                    http_request("GET", &zone_url, &[("Authorization", auth.as_str())], None)
+                        .await?;
+                if (200..300).contains(&zresp.status) {
+                    found_zone = Some(candidate.clone());
+                    break;
+                }
+            }
+            let zone_name =
+                found_zone.with_context(|| format!("digitalocean zone not found for {domain}"))?;
             let url = format!("https://api.digitalocean.com/v2/domains/{zone_name}/records");
             let rel_name = fqdn
                 .strip_suffix(&format!(".{zone_name}"))
@@ -1014,7 +1143,7 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
             let id = j["domain_record"]["id"]
                 .as_u64()
                 .context("digitalocean TXT record creation failed")?;
-            Ok(id.to_string())
+            Ok(format!("{zone_name}:{id}"))
         }
         "porkbun" => {
             let api_key = config
@@ -1027,6 +1156,30 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .context("porkbun DNS-01 requires apiToken (secretapikey)")?;
+            let hdrs = [("Content-Type", "application/json")];
+            let auth_body = serde_json::to_vec(&json!({
+                "apikey": api_key,
+                "secretapikey": secret,
+            }))?;
+            let mut found_zone: Option<String> = None;
+            for candidate in &candidates {
+                let zone_url =
+                    format!("https://api.porkbun.com/api/json/v3/dns/retrieve/{candidate}");
+                let zresp = http_request("POST", &zone_url, &hdrs, Some(&auth_body)).await?;
+                if !(200..300).contains(&zresp.status) {
+                    continue;
+                }
+                if let Ok(zj) = serde_json::from_slice::<Value>(&zresp.body)
+                    && zj["status"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("SUCCESS"))
+                {
+                    found_zone = Some(candidate.clone());
+                    break;
+                }
+            }
+            let zone_name =
+                found_zone.with_context(|| format!("porkbun zone not found for {domain}"))?;
             let rel_name = fqdn
                 .strip_suffix(&format!(".{zone_name}"))
                 .unwrap_or("_acme-challenge");
@@ -1039,7 +1192,6 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
                 "content": txt_value,
                 "ttl": "600"
             }))?;
-            let hdrs = [("Content-Type", "application/json")];
             let resp = http_request("POST", &url, &hdrs, Some(&body)).await?;
             let j: Value = serde_json::from_slice(&resp.body)?;
             let id = j["id"]
@@ -1047,7 +1199,7 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
                 .map(str::to_owned)
                 .or_else(|| j["id"].as_u64().map(|n| n.to_string()))
                 .context("porkbun TXT record creation failed")?;
-            Ok(id)
+            Ok(format!("{zone_name}:{id}"))
         }
         "hetzner" => {
             let token = config
@@ -1056,12 +1208,23 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
                 .filter(|s| !s.is_empty())
                 .context("hetzner DNS-01 requires apiToken")?;
             let hdrs = [("Auth-API-Token", token)];
-            let zurl = format!("https://dns.hetzner.com/api/v1/zones?name={zone_name}");
-            let zresp = http_request("GET", &zurl, &hdrs, None).await?;
-            let zj: Value = serde_json::from_slice(&zresp.body)?;
-            let zone_id = zj["zones"][0]["id"]
-                .as_str()
-                .context("hetzner zone not found")?;
+            let mut found_zone: Option<(String, String)> = None;
+            for candidate in &candidates {
+                let zurl = format!("https://dns.hetzner.com/api/v1/zones?name={candidate}");
+                let zresp = http_request("GET", &zurl, &hdrs, None).await?;
+                if !(200..300).contains(&zresp.status) {
+                    continue;
+                }
+                if let Ok(zj) = serde_json::from_slice::<Value>(&zresp.body)
+                    && let Some(id) = zj["zones"][0]["id"].as_str()
+                    && !id.is_empty()
+                {
+                    found_zone = Some((id.to_owned(), candidate.clone()));
+                    break;
+                }
+            }
+            let (zone_id, zone_name) =
+                found_zone.with_context(|| format!("hetzner zone not found for {domain}"))?;
             let rel_name = fqdn
                 .strip_suffix(&format!(".{zone_name}"))
                 .unwrap_or("_acme-challenge");
@@ -1076,9 +1239,13 @@ async fn dns01_present(config: &AcmeConfig, domain: &str, txt_value: &str) -> Re
                 ("Auth-API-Token", token),
                 ("Content-Type", "application/json"),
             ];
-            let cresp =
-                http_request("POST", "https://dns.hetzner.com/api/v1/records", &post_hdrs, Some(&body))
-                    .await?;
+            let cresp = http_request(
+                "POST",
+                "https://dns.hetzner.com/api/v1/records",
+                &post_hdrs,
+                Some(&body),
+            )
+            .await?;
             let cj: Value = serde_json::from_slice(&cresp.body)?;
             let rec_id = cj["record"]["id"]
                 .as_str()
@@ -1130,8 +1297,9 @@ async fn dns01_cleanup(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let fqdn = format!("_acme-challenge.{}", domain.trim().trim_start_matches("*."));
-    let zone_name = root_domain(domain);
+    let clean_domain = domain.trim().trim_start_matches("*.").trim_end_matches('.');
+    let fqdn = format!("_acme-challenge.{clean_domain}");
+    let fallback_zone = root_domain(domain);
 
     match provider.as_str() {
         "cloudflare" => {
@@ -1157,10 +1325,13 @@ async fn dns01_cleanup(
         "digitalocean" => {
             if let Some(token) = config.api_token.as_deref().filter(|s| !s.is_empty()) {
                 let auth = format!("Bearer {token}");
-                let url = format!(
-                    "https://api.digitalocean.com/v2/domains/{zone_name}/records/{record_id}"
-                );
-                let _ = http_request("DELETE", &url, &[("Authorization", auth.as_str())], None).await;
+                let (zone_name, rec_id) = record_id
+                    .split_once(':')
+                    .unwrap_or((fallback_zone.as_str(), record_id));
+                let url =
+                    format!("https://api.digitalocean.com/v2/domains/{zone_name}/records/{rec_id}");
+                let _ =
+                    http_request("DELETE", &url, &[("Authorization", auth.as_str())], None).await;
             }
         }
         "porkbun" => {
@@ -1168,9 +1339,11 @@ async fn dns01_cleanup(
                 config.api_key.as_deref().filter(|s| !s.is_empty()),
                 config.api_token.as_deref().filter(|s| !s.is_empty()),
             ) {
-                let url = format!(
-                    "https://api.porkbun.com/api/json/v3/dns/delete/{zone_name}/{record_id}"
-                );
+                let (zone_name, rec_id) = record_id
+                    .split_once(':')
+                    .unwrap_or((fallback_zone.as_str(), record_id));
+                let url =
+                    format!("https://api.porkbun.com/api/json/v3/dns/delete/{zone_name}/{rec_id}");
                 let body = serde_json::to_vec(&json!({
                     "apikey": api_key,
                     "secretapikey": secret,
@@ -1227,13 +1400,14 @@ struct HttpResponse {
 
 impl HttpResponse {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
     }
 }
 
 fn acme_tls_client_config() -> Result<Arc<ClientConfig>> {
-    static TLS_CACHE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    if let Some(cached) = TLS_CACHE.get() {
+    if let Some(cached) = ACME_TLS_CACHE.get() {
         return Ok(Arc::clone(cached));
     }
     let roots = Arc::new(crate::dns::system_roots()?);
@@ -1241,8 +1415,17 @@ fn acme_tls_client_config() -> Result<Arc<ClientConfig>> {
         .with_root_certificates(roots)
         .with_no_client_auth()?;
     let arc = Arc::new(config);
-    let _ = TLS_CACHE.set(Arc::clone(&arc));
+    let _ = ACME_TLS_CACHE.set(Arc::clone(&arc));
     Ok(arc)
+}
+
+async fn acme_tls_client_config_async() -> Result<Arc<ClientConfig>> {
+    if let Some(cached) = ACME_TLS_CACHE.get() {
+        return Ok(Arc::clone(cached));
+    }
+    tokio::task::spawn_blocking(acme_tls_client_config)
+        .await
+        .context("ACME TLS client config task panicked")?
 }
 
 fn parse_url(raw: &str) -> Result<(bool, String, u16, String, String)> {
@@ -1258,7 +1441,24 @@ fn parse_url(raw: &str) -> Result<(bool, String, u16, String, String)> {
         None => (rest, "/".to_owned()),
     };
     let default_port = if https { 443 } else { 80 };
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close_idx = after_open
+            .find(']')
+            .with_context(|| format!("unclosed IPv6 bracket in URL {raw:?}"))?;
+        let ipv6_host = &after_open[..close_idx];
+        ensure!(!ipv6_host.is_empty(), "empty IPv6 host in URL {raw:?}");
+        let remainder = &after_open[close_idx + 1..];
+        let port = if remainder.is_empty() {
+            default_port
+        } else if let Some(port_str) = remainder.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .with_context(|| format!("invalid port in URL {raw:?}"))?
+        } else {
+            bail!("invalid IPv6 authority in URL {raw:?}");
+        };
+        (ipv6_host.to_owned(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
         if let Ok(port) = p.parse::<u16>() {
             (h.to_owned(), port)
         } else {
@@ -1267,6 +1467,7 @@ fn parse_url(raw: &str) -> Result<(bool, String, u16, String, String)> {
     } else {
         (authority.to_owned(), default_port)
     };
+    ensure!(!host.is_empty(), "empty host in URL {raw:?}");
     Ok((https, host, port, authority.to_owned(), path))
 }
 
@@ -1304,7 +1505,7 @@ async fn http_request_inner(
         .with_context(|| format!("connect to {host}:{port}"))?;
 
     if https {
-        let tls_cfg = acme_tls_client_config()?;
+        let tls_cfg = acme_tls_client_config_async().await?;
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| anyhow!("invalid TLS server name {host:?}"))?;
         let mut tls = TlsStream::connect(tcp, tls_cfg, server_name)
@@ -1327,13 +1528,49 @@ async fn http_request_inner(
     }
 }
 
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                bail!("HTTP line exceeds {max_bytes}-byte limit");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        if buf.len() + available.len() > max_bytes {
+            bail!("HTTP line exceeds {max_bytes}-byte limit");
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    String::from_utf8(buf)
+        .context("HTTP header line is not valid UTF-8")
+        .map(Some)
+}
+
 async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
     stream: S,
     is_head: bool,
 ) -> Result<HttpResponse> {
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).await?;
+    let status_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_BYTES)
+        .await?
+        .context("unexpected EOF reading HTTP status line")?;
+    let mut header_bytes = status_line.len();
     let status = status_line
         .split_whitespace()
         .nth(1)
@@ -1342,9 +1579,15 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
 
     let mut headers = HashMap::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let remaining = MAX_HTTP_HEADER_BYTES
+            .checked_sub(header_bytes)
+            .filter(|&r| r > 0)
+            .context("HTTP response headers exceed 64 KiB limit")?;
+        let Some(line) = read_bounded_line(&mut reader, remaining).await? else {
+            break;
+        };
+        header_bytes += line.len();
+        if line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -1365,26 +1608,94 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let body = if is_chunked {
         let mut out = Vec::new();
+        let mut chunk_buf = [0u8; 8192];
         loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line).await? == 0 {
-                break;
-            }
+            let Some(size_line) = read_bounded_line(&mut reader, 1024).await? else {
+                bail!("unexpected EOF reading HTTP chunk size");
+            };
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
+            ensure!(!size_hex.is_empty(), "empty HTTP chunk size line");
+            let size = usize::from_str_radix(size_hex, 16)
+                .with_context(|| format!("invalid HTTP chunk size {size_hex:?}"))?;
             if size == 0 {
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let remaining = MAX_HTTP_HEADER_BYTES
+                        .checked_sub(trailer_bytes)
+                        .filter(|&r| r > 0)
+                        .context("HTTP chunked trailers exceed 64 KiB limit")?;
+                    let Some(trailer) = read_bounded_line(&mut reader, remaining).await? else {
+                        break;
+                    };
+                    trailer_bytes += trailer.len();
+                    if trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                }
                 break;
             }
-            let mut chunk = vec![0u8; size];
-            reader.read_exact(&mut chunk).await?;
-            out.extend_from_slice(&chunk);
+            let new_total = out
+                .len()
+                .checked_add(size)
+                .context("HTTP chunked body size overflow")?;
+            ensure!(
+                new_total <= MAX_HTTP_BODY_BYTES,
+                "HTTP chunked response body exceeds {MAX_HTTP_BODY_BYTES}-byte limit"
+            );
+            let mut remaining = size;
+            while remaining > 0 {
+                let to_read = remaining.min(chunk_buf.len());
+                reader.read_exact(&mut chunk_buf[..to_read]).await?;
+                out.extend_from_slice(&chunk_buf[..to_read]);
+                remaining -= to_read;
+            }
             let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf).await;
+            reader
+                .read_exact(&mut crlf)
+                .await
+                .context("read HTTP chunk trailing CRLF")?;
+            ensure!(crlf == *b"\r\n", "invalid HTTP chunk terminator");
+        }
+        out
+    } else if let Some(cl_raw) = headers.get("content-length") {
+        let content_len = cl_raw
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid HTTP Content-Length {cl_raw:?}"))?;
+        ensure!(
+            content_len <= MAX_HTTP_BODY_BYTES,
+            "HTTP Content-Length {content_len} exceeds {MAX_HTTP_BODY_BYTES}-byte limit"
+        );
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut remaining = content_len;
+        while remaining > 0 {
+            let to_read = remaining.min(buf.len());
+            let n = reader.read(&mut buf[..to_read]).await?;
+            if n == 0 {
+                bail!(
+                    "unexpected EOF reading HTTP response body (expected {content_len} bytes, got {})",
+                    out.len()
+                );
+            }
+            out.extend_from_slice(&buf[..n]);
+            remaining -= n;
         }
         out
     } else {
         let mut out = Vec::new();
-        reader.read_to_end(&mut out).await?;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            ensure!(
+                out.len() + n <= MAX_HTTP_BODY_BYTES,
+                "HTTP response body exceeds {MAX_HTTP_BODY_BYTES}-byte limit"
+            );
+            out.extend_from_slice(&buf[..n]);
+        }
         out
     };
 
@@ -1396,21 +1707,57 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
 }
 
 fn atomic_write_file(path: &Path, content: &[u8], is_private_key: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create directory {}", parent.display()))?;
     }
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp_path, content)
-        .with_context(|| format!("write temporary file {}", tmp_path.display()))?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("acme");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    if is_private_key {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if is_private_key { 0o600 } else { 0o644 });
     }
+    #[cfg(not(unix))]
     let _ = is_private_key;
-    std::fs::rename(&tmp_path, path)
-        .with_context(|| format!("atomically rename {} -> {}", tmp_path.display(), path.display()))?;
+
+    let mut file = opts
+        .open(&tmp_path)
+        .with_context(|| format!("create temporary file {}", tmp_path.display()))?;
+    let write_res = (|| -> Result<()> {
+        use std::io::Write;
+        file.write_all(content)
+            .with_context(|| format!("write temporary file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync temporary file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "atomically rename {} -> {}",
+            tmp_path.display(),
+            path.display()
+        )
+    }) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1446,7 +1793,10 @@ mod tests {
                 Path::new("/tmp/fullchain.pem"),
                 Path::new("/tmp/privkey.pem"),
             );
-            assert!(args.iter().any(|a| a == "--register-unsafely-without-email"));
+            assert!(
+                args.iter()
+                    .any(|a| a == "--register-unsafely-without-email")
+            );
             assert!(!args.iter().any(|a| a == "--email" || a == "-m"));
         }
 
@@ -1464,7 +1814,11 @@ mod tests {
         );
         assert!(args.iter().any(|a| a == "--email"));
         assert!(args.iter().any(|a| a == "admin@example.com"));
-        assert!(!args.iter().any(|a| a == "--register-unsafely-without-email"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--register-unsafely-without-email")
+        );
     }
 
     #[test]
@@ -1523,7 +1877,10 @@ mod tests {
         let pem = cert.pem();
 
         let remaining = cert_remaining_days_from_pem(pem.as_bytes(), now).unwrap();
-        assert!((9..=10).contains(&remaining), "expected ~10 days, got {remaining}");
+        assert!(
+            (9..=10).contains(&remaining),
+            "expected ~10 days, got {remaining}"
+        );
 
         // Expired certificate
         let mut expired_params =
@@ -1541,10 +1898,7 @@ mod tests {
 
     #[tokio::test]
     async fn graceful_failure_on_unreachable_provider() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "xrust-acme-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir = std::env::temp_dir().join(format!("xrust-acme-test-{}", std::process::id()));
         let cert_path = tmp_dir.join("fullchain.pem");
         let key_path = tmp_dir.join("privkey.pem");
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1560,6 +1914,149 @@ mod tests {
         // Must NOT panic or abort — returns false and logs [Error].
         let renewed = ensure_certificate_graceful(&cfg, &cert_path, &key_path).await;
         assert!(!renewed);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parse_url_ipv6_and_ipv4() {
+        let (https, host, port, authority, path) = parse_url("https://[::1]:8443/dir").unwrap();
+        assert!(https);
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8443);
+        assert_eq!(authority, "[::1]:8443");
+        assert_eq!(path, "/dir");
+
+        let (https, host, port, authority, path) = parse_url("http://[::1]/dir").unwrap();
+        assert!(!https);
+        assert_eq!(host, "::1");
+        assert_eq!(port, 80);
+        assert_eq!(authority, "[::1]");
+        assert_eq!(path, "/dir");
+
+        let (https, host, port, authority, path) = parse_url("https://[2001:db8::1]").unwrap();
+        assert!(https);
+        assert_eq!(host, "2001:db8::1");
+        assert_eq!(port, 443);
+        assert_eq!(authority, "[2001:db8::1]");
+        assert_eq!(path, "/");
+
+        let (https, host, port, authority, path) =
+            parse_url("http://127.0.0.1:8080/acme/dir").unwrap();
+        assert!(!https);
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(port, 8080);
+        assert_eq!(authority, "127.0.0.1:8080");
+        assert_eq!(path, "/acme/dir");
+
+        let (https, host, port, authority, path) =
+            parse_url("https://acme-v02.api.letsencrypt.org/directory").unwrap();
+        assert!(https);
+        assert_eq!(host, "acme-v02.api.letsencrypt.org");
+        assert_eq!(port, 443);
+        assert_eq!(authority, "acme-v02.api.letsencrypt.org");
+        assert_eq!(path, "/directory");
+
+        assert!(parse_url("https://[::1/dir").is_err());
+        assert!(parse_url("https://[]/dir").is_err());
+        assert!(parse_url("https://[::1]:notaport/dir").is_err());
+        assert!(parse_url("https://[::1]extra/dir").is_err());
+        assert!(parse_url("ftp://example.com/dir").is_err());
+    }
+
+    #[tokio::test]
+    async fn read_http_response_header_and_body_caps() {
+        // Valid chunked response
+        let valid_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let resp = read_http_response(&valid_chunked[..], false).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+
+        // Invalid chunk size hex must return Err (not silently truncate)
+        let bad_hex =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzzzz\r\nabcd\r\n0\r\n\r\n";
+        assert!(read_http_response(&bad_hex[..], false).await.is_err());
+
+        // Oversized chunk declaration rejected before reading/allocating
+        let huge_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400001\r\n";
+        assert!(read_http_response(&huge_chunk[..], false).await.is_err());
+
+        // Oversized Content-Length rejected immediately
+        let huge_cl = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_BODY_BYTES + 1
+        );
+        assert!(read_http_response(huge_cl.as_bytes(), false).await.is_err());
+
+        // Read-to-EOF body exceeding MAX_HTTP_BODY_BYTES rejected
+        let mut huge_eof = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        huge_eof.resize(huge_eof.len() + MAX_HTTP_BODY_BYTES + 1, b'x');
+        assert!(read_http_response(&huge_eof[..], false).await.is_err());
+
+        // Oversized headers exceeding MAX_HTTP_HEADER_BYTES before \r\n\r\n rejected
+        let mut huge_hdr = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        huge_hdr.resize(MAX_HTTP_HEADER_BYTES + 128, b'a');
+        huge_hdr.extend_from_slice(b"\r\n\r\n");
+        assert!(read_http_response(&huge_hdr[..], false).await.is_err());
+    }
+
+    #[test]
+    fn zone_candidates_multi_label_tlds() {
+        assert_eq!(
+            zone_candidates("a.b.example.co.uk"),
+            vec![
+                "a.b.example.co.uk",
+                "b.example.co.uk",
+                "example.co.uk",
+                "co.uk",
+            ]
+        );
+        assert_eq!(
+            zone_candidates("*.sub.example.com.au."),
+            vec!["sub.example.com.au", "example.com.au", "com.au"]
+        );
+        assert_eq!(
+            zone_candidates("sub.example.com"),
+            vec!["sub.example.com", "example.com"]
+        );
+        assert_eq!(zone_candidates("example.com"), vec!["example.com"]);
+        assert!(zone_candidates("").is_empty());
+        assert_eq!(root_domain("sub.example.com"), "example.com");
+        assert_eq!(root_domain("*.example.com."), "example.com");
+    }
+
+    #[test]
+    fn atomic_write_file_permissions_and_uniqueness() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "xrust-acme-atomic-test-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let key_path = tmp_dir.join("privkey.pem");
+        let cert_path = tmp_dir.join("fullchain.pem");
+
+        atomic_write_file(&key_path, b"PRIVATE-KEY-DATA", true).unwrap();
+        atomic_write_file(&cert_path, b"PUBLIC-CERT-DATA", false).unwrap();
+
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"PRIVATE-KEY-DATA");
+        assert_eq!(std::fs::read(&cert_path).unwrap(), b"PUBLIC-CERT-DATA");
+
+        // No leftover temporary files remain
+        let mut entries: Vec<String> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["fullchain.pem", "privkey.pem"]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(key_mode, 0o600, "private key must have 0600 permissions");
+        }
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
