@@ -236,6 +236,45 @@ impl RunningMasque {
     }
 }
 
+struct ManagedTask {
+    shutdown_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ManagedTask {
+    async fn stop(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if tokio::time::timeout(Duration::from_secs(2), &mut self.handle)
+            .await
+            .is_err()
+        {
+            self.handle.abort();
+            let _ = self.handle.await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct OptionalSubsystems {
+    observatory: Option<ManagedTask>,
+    srs_updater: Option<ManagedTask>,
+    metrics: Option<(SocketAddr, ManagedTask)>,
+}
+
+impl OptionalSubsystems {
+    async fn stop_all(&mut self) {
+        if let Some(task) = self.observatory.take() {
+            task.stop().await;
+        }
+        if let Some(task) = self.srs_updater.take() {
+            task.stop().await;
+        }
+        if let Some((_, task)) = self.metrics.take() {
+            task.stop().await;
+        }
+    }
+}
+
 #[derive(Default)]
 struct InboundManager {
     shutting_down: bool,
@@ -244,6 +283,7 @@ struct InboundManager {
     /// Raw config of dokodemo/wireguard inbounds as last applied by a reload, so an
     /// unchanged one is not torn down (and its UDP peers dropped) by every reload.
     fingerprints: HashMap<String, String>,
+    subsystems: OptionalSubsystems,
 }
 
 impl InboundManager {
@@ -265,6 +305,8 @@ pub struct ConfigReloader {
     cert_reloader: Arc<CertReloader>,
     inbounds: tokio::sync::Mutex<InboundManager>,
     last_mtimes: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
+    observatory_traffic: Option<Arc<crate::state::Traffic>>,
+    observatory_refresh: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl ConfigReloader {
@@ -282,7 +324,138 @@ impl ConfigReloader {
             cert_reloader,
             inbounds: tokio::sync::Mutex::new(InboundManager::default()),
             last_mtimes: Mutex::new(initial_mtimes),
+            observatory_traffic: None,
+            observatory_refresh: None,
         }
+    }
+
+    pub fn with_observatory_hooks(
+        mut self,
+        traffic: Arc<crate::state::Traffic>,
+        refresh: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.observatory_traffic = Some(traffic);
+        self.observatory_refresh = Some(refresh);
+        self
+    }
+
+    async fn sync_observatory(&self, mgr: &mut InboundManager) {
+        let has_observer = matches!(
+            self.backend.as_ref(),
+            Backend::Native(router) if router.observer().is_some()
+        );
+        if has_observer {
+            if mgr.subsystems.observatory.is_none() {
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let backend = self.backend.clone();
+                let traffic = self.observatory_traffic.clone();
+                let refresh = self.observatory_refresh.clone();
+                let handle = tokio::spawn(async move {
+                    if let Err(err) =
+                        crate::balancer::observe_supervise(backend, traffic, refresh, shutdown_rx)
+                            .await
+                    {
+                        crate::log::warn(
+                            "app/observatory",
+                            &format!("observatory exited: {err:#}"),
+                        );
+                    }
+                });
+                mgr.subsystems.observatory = Some(ManagedTask {
+                    shutdown_tx,
+                    handle,
+                });
+            }
+        } else if let Some(task) = mgr.subsystems.observatory.take() {
+            task.stop().await;
+        }
+    }
+
+    async fn sync_srs_updater(&self, mgr: &mut InboundManager) {
+        if let Some(task) = mgr.subsystems.srs_updater.take() {
+            task.stop().await;
+        }
+        if let Backend::Native(router) = self.backend.as_ref() {
+            let rule_sets = router.rule_sets();
+            if rule_sets.has_remote() {
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                if let Some(handle) = rule_sets.start_background_updater_with_shutdown(shutdown_rx)
+                {
+                    mgr.subsystems.srs_updater = Some(ManagedTask {
+                        shutdown_tx,
+                        handle,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn sync_metrics(
+        &self,
+        mgr: &mut InboundManager,
+        desired: Option<SocketAddr>,
+    ) -> Result<()> {
+        let current = mgr.subsystems.metrics.as_ref().map(|(addr, _)| *addr);
+        if current == desired {
+            return Ok(());
+        }
+        let Some(new_addr) = desired else {
+            if let Some((_, task)) = mgr.subsystems.metrics.take() {
+                task.stop().await;
+            }
+            return Ok(());
+        };
+        let same_port = current.is_some_and(|old| old.port() == new_addr.port());
+        if same_port && let Some((_, task)) = mgr.subsystems.metrics.take() {
+            task.stop().await;
+        }
+        let listener = TcpListener::bind(new_addr)
+            .await
+            .with_context(|| format!("bind metrics listener {new_addr}"))?;
+        let bound_addr = listener.local_addr().unwrap_or(new_addr);
+        if !same_port && let Some((_, task)) = mgr.subsystems.metrics.take() {
+            task.stop().await;
+        }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let registry = self.state.stats.metrics.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(err) = crate::metrics::serve(listener, registry, shutdown_rx).await {
+                crate::log::warn("metrics", &format!("metrics server exited: {err:#}"));
+            }
+        });
+        mgr.subsystems.metrics = Some((
+            if new_addr.port() == 0 {
+                bound_addr
+            } else {
+                new_addr
+            },
+            ManagedTask {
+                shutdown_tx,
+                handle,
+            },
+        ));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn has_running_observatory(&self) -> bool {
+        self.inbounds.lock().await.subsystems.observatory.is_some()
+    }
+
+    #[cfg(test)]
+    pub async fn has_running_srs_updater(&self) -> bool {
+        self.inbounds.lock().await.subsystems.srs_updater.is_some()
+    }
+
+    #[cfg(test)]
+    pub async fn metrics_listen_addr(&self) -> Option<SocketAddr> {
+        self.inbounds
+            .lock()
+            .await
+            .subsystems
+            .metrics
+            .as_ref()
+            .map(|(addr, _)| *addr)
     }
 
     /// Starts all initial inbounds from `config` under the `InboundManager` so
@@ -352,6 +525,10 @@ impl ConfigReloader {
         for bridge in std::mem::take(&mut config.reverse_bridges) {
             self.start_reverse_bridge(&mut mgr, bridge);
         }
+        self.sync_observatory(&mut mgr).await;
+        self.sync_srs_updater(&mut mgr).await;
+        self.sync_metrics(&mut mgr, config.metrics_listen.take())
+            .await?;
         Ok(())
     }
 
@@ -381,6 +558,7 @@ impl ConfigReloader {
     pub async fn stop_all(&self) -> Vec<quinn::Endpoint> {
         let mut mgr = self.inbounds.lock().await;
         mgr.shutting_down = true;
+        mgr.subsystems.stop_all().await;
         let drained: Vec<RunningInbound> = mgr.running.drain().map(|(_, v)| v).collect();
         let drained_masque: Vec<RunningMasque> = mgr.masque.drain().map(|(_, v)| v).collect();
         drop(mgr);
@@ -874,6 +1052,14 @@ impl ConfigReloader {
         if let (Backend::Native(router), Some(prouter)) = (self.backend.as_ref(), prepared_router) {
             router.set_hints_enabled(parsed.client_hints);
             router.apply_reload(prouter);
+        }
+        self.sync_observatory(mgr).await;
+        self.sync_srs_updater(mgr).await;
+        if let Err(err) = self.sync_metrics(mgr, parsed.metrics_listen).await {
+            crate::log::warn(
+                "metrics",
+                &format!("reload metrics listener failed: {err:#}"),
+            );
         }
 
         // Only infallible publication and task spawning remain.
@@ -4953,6 +5139,113 @@ mod tests {
                 .unwrap()
                 .contains_key("vless-prune"),
             "empty removed_users tag entry must be pruned after reload"
+        );
+
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_subsystems_start_only_when_configured_and_teardown_on_reload() {
+        let base_cfg = serde_json::json!({
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, _state, backend) = start_reloader_from_json(&base_cfg).await;
+        let Backend::Native(router) = backend.as_ref() else {
+            panic!("expected native router");
+        };
+
+        // 1. Lazy startup: none of the optional subsystems are started when absent.
+        assert!(
+            !reloader.has_running_observatory().await,
+            "observatory must not start when absent in config"
+        );
+        assert!(
+            !reloader.has_running_srs_updater().await,
+            "srs updater must not start when no remote rule_set is configured"
+        );
+        assert!(
+            reloader.metrics_listen_addr().await.is_none(),
+            "metrics listener must not start when absent in config"
+        );
+        assert!(
+            router.fakedns().is_none(),
+            "fakedns must not be initialized when absent in config"
+        );
+
+        // 2. Hot reload adding observatory, remote srs rule_set, fakedns, and metrics.
+        let metrics_port = free_tcp_port();
+        let full_cfg = serde_json::json!({
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "observatory": {
+                "subjectSelector": ["direct"],
+                "probeInterval": "60s"
+            },
+            "fakedns": {
+                "ipPool": "198.18.0.0/24",
+                "poolSize": 16
+            },
+            "metrics": {
+                "listen": format!("127.0.0.1:{metrics_port}")
+            },
+            "routing": {
+                "ruleSet": [
+                    {
+                        "tag": "remote-test",
+                        "type": "remote",
+                        "url": "http://127.0.0.1:1/nonexistent.srs",
+                        "updateInterval": "24h"
+                    }
+                ]
+            }
+        });
+        reloader.reload_value(full_cfg).await.unwrap();
+
+        assert!(
+            reloader.has_running_observatory().await,
+            "observatory must start when added on reload"
+        );
+        assert!(
+            reloader.has_running_srs_updater().await,
+            "srs updater must start when remote rule_set is added on reload"
+        );
+        let bound_metrics = reloader
+            .metrics_listen_addr()
+            .await
+            .expect("metrics listener must start when added on reload");
+        assert_eq!(bound_metrics.port(), metrics_port);
+        assert!(
+            TcpStream::connect(bound_metrics).await.is_ok(),
+            "metrics listener must accept TCP connections"
+        );
+        assert!(
+            router.fakedns().is_some(),
+            "fakedns must be active when added on reload"
+        );
+
+        // 3. Hot reload removing all optional subsystems cleanly tears them down.
+        reloader.reload_value(base_cfg).await.unwrap();
+
+        assert!(
+            !reloader.has_running_observatory().await,
+            "observatory must be torn down when removed on reload"
+        );
+        assert!(
+            !reloader.has_running_srs_updater().await,
+            "srs updater must be torn down when remote rule_set is removed on reload"
+        );
+        assert!(
+            reloader.metrics_listen_addr().await.is_none(),
+            "metrics listener must be torn down when removed on reload"
+        );
+        assert!(
+            TcpStream::connect(bound_metrics).await.is_err(),
+            "metrics listener port must be closed after teardown"
+        );
+        assert!(
+            router.fakedns().is_none(),
+            "fakedns must be cleared when removed on reload"
         );
 
         reloader.stop_all().await;

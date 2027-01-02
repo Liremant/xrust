@@ -2078,6 +2078,10 @@ impl Router {
         self.with_policy(|_, policy| policy.dns.clone())
     }
 
+    pub fn rule_sets(&self) -> Arc<crate::srs::RuleSetManager> {
+        self.policy.read().unwrap().rule_sets.clone()
+    }
+
     pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
         self.mutate_policy(|policy| policy.set_fakedns(fakedns));
     }

@@ -324,7 +324,9 @@ where
         .initial_window_size(H2_SERVER_INITIAL_WINDOW)
         .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .max_frame_size(frame_size)
-        .max_concurrent_streams(MAX_CONCURRENT_STREAMS);
+        .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
+        .initial_window_size(64 * 1024)
+        .initial_connection_window_size(1 << 20);
 
     let mut conn = builder
         .handshake(io)

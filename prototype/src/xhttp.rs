@@ -68,19 +68,27 @@ struct SessionStore {
     session_count: AtomicUsize,
     reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
-    buffered_bytes: Arc<ByteBudget>,
+    budget: Arc<ProcessBudget>,
 }
 
 impl SessionStore {
-    fn new() -> Self {
+    fn with_budget(budget: Arc<ProcessBudget>) -> Self {
         Self {
             sessions: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             session_count: AtomicUsize::new(0),
             reaper_running: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(4096)),
-            buffered_bytes: Arc::new(ByteBudget::new()),
+            budget,
         }
     }
+}
+
+/// Shared process-wide packet-up buffer budget across all `Settings` instances.
+fn global_process_budget() -> Arc<ProcessBudget> {
+    static GLOBAL: std::sync::OnceLock<Arc<ProcessBudget>> = std::sync::OnceLock::new();
+    GLOBAL
+        .get_or_init(|| Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES)))
+        .clone()
 }
 
 pub struct Settings {
@@ -90,9 +98,13 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(config: Config) -> Self {
+        Self::with_budget(config, global_process_budget())
+    }
+
+    fn with_budget(config: Config, budget: Arc<ProcessBudget>) -> Self {
         Self {
             config,
-            store: Arc::new(SessionStore::new()),
+            store: Arc::new(SessionStore::with_budget(budget)),
         }
     }
 
@@ -122,23 +134,38 @@ impl<'de> serde::Deserialize<'de> for Settings {
     }
 }
 
+/// Process-wide (or test-isolated) packet-up buffer budget shared across all
+/// `Settings` instances.
+type ProcessBudget = ByteBudget;
+
 /// Tracks buffered `packet-up` bytes for either a single session or the shared
-/// store, guarding `Notify::notify_waiters()` behind an atomic waiter count so
-/// uncontended releases never touch `Notify`'s internal state and per-session
-/// stalls never wake unrelated sessions.
+/// process-wide budget, guarding `Notify::notify_waiters()` behind an atomic
+/// waiter count so uncontended releases never touch `Notify`'s internal state
+/// and per-session stalls never wake unrelated sessions.
 struct ByteBudget {
     bytes: AtomicUsize,
+    limit: usize,
     waiters: AtomicUsize,
     freed: tokio::sync::Notify,
 }
 
 impl ByteBudget {
     fn new() -> Self {
+        Self::with_limit(MAX_BUFFERED_BYTES)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         Self {
             bytes: AtomicUsize::new(0),
+            limit,
             waiters: AtomicUsize::new(0),
             freed: tokio::sync::Notify::new(),
         }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.bytes.load(Acquire)
     }
 
     fn try_reserve(&self, amount: usize, limit: usize) -> bool {
@@ -191,14 +218,14 @@ enum ReserveOutcome {
 
 fn try_reserve_pair(
     session: &ByteBudget,
-    global: &ByteBudget,
+    global: &ProcessBudget,
     amount: usize,
     session_limit: usize,
 ) -> ReserveOutcome {
     if !session.try_reserve(amount, session_limit) {
         return ReserveOutcome::SessionFull;
     }
-    if global.try_reserve(amount, MAX_BUFFERED_BYTES) {
+    if global.try_reserve(amount, global.limit) {
         return ReserveOutcome::Reserved;
     }
     session.release(amount);
@@ -213,7 +240,7 @@ fn try_reserve_pair(
 struct BudgetedBytes {
     bytes: Bytes,
     len: usize,
-    global: Arc<ByteBudget>,
+    global: Arc<ProcessBudget>,
     session: Arc<ByteBudget>,
 }
 
@@ -222,7 +249,7 @@ impl BudgetedBytes {
         Self {
             bytes: Bytes::new(),
             len: 0,
-            global: session.global_buffered_bytes.clone(),
+            global: session.global_budget.clone(),
             session: session.buffered_bytes.clone(),
         }
     }
@@ -342,7 +369,7 @@ struct Session {
     has_stream: AtomicBool,
     created_at: tokio::time::Instant,
     buffered_bytes: Arc<ByteBudget>,
-    global_buffered_bytes: Arc<ByteBudget>,
+    global_budget: Arc<ProcessBudget>,
 }
 
 impl Settings {
@@ -377,7 +404,7 @@ impl Settings {
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(ByteBudget::new()),
-            global_buffered_bytes: self.store.buffered_bytes.clone(),
+            global_budget: self.store.budget.clone(),
         });
         sessions.insert(id.to_owned(), session.clone());
         drop(sessions);
@@ -1889,7 +1916,7 @@ mod window_tests {
             limit: 8,
             stream: None,
         };
-        let global = Arc::new(ByteBudget::new());
+        let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
         let session = Arc::new(ByteBudget::new());
         for seq in 0..3u64 {
             let data = BudgetedBytes {
@@ -1920,6 +1947,7 @@ mod window_tests {
     #[tokio::test]
     async fn upload_reservations_are_accounted_before_reading_and_released_on_drop() {
         let (packets, _queue) = mpsc::channel(1);
+        let budget = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
         let session = Session {
             packets,
             queue: Mutex::new(None),
@@ -1927,28 +1955,25 @@ mod window_tests {
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(ByteBudget::new()),
-            global_buffered_bytes: Arc::new(ByteBudget::new()),
+            global_budget: budget.clone(),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let mut reserved = BudgetedBytes::reservation(&session);
         assert!(reserve_budget(&mut reserved, 100, 10_000, deadline).await);
         assert!(reserve_budget(&mut reserved, 150, 10_000, deadline).await);
         assert_eq!(reserved.len, 250);
-        assert_eq!(session.buffered_bytes.bytes.load(Acquire), 250);
-        assert_eq!(session.global_buffered_bytes.bytes.load(Acquire), 250);
+        assert_eq!(session.buffered_bytes.used(), 250);
+        assert_eq!(budget.used(), 250);
         reserved.release_excess(120);
-        assert_eq!(session.buffered_bytes.bytes.load(Acquire), 120);
-        assert_eq!(session.global_buffered_bytes.bytes.load(Acquire), 120);
+        assert_eq!(session.buffered_bytes.used(), 120);
+        assert_eq!(budget.used(), 120);
         drop(reserved);
-        assert_eq!(session.buffered_bytes.bytes.load(Acquire), 0);
-        assert_eq!(session.global_buffered_bytes.bytes.load(Acquire), 0);
+        assert_eq!(session.buffered_bytes.used(), 0);
+        assert_eq!(budget.used(), 0);
 
         // A full global budget refuses new reservations without charging the
         // session counter; callers cannot retain an unaccounted read buffer.
-        session
-            .global_buffered_bytes
-            .bytes
-            .store(MAX_BUFFERED_BYTES, Release);
+        budget.bytes.store(MAX_BUFFERED_BYTES, Release);
         let mut blocked = BudgetedBytes::reservation(&session);
         assert!(
             !reserve_budget(
@@ -1960,14 +1985,11 @@ mod window_tests {
             .await
         );
         assert_eq!(blocked.len, 0);
-        assert_eq!(session.buffered_bytes.bytes.load(Acquire), 0);
+        assert_eq!(session.buffered_bytes.used(), 0);
         assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
-        assert_eq!(session.global_buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(budget.waiters.load(Acquire), 0);
         drop(blocked);
-        assert_eq!(
-            session.global_buffered_bytes.bytes.load(Acquire),
-            MAX_BUFFERED_BYTES
-        );
+        assert_eq!(budget.used(), MAX_BUFFERED_BYTES);
     }
 
     #[tokio::test]
@@ -1981,7 +2003,7 @@ mod window_tests {
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
             buffered_bytes: Arc::new(ByteBudget::new()),
-            global_buffered_bytes: global.clone(),
+            global_budget: global.clone(),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut held = BudgetedBytes::reservation(&session);
@@ -2063,7 +2085,7 @@ mod window_tests {
             Duration::from_millis(50),
         );
 
-        let global = Arc::new(ByteBudget::new());
+        let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
         let sess = Arc::new(ByteBudget::new());
         packets
             .send(Packet::Data(
@@ -2166,5 +2188,258 @@ mod window_tests {
             _ => panic!("expected Action::Download on same listener via downloadSettings path"),
         };
         assert!(Arc::ptr_eq(&up_session, &same_listener_dl));
+    }
+
+    #[test]
+    fn settings_share_process_wide_budget() {
+        let a = Settings::default();
+        let b = Settings::default();
+        assert!(Arc::ptr_eq(&a.store.budget, &b.store.budget));
+        assert_eq!(a.store.budget.limit, MAX_BUFFERED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn slow_reader_does_not_starve_fast_stream() {
+        // Shared budget of 4096 bytes with a 2048-byte per-session cap:
+        // a stalled reader on session A cannot starve session B.
+        let budget = Arc::new(ProcessBudget::with_limit(4096));
+        let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let settings = Arc::new(Settings::with_budget(config, budget.clone()));
+
+        let slow = settings.session("slow-session").unwrap();
+        let fast = settings.session("fast-session").unwrap();
+        let session_limit = 2048;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+
+        // Slow session fills its per-session quota and never reads.
+        let mut slow_pkt = BudgetedBytes::reservation(&slow);
+        assert!(reserve_budget(&mut slow_pkt, session_limit, session_limit, deadline).await);
+        slow_pkt.bytes = Bytes::from(vec![0xAA; session_limit]);
+        slow.packets.send(Packet::Data(0, slow_pkt)).await.unwrap();
+        assert_eq!(budget.used(), session_limit);
+
+        // Further reservation on the slow session is blocked by its per-session cap.
+        let mut slow_extra = BudgetedBytes::reservation(&slow);
+        assert!(
+            !reserve_budget(
+                &mut slow_extra,
+                1,
+                session_limit,
+                tokio::time::Instant::now() + Duration::from_millis(15),
+            )
+            .await
+        );
+        drop(slow_extra);
+
+        // Fast session pumps 8 * 1024 = 8192 bytes (2x the total process budget)
+        // through its Stream without starving.
+        let fast_rx = fast.queue.lock().unwrap().take().unwrap();
+        let (tx, _rx) = mpsc::channel(2);
+        let (_gone_tx, gone_rx) = oneshot::channel();
+        let mut fast_stream = Stream::new(
+            Source::Queue(Box::new(Queue {
+                packets: fast_rx,
+                early: BTreeMap::new(),
+                next: 0,
+                limit: 8,
+                stream: None,
+            })),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
+        );
+
+        let mut buf = vec![0u8; 1024];
+        for seq in 0..8u64 {
+            let mut pkt = BudgetedBytes::reservation(&fast);
+            assert!(
+                reserve_budget(
+                    &mut pkt,
+                    1024,
+                    session_limit,
+                    tokio::time::Instant::now() + Duration::from_millis(100),
+                )
+                .await
+            );
+            pkt.bytes = Bytes::from(vec![seq as u8; 1024]);
+            fast.packets.send(Packet::Data(seq, pkt)).await.unwrap();
+
+            let n = fast_stream.read(&mut buf).await.unwrap();
+            assert_eq!(n, 1024);
+            assert!(buf.iter().all(|&b| b == seq as u8));
+            assert_eq!(fast.buffered_bytes.used(), 0);
+        }
+
+        // Only the slow session's buffered bytes remain.
+        assert_eq!(budget.used(), session_limit);
+
+        // Dropping the slow session releases its reservation.
+        settings.forget("slow-session", &slow);
+        drop(slow);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_or_stream_drop_releases_reserved_budget_immediately() {
+        let budget = Arc::new(ProcessBudget::with_limit(4096));
+        let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let settings = Arc::new(Settings::with_budget(config, budget.clone()));
+        let session = settings.session("cancel-session").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+
+        // 1. In-flight POST reservation cancelled before completion.
+        let mut inflight = BudgetedBytes::reservation(&session);
+        assert!(reserve_budget(&mut inflight, 512, 4096, deadline).await);
+        assert_eq!(budget.used(), 512);
+        drop(inflight);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(session.buffered_bytes.used(), 0);
+
+        // 2. Queued packets (including out-of-order in `early`) released immediately
+        // when the download Stream is dropped (RST / cancel).
+        let rx = session.queue.lock().unwrap().take().unwrap();
+        let mut early = BTreeMap::new();
+        let mut early_pkt = BudgetedBytes::reservation(&session);
+        assert!(reserve_budget(&mut early_pkt, 600, 4096, deadline).await);
+        early_pkt.bytes = Bytes::from(vec![1u8; 600]);
+        early.insert(2, early_pkt);
+
+        let mut queued_pkt = BudgetedBytes::reservation(&session);
+        assert!(reserve_budget(&mut queued_pkt, 400, 4096, deadline).await);
+        queued_pkt.bytes = Bytes::from(vec![2u8; 400]);
+        session
+            .packets
+            .send(Packet::Data(1, queued_pkt))
+            .await
+            .unwrap();
+        assert_eq!(budget.used(), 1000);
+        assert_eq!(session.buffered_bytes.used(), 1000);
+
+        let (tx, _rx) = mpsc::channel(2);
+        let (_gone_tx, gone_rx) = oneshot::channel();
+        let stream = Stream::new(
+            Source::Queue(Box::new(Queue {
+                packets: rx,
+                early,
+                next: 0,
+                limit: 8,
+                stream: None,
+            })),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
+        );
+
+        drop(stream);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(session.buffered_bytes.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn budget_exhaustion_applies_backpressure_until_released() {
+        // Two independent Settings sharing one ProcessBudget (simulating two inbounds).
+        let budget = Arc::new(ProcessBudget::with_limit(1024));
+        let config_a = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let config_b = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let settings_a = Arc::new(Settings::with_budget(config_a, budget.clone()));
+        let settings_b = Arc::new(Settings::with_budget(config_b, budget.clone()));
+
+        let sess_a = settings_a.session("inbound-a").unwrap();
+        let sess_b = settings_b.session("inbound-b").unwrap();
+
+        // Inbound A exhausts the shared budget.
+        let mut hold = BudgetedBytes::reservation(&sess_a);
+        assert!(
+            reserve_budget(
+                &mut hold,
+                1024,
+                1024,
+                tokio::time::Instant::now() + Duration::from_millis(100),
+            )
+            .await
+        );
+        assert_eq!(budget.used(), 1024);
+
+        // Inbound B attempts to reserve 512 bytes: must block under backpressure
+        // until Inbound A releases space.
+        let (started_tx, started_rx) = oneshot::channel();
+        let waiter = tokio::spawn({
+            let sess_b = sess_b.clone();
+            async move {
+                let mut req = BudgetedBytes::reservation(&sess_b);
+                let _ = started_tx.send(());
+                let ok = reserve_budget(
+                    &mut req,
+                    512,
+                    1024,
+                    tokio::time::Instant::now() + Duration::from_secs(2),
+                )
+                .await;
+                (ok, req)
+            }
+        });
+
+        started_rx.await.unwrap();
+        // Give the spawned task a moment to park on `freed.notified()`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+
+        // Releasing Inbound A's reservation immediately unblocks Inbound B.
+        drop(hold);
+        let (ok, req_b) = waiter.await.unwrap();
+        assert!(ok);
+        assert_eq!(req_b.len, 512);
+        assert_eq!(budget.used(), 512);
+        assert_eq!(sess_a.buffered_bytes.used(), 0);
+        assert_eq!(sess_b.buffered_bytes.used(), 512);
+        drop(req_b);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn reload_dropping_old_settings_releases_reservations() {
+        let budget = Arc::new(ProcessBudget::with_limit(1024));
+        let config_old = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let config_new = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let old_settings = Arc::new(Settings::with_budget(config_old, budget.clone()));
+        let new_settings = Arc::new(Settings::with_budget(config_new, budget.clone()));
+
+        // Old Settings buffers packets for an unclaimed session, filling the budget.
+        {
+            let old_session = old_settings.session("reloaded-session").unwrap();
+            let mut pkt = BudgetedBytes::reservation(&old_session);
+            assert!(
+                reserve_budget(
+                    &mut pkt,
+                    1024,
+                    1024,
+                    tokio::time::Instant::now() + Duration::from_millis(100),
+                )
+                .await
+            );
+            pkt.bytes = Bytes::from(vec![0x55; 1024]);
+            old_session
+                .packets
+                .send(Packet::Data(0, pkt))
+                .await
+                .unwrap();
+        }
+        assert_eq!(budget.used(), 1024);
+
+        // Reload drops old_settings; its sessions and queued reservations must be freed.
+        drop(old_settings);
+        assert_eq!(budget.used(), 0);
+
+        // New Settings can now reserve the full budget.
+        let new_session = new_settings.session("fresh-session").unwrap();
+        let mut fresh = BudgetedBytes::reservation(&new_session);
+        assert!(
+            reserve_budget(
+                &mut fresh,
+                1024,
+                1024,
+                tokio::time::Instant::now() + Duration::from_millis(100),
+            )
+            .await
+        );
+        assert_eq!(budget.used(), 1024);
+        drop(fresh);
+        assert_eq!(budget.used(), 0);
     }
 }

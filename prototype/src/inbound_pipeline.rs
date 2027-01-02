@@ -293,12 +293,9 @@ pub fn log_inbound_event(
     if !crate::log::enabled_for(tag, level) {
         return;
     }
-    log::emit_inbound(
-        tag,
-        level,
-        module_for(protocol),
-        &inbound_message(crate::state::display_tag(tag), peer, stage, detail),
-    );
+    log::emit_inbound_with(tag, level, module_for(protocol), || {
+        inbound_message(crate::state::display_tag(tag), peer, stage, detail)
+    });
 }
 
 /// Xray-style module path of the code that handles `protocol`. Transport labels
@@ -335,6 +332,9 @@ pub fn log_inbound_error(
     stage: &str,
     error: &anyhow::Error,
 ) {
+    if !crate::log::is_any_error_enabled() {
+        return;
+    }
     let level = crate::log::session_level(error);
     if !crate::log::enabled_for(tag, level) {
         return;

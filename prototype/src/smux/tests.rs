@@ -778,3 +778,160 @@ async fn multi_slow_client_smux_stress_zero_stall() -> Result<()> {
     assert!(task.await?.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn smux_and_h2mux_concurrent_tcp_udp_stalled_reader_and_forced_reset_return_to_baseline()
+-> Result<()> {
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tcp_addr = tcp_listener.local_addr()?;
+    let tcp_server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Origin that floods a stream to exercise stalled-reader backpressure / overflow.
+    let flood_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let flood_addr = flood_listener.local_addr()?;
+    let flood_server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = flood_listener.accept().await {
+            tokio::spawn(async move {
+                let chunk = vec![0x5Au8; 8 * 1024];
+                for _ in 0..4 {
+                    if sock.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            });
+        }
+    });
+
+    let udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let udp_addr = udp_sock.local_addr()?;
+    let udp_server = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+            let _ = udp_sock.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    for proto in ["smux", "h2mux"] {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let mut ctx =
+            crate::mux::tests::test_mux_context_addrs(vec![tcp_addr, flood_addr, udp_addr]);
+        ctx.peer = "198.51.100.241:41000".parse()?;
+        let traffic = ctx.traffic.clone();
+        let email = ctx.user.email.clone();
+        traffic.user_limiter.set_max_per_user(16);
+
+        let server = tokio::spawn(relay_with_config(
+            sr,
+            sw,
+            ctx,
+            None,
+            Some(InboundConfig {
+                brutal: None,
+                h2mux_max_read_frame_size: 32_768,
+            }),
+            None,
+        ));
+
+        let settings: Settings = serde_json::from_str(&format!(
+            r#"{{"enabled":true,"protocol":"{proto}","maxConnections":1,"padding":true}}"#
+        ))?;
+        let client = settings.compile()?.unwrap();
+        let mut carrier = Some(client_io);
+
+        timeout(Duration::from_secs(5), async {
+            // 1. Open a stalled reader stream targeting the flood origin (never read).
+            let mut stalled = client
+                .open(&Target::socket(flood_addr), false, || {
+                    let io = carrier.take();
+                    async move {
+                        Ok((
+                            Box::new(io.expect("unexpected redial"))
+                                as Box<dyn crate::backend::Tunnel>,
+                            None,
+                        ))
+                    }
+                })
+                .await?;
+            stalled.write_all(b"go").await?;
+
+            // 2. Concurrently open healthy TCP + UDP streams on the same carrier.
+            let mut tcp1 = client
+                .open(&Target::socket(tcp_addr), false, || async {
+                    panic!("unexpected redial")
+                })
+                .await?;
+            let mut tcp2 = client
+                .open(&Target::socket(tcp_addr), false, || async {
+                    panic!("unexpected redial")
+                })
+                .await?;
+            let udp_target = Target::socket(udp_addr);
+            let mut udp1 = client
+                .open(&udp_target, true, || async { panic!("unexpected redial") })
+                .await?;
+
+            tcp1.write_all(b"healthy-tcp-1").await?;
+            tcp2.write_all(b"healthy-tcp-2").await?;
+            udp1.write_all(&datagram(Some(&udp_target), b"healthy-udp")?)
+                .await?;
+
+            let mut buf1 = [0u8; 13];
+            let mut buf2 = [0u8; 13];
+            tcp1.read_exact(&mut buf1)
+                .await
+                .with_context(|| format!("{proto}: tcp1 read_exact"))?;
+            tcp2.read_exact(&mut buf2)
+                .await
+                .with_context(|| format!("{proto}: tcp2 read_exact"))?;
+            assert_eq!(&buf1, b"healthy-tcp-1");
+            assert_eq!(&buf2, b"healthy-tcp-2");
+
+            let got = packet(&mut udp1, None)
+                .await
+                .with_context(|| format!("{proto}: udp1 packet"))?;
+            assert_eq!(&got.data[..], b"healthy-udp");
+
+            // 3. Forced reset tears down both stalled and healthy streams promptly.
+            client.reset_connections();
+            assert!(tcp1.read_u8().await.is_err());
+            assert!(udp1.read_u8().await.is_err());
+            drop(stalled);
+            drop(tcp1);
+            drop(tcp2);
+            drop(udp1);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+
+        let _ = timeout(Duration::from_secs(3), server).await;
+
+        // Post-cycle baseline assertions: online presence and active limiter counts return to zero.
+        assert!(
+            traffic.online().is_empty(),
+            "{proto}: online map must return to zero after forced reset"
+        );
+        assert_eq!(
+            traffic.user_limiter.active_for(&email),
+            0,
+            "{proto}: user_limiter active count must return to zero"
+        );
+    }
+
+    tcp_server.abort();
+    flood_server.abort();
+    udp_server.abort();
+    Ok(())
+}

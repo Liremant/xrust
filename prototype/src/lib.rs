@@ -728,14 +728,6 @@ pub async fn run_cli() -> Result<()> {
         shutdown_rx.clone(),
     );
     let mut services = JoinSet::new();
-    if matches!(config.backend.as_ref(), Backend::Native(_)) {
-        services.spawn(balancer::observe_supervise(
-            config.backend.clone(),
-            None,
-            None,
-            shutdown_rx.clone(),
-        ));
-    }
     // Expired tblocker bans are otherwise only swept when a table fills up.
     services.spawn(sweep_bans_periodically(Duration::from_secs(60)));
     services.spawn(shaper_sync::run_sync_loop(
@@ -770,11 +762,13 @@ pub async fn run_cli() -> Result<()> {
             config.state.stats.metrics.clone(),
         )));
         config.backend.set_clash_api(Some(clash_state.clone()));
-        services.spawn(api_clash::serve(
-            clash_cfg,
-            clash_state,
-            shutdown_rx.clone(),
-        ));
+        let backend = config.backend.clone();
+        let shutdown = shutdown_rx.clone();
+        services.spawn(async move {
+            let res = api_clash::serve(clash_cfg, clash_state, shutdown).await;
+            backend.set_clash_api(None);
+            res
+        });
     }
     let mut extra_quic_endpoints = Vec::new();
     for inbound in std::mem::take(&mut config.tuic) {
@@ -1051,14 +1045,6 @@ pub async fn run_cli() -> Result<()> {
             }
             Ok(())
         });
-    }
-    if let Some(metrics_addr) = config.metrics_listen {
-        let listener = TcpListener::bind(metrics_addr).await?;
-        services.spawn(metrics::serve(
-            listener,
-            config.state.stats.metrics.clone(),
-            shutdown_rx.clone(),
-        ));
     }
     let monitor = async {
         match config.companion.as_mut() {
@@ -1357,11 +1343,11 @@ pub(crate) async fn serve_unix(
             let _slot = slot;
             let _active = traffic.metrics.track_connection(&counters);
             if let Err(error) = unix_session(socket, &inbound, &backend, traffic).await {
-                log::emit(
-                    log::session_level(&error),
-                    "proxy/vless/inbound",
-                    &format!("session rejected or closed: {error:#}"),
-                );
+                if log::is_any_error_enabled() {
+                    log::emit_with(log::session_level(&error), "proxy/vless/inbound", || {
+                        format!("session rejected or closed: {error:#}")
+                    });
+                }
             }
         });
     }
@@ -1459,11 +1445,13 @@ pub(crate) async fn serve_http3(
                 .await
             };
             if let Err(error) = served.await {
-                log::emit(
-                    log::session_level(&error),
-                    "transport/internet/splithttp",
-                    &format!("HTTP/3 connection closed: {error:#}"),
-                );
+                if log::is_any_error_enabled() {
+                    log::emit_with(
+                        log::session_level(&error),
+                        "transport/internet/splithttp",
+                        || format!("HTTP/3 connection closed: {error:#}"),
+                    );
+                }
             }
         });
     }

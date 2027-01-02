@@ -412,8 +412,25 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 
-pub fn access_enabled() -> bool {
+#[inline]
+pub fn is_access_enabled() -> bool {
     ACCESS_ENABLED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn access_enabled() -> bool {
+    is_access_enabled()
+}
+
+#[inline]
+pub fn is_level_enabled(level: Level) -> bool {
+    let lvl = level as u8;
+    lvl != 0 && lvl <= MAX_ERROR_LEVEL.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_any_error_enabled() -> bool {
+    MAX_ERROR_LEVEL.load(Ordering::Relaxed) != Level::None as u8
 }
 
 fn parse_level(text: &str) -> Result<Level> {
@@ -539,17 +556,21 @@ pub fn prepare(config: &LogConfig) -> Result<PreparedLog> {
             !rule.inbound_tag.is_empty(),
             "log inbound override requires inboundTag"
         );
+        let level = match &rule.loglevel {
+            Some(text) => parse_level(text)?,
+            None => global.level,
+        };
         let access = match &rule.access {
             Some(path) => Sink::open(path, true, &mut files)?,
             None => global.access.clone(),
         };
-        let error = match &rule.error {
-            Some(path) => Sink::open(path, true, &mut files)?,
-            None => global.error.clone(),
-        };
-        let level = match &rule.loglevel {
-            Some(text) => parse_level(text)?,
-            None => global.level,
+        let error = if level == Level::None {
+            Sink::Disabled
+        } else {
+            match &rule.error {
+                Some(path) => Sink::open(path, true, &mut files)?,
+                None => global.error.clone(),
+            }
         };
         let mask = match &rule.mask_address {
             Some(text) => parse_mask(text)?,
@@ -1081,20 +1102,59 @@ pub fn enabled_for(inbound: &str, level: Level) -> bool {
     }
 }
 
+#[inline]
+pub fn emit_with(level: Level, module: &str, message: impl FnOnce() -> String) {
+    emit_for_with(None, level, module, message);
+}
+
+#[inline]
+pub fn emit_inbound_with(
+    inbound: &str,
+    level: Level,
+    module: &str,
+    message: impl FnOnce() -> String,
+) {
+    emit_for_with(Some(inbound), level, module, message);
+}
+
+#[inline]
 pub fn error(module: &str, message: &str) {
     emit(Level::Error, module, message);
 }
 
+#[inline]
+pub fn error_with(module: &str, message: impl FnOnce() -> String) {
+    emit_with(Level::Error, module, message);
+}
+
+#[inline]
 pub fn warn(module: &str, message: &str) {
     emit(Level::Warning, module, message);
 }
 
+#[inline]
+pub fn warn_with(module: &str, message: impl FnOnce() -> String) {
+    emit_with(Level::Warning, module, message);
+}
+
+#[inline]
 pub fn info(module: &str, message: &str) {
     emit(Level::Info, module, message);
 }
 
+#[inline]
+pub fn info_with(module: &str, message: impl FnOnce() -> String) {
+    emit_with(Level::Info, module, message);
+}
+
+#[inline]
 pub fn debug(module: &str, message: &str) {
     emit(Level::Debug, module, message);
+}
+
+#[inline]
+pub fn debug_with(module: &str, message: impl FnOnce() -> String) {
+    emit_with(Level::Debug, module, message);
 }
 
 /// Same as [`emit`], but the inbound's own `log.inbounds[]` override applies.
@@ -1248,6 +1308,33 @@ fn emit_fmt_for(inbound: Option<&str>, level: Level, module: &str, args: std::fm
         ErrorTarget::Skip => {}
         ErrorTarget::Sink(sink, mask) => {
             sink.enqueue_line(format_error_args_nl(tag, module, args, mask));
+        }
+    }
+}
+
+fn emit_for_with(
+    inbound: Option<&str>,
+    level: Level,
+    module: &str,
+    message: impl FnOnce() -> String,
+) {
+    if !max_level_enabled(level) {
+        return;
+    }
+    // Strict CLI diagnostics are emitted separately, never echo configuration values.
+    if CHECK_ONLY.try_with(|_| ()).is_ok() {
+        return;
+    }
+    let Some(tag) = level_tag(level) else {
+        return;
+    };
+    let inbound = inbound.map(crate::state::display_tag);
+    match resolve_error_target(inbound, level) {
+        ErrorTarget::Skip => {}
+        ErrorTarget::Sink(sink, mask) => {
+            let text = message();
+            let masked = mask_text(&text, mask);
+            sink.enqueue_line(format_error_line_nl(tag, module, &masked));
         }
     }
 }
@@ -1715,6 +1802,117 @@ mod tests {
             log_global.contains("from 203.0.*.*:50002") && log_global.contains("[3 -> direct]")
         );
         assert!(!log_global.contains("[1 -> direct]"));
+        clear();
+    }
+
+    #[test]
+    fn disabled_log_does_not_create_files_or_enable_fast_paths() {
+        let _log = crate::log::test_log_guard();
+        let dir = std::env::temp_dir();
+        let access_file = dir.join(format!(
+            "xrust-log-none-access-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let error_file = dir.join(format!("xrust-log-none-error-{}.log", uuid::Uuid::new_v4()));
+        let inbound_error_file = dir.join(format!(
+            "xrust-log-none-inbound-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": access_file.to_str().unwrap(),
+            "error": error_file.to_str().unwrap(),
+            "loglevel": "none",
+            "inbounds": [
+                {
+                    "inboundTag": ["quiet"],
+                    "access": "none",
+                    "error": inbound_error_file.to_str().unwrap(),
+                    "loglevel": "none"
+                }
+            ]
+        }))
+        .unwrap();
+        init(&cfg).unwrap();
+
+        assert!(
+            !access_file.exists(),
+            "loglevel=none must not create access file"
+        );
+        assert!(
+            !error_file.exists(),
+            "loglevel=none must not create error file"
+        );
+        assert!(
+            !inbound_error_file.exists(),
+            "inbound loglevel=none must not create error file"
+        );
+        assert!(!is_access_enabled());
+        assert!(!is_any_error_enabled());
+        assert!(!is_level_enabled(Level::Error));
+        assert!(!is_level_enabled(Level::Warning));
+        assert!(!is_level_enabled(Level::Info));
+        assert!(!is_level_enabled(Level::Debug));
+        clear();
+        assert!(is_level_enabled(Level::Warning));
+        assert!(!is_level_enabled(Level::Info));
+    }
+
+    #[test]
+    fn hot_path_short_circuits_without_evaluating_formatting_args() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _log = crate::log::test_log_guard();
+        let cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "none",
+            "error": "none",
+            "loglevel": "none",
+        }))
+        .unwrap();
+        init(&cfg).unwrap();
+
+        let evals = AtomicUsize::new(0);
+        let bump = || {
+            evals.fetch_add(1, Ordering::Relaxed);
+            "formatted".to_owned()
+        };
+        error_with("proxy/test", bump);
+        warn_with("proxy/test", bump);
+        info_with("proxy/test", bump);
+        debug_with("proxy/test", bump);
+        emit_with(Level::Error, "proxy/test", bump);
+        emit_inbound_with("in", Level::Warning, "proxy/test", bump);
+        assert_eq!(
+            evals.load(Ordering::Relaxed),
+            0,
+            "disabled logger must not evaluate formatting closures"
+        );
+
+        let file = std::env::temp_dir().join(format!(
+            "xrust-log-short-circuit-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let warn_cfg: LogConfig = serde_json::from_value(serde_json::json!({
+            "access": "none",
+            "error": file.to_str().unwrap(),
+            "loglevel": "warning",
+        }))
+        .unwrap();
+        init(&warn_cfg).unwrap();
+
+        debug_with("proxy/test", bump);
+        info_with("proxy/test", bump);
+        assert_eq!(
+            evals.load(Ordering::Relaxed),
+            0,
+            "below-threshold logs must not evaluate formatting closures"
+        );
+
+        warn_with("proxy/test", bump);
+        error_with("proxy/test", bump);
+        assert_eq!(evals.load(Ordering::Relaxed), 2);
+
+        clear();
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

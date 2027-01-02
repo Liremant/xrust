@@ -17,7 +17,35 @@ use crate::sniff::{Detected, Sniffing};
 use crate::vision;
 
 static CLASH_API: RwLock<Option<Arc<ClashApiState>>> = RwLock::new(None);
-static CLASH_API_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free fast-path lookup of the global [`ClashApiState`].
+/// When Clash API is disabled, returns `None` via a single relaxed atomic load
+/// without acquiring the `CLASH_API` `RwLock`.
+#[inline]
+pub(crate) fn clash_api_global() -> Option<Arc<ClashApiState>> {
+    if !crate::api_clash::is_clash_active() {
+        return None;
+    }
+    CLASH_API.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(test)]
+pub(crate) fn test_clash_api_write_guard()
+-> std::sync::RwLockWriteGuard<'static, Option<Arc<ClashApiState>>> {
+    CLASH_API.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_clash_api_global(clash_api: Option<Arc<ClashApiState>>) {
+    let active = clash_api.is_some();
+    if !active {
+        crate::api_clash::set_clash_active(false);
+    }
+    *CLASH_API.write().unwrap_or_else(|e| e.into_inner()) = clash_api;
+    if active {
+        crate::api_clash::set_clash_active(true);
+    }
+}
 
 pub trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any> Tunnel for T {}
@@ -47,17 +75,21 @@ impl Backend {
 
     /// Sets or clears the live [`ClashApiState`] without changing the `Backend` enum layout.
     pub fn set_clash_api(&self, clash_api: Option<Arc<ClashApiState>>) {
-        let enabled = clash_api.is_some();
+        let active = clash_api.is_some();
+        if !active {
+            crate::api_clash::set_clash_active(false);
+        }
         *CLASH_API.write().unwrap_or_else(|e| e.into_inner()) = clash_api;
-        CLASH_API_ENABLED.store(enabled, Ordering::Release);
+        if active {
+            crate::api_clash::set_clash_active(true);
+        }
     }
 
     /// Returns the currently attached [`ClashApiState`], if any.
+    /// Takes a lock-free `AtomicBool` fast path when Clash API is disabled.
+    #[inline]
     pub fn clash_api(&self) -> Option<Arc<ClashApiState>> {
-        if !CLASH_API_ENABLED.load(Ordering::Acquire) {
-            return None;
-        }
-        CLASH_API.read().unwrap_or_else(|e| e.into_inner()).clone()
+        clash_api_global()
     }
 
     pub async fn open_tcp(

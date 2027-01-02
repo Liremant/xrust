@@ -169,6 +169,7 @@ impl Sender {
                 Ok(payload.len())
             }
             Self::Stream(socket, xudp, dirty) => {
+                ensure!(payload.len() <= MAX_DATAGRAM, "oversized UDP packet");
                 scratch.clear();
                 scratch.reserve(payload.len() + 32);
                 if let Some((target, first)) = xudp {
@@ -643,8 +644,12 @@ pub async fn relay(
 }
 
 /// Appends a reply as a VLESS UDP frame: XUDP (metadata with the source
-/// address) or plain (length and payload).
+/// address) or plain (length and payload). Oversized datagrams are dropped
+/// rather than emitted with a truncated 16-bit length prefix.
 fn put_reply_frame(out: &mut Vec<u8>, xudp: bool, packet: Packet) {
+    if packet.data.len() > MAX_DATAGRAM {
+        return;
+    }
     if xudp {
         let start = out.len();
         out.extend_from_slice(&[0, 0, 0, 0, 2, 1, 2]);
@@ -819,13 +824,12 @@ async fn relay_packets_inner(
             // the other destinations of the session keep working.
             let limit = max_destinations();
             if route_count + pending.len() >= limit {
-                crate::log::warn(
-                    "proxy/udp",
-                    &format!(
+                crate::log::warn_with("proxy/udp", || {
+                    format!(
                         "UDP session destination limit ({limit}) reached; dropping packet to {}",
                         target.authority()
-                    ),
-                );
+                    )
+                });
                 continue;
             }
             let route = match timeout(
@@ -1076,13 +1080,12 @@ async fn classify(
     if let Some(probe) = probe {
         let limit = max_destinations();
         if route_count + pending.len() >= limit {
-            crate::log::warn(
-                "proxy/udp",
-                &format!(
+            crate::log::warn_with("proxy/udp", || {
+                format!(
                     "UDP session destination limit ({limit}) reached; dropping pending QUIC packet to {}",
                     target.authority()
-                ),
-            );
+                )
+            });
             return Ok((target, Vec::new(), detected));
         }
         pending.insert(
@@ -1748,7 +1751,9 @@ async fn read_packet(
             return Ok(None);
         };
         if !xudp {
-            let data = read_data(reader, length).await?;
+            let Some(data) = read_data(reader, length).await? else {
+                continue;
+            };
             if data.is_empty() {
                 continue;
             }
@@ -1797,7 +1802,9 @@ async fn read_packet(
         };
         let data = if options & 1 != 0 {
             let length = usize::from(reader.read_u16().await?);
-            Some(read_data(reader, length).await?).filter(|data| !data.is_empty())
+            read_data(reader, length)
+                .await?
+                .filter(|data| !data.is_empty())
         } else {
             None
         };
@@ -1821,11 +1828,25 @@ async fn read_length(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<usi
     ))
 }
 
-async fn read_data(reader: &mut (impl AsyncRead + Unpin), length: usize) -> Result<Bytes> {
-    ensure!(length <= MAX_DATAGRAM, "oversized UDP packet");
+async fn read_data(
+    reader: &mut (impl AsyncRead + Unpin),
+    length: usize,
+) -> Result<Option<Bytes>> {
+    if length > MAX_DATAGRAM {
+        // Drain the oversized payload so the carrier stream stays synchronized
+        // and subsequent valid datagrams can still be processed.
+        let mut remaining = length;
+        let mut discard = [0u8; 4096];
+        while remaining > 0 {
+            let chunk = remaining.min(discard.len());
+            reader.read_exact(&mut discard[..chunk]).await?;
+            remaining -= chunk;
+        }
+        return Ok(None);
+    }
     let mut data = vec![0; length];
     reader.read_exact(&mut data).await?;
-    Ok(Bytes::from(data))
+    Ok(Some(Bytes::from(data)))
 }
 
 #[cfg(test)]
@@ -2323,5 +2344,296 @@ mod sender_tests {
 
         server_task.abort();
         echo_task.abort();
+    }
+
+    fn example_ipv6_target() -> Target {
+        Target {
+            host: Host::Ip("2001:db8::1".parse().unwrap()),
+            port: 443,
+        }
+    }
+
+    fn deterministic_payload(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn udp_framing_boundary_sizes_roundtrip_plain_and_xudp_ipv4_and_ipv6() {
+        let sizes = [
+            0usize,
+            1,
+            8191,
+            8192,
+            8193,
+            16384,
+            32768,
+            65000,
+            MAX_DATAGRAM,
+        ];
+        let targets = [example_target(), example_ipv6_target()];
+
+        for target in targets {
+            for xudp in [false, true] {
+                for (idx, &size) in sizes.iter().enumerate() {
+                    let payload =
+                        deterministic_payload(size, (idx as u8).wrapping_mul(17).wrapping_add(1));
+
+                    // 1. Sender::Stream writes a single unsplit frame per datagram.
+                    let writes = Arc::new(Mutex::new(Vec::new()));
+                    let mut sender = Sender::Stream(
+                        Box::new(Writes(writes.clone())),
+                        xudp.then(|| (target.clone(), true)),
+                        false,
+                    );
+                    assert_eq!(sender.send(&payload).await.unwrap(), size);
+                    let recorded = writes.lock().unwrap();
+                    assert_eq!(
+                        recorded.len(),
+                        1,
+                        "datagram of size {size} (xudp={xudp}) must not be split across writes"
+                    );
+                    let wire = recorded[0].clone();
+                    drop(recorded);
+
+                    let mut reader = wire.as_slice();
+                    let mut default = (!xudp).then(|| target.clone());
+                    let read = read_packet(&mut reader, xudp, &mut default).await.unwrap();
+                    if size == 0 {
+                        assert!(
+                            read.is_none(),
+                            "0-byte datagram (xudp={xudp}) should be skipped"
+                        );
+                    } else {
+                        let packet = read.expect("non-empty datagram must be read intact");
+                        assert_eq!(packet.target, target);
+                        assert_eq!(packet.data.len(), size);
+                        assert_eq!(packet.data, payload);
+                    }
+                    assert!(reader.is_empty(), "entire frame must be consumed");
+
+                    // 2. put_reply_frame round-trips the same boundary sizes intact.
+                    let mut reply_wire = Vec::new();
+                    put_reply_frame(
+                        &mut reply_wire,
+                        xudp,
+                        Packet {
+                            target: target.clone(),
+                            data: payload.clone().into(),
+                        },
+                    );
+                    let mut reply_reader = reply_wire.as_slice();
+                    let mut reply_default = Some(target.clone());
+                    let reply_read = read_packet(&mut reply_reader, xudp, &mut reply_default)
+                        .await
+                        .unwrap();
+                    if size == 0 {
+                        assert!(reply_read.is_none());
+                    } else {
+                        let packet = reply_read.expect("non-empty reply must be read intact");
+                        assert_eq!(packet.target, target);
+                        assert_eq!(packet.data.len(), size);
+                        assert_eq!(packet.data, payload);
+                    }
+                    assert!(reply_reader.is_empty());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_consecutive_multi_packet_burst_preserves_boundaries_and_order() {
+        let burst_sizes = [1usize, 8191, 8192, 8193, 16384, 32768, 65000, 1, 8193];
+        let v4 = example_target();
+        let v6 = example_ipv6_target();
+
+        // Plain UDP burst over a single contiguous stream.
+        {
+            let mut wire = Vec::new();
+            let expected: Vec<Vec<u8>> = burst_sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &sz)| {
+                    let data = deterministic_payload(sz, (i as u8).wrapping_add(10));
+                    put_reply_frame(
+                        &mut wire,
+                        false,
+                        Packet {
+                            target: v4.clone(),
+                            data: data.clone().into(),
+                        },
+                    );
+                    data
+                })
+                .collect();
+            let mut reader = wire.as_slice();
+            let mut default = Some(v4.clone());
+            for exp in &expected {
+                let pkt = read_packet(&mut reader, false, &mut default)
+                    .await
+                    .unwrap()
+                    .expect("expected burst packet");
+                assert_eq!(pkt.target, v4);
+                assert_eq!(&pkt.data, exp);
+            }
+            assert!(
+                read_packet(&mut reader, false, &mut default)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // XUDP burst alternating IPv4 and IPv6 targets over a single stream.
+        {
+            let mut wire = Vec::new();
+            let mut expected = Vec::new();
+            for (i, &sz) in burst_sizes.iter().enumerate() {
+                let target = if i % 2 == 0 { v4.clone() } else { v6.clone() };
+                let data = deterministic_payload(sz, (i as u8).wrapping_add(50));
+                put_reply_frame(
+                    &mut wire,
+                    true,
+                    Packet {
+                        target: target.clone(),
+                        data: data.clone().into(),
+                    },
+                );
+                expected.push((target, data));
+            }
+            let mut reader = wire.as_slice();
+            let mut default = Some(v4.clone());
+            for (exp_target, exp_data) in &expected {
+                let pkt = read_packet(&mut reader, true, &mut default)
+                    .await
+                    .unwrap()
+                    .expect("expected XUDP burst packet");
+                assert_eq!(&pkt.target, exp_target);
+                assert_eq!(&pkt.data, exp_data);
+            }
+            assert!(
+                read_packet(&mut reader, true, &mut default)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_oversized_packet_is_dropped_without_tearing_down_carrier() {
+        let v4 = example_target();
+        let v6 = example_ipv6_target();
+
+        // 1. Plain UDP: valid -> oversized (65508) -> valid (8193).
+        {
+            let first = deterministic_payload(128, 1);
+            let oversized = vec![0xAA; MAX_DATAGRAM + 1];
+            let second = deterministic_payload(8193, 2);
+
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&(first.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&first);
+            wire.extend_from_slice(&(oversized.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&oversized);
+            wire.extend_from_slice(&(second.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&second);
+
+            let mut reader = wire.as_slice();
+            let mut default = Some(v4.clone());
+            let pkt1 = read_packet(&mut reader, false, &mut default)
+                .await
+                .unwrap()
+                .expect("first packet");
+            assert_eq!(pkt1.data, first);
+            let pkt2 = read_packet(&mut reader, false, &mut default)
+                .await
+                .unwrap()
+                .expect("second packet after oversized must survive");
+            assert_eq!(pkt2.data, second);
+            assert!(
+                read_packet(&mut reader, false, &mut default)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 2. XUDP: valid New -> oversized Keep (65535) -> valid Keep (16384, IPv6).
+        {
+            let first = deterministic_payload(256, 3);
+            let oversized_len: u16 = u16::MAX;
+            let second = deterministic_payload(16384, 4);
+
+            let mut wire = Vec::new();
+            // New frame (status=1, options=1, net=2, target=v4)
+            let mut meta = vec![0, 0, 1, 1, 2];
+            put_target(&mut meta, &v4);
+            wire.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&meta);
+            wire.extend_from_slice(&(first.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&first);
+
+            // Oversized Keep frame (status=2, options=1, len=65535)
+            wire.extend_from_slice(&4u16.to_be_bytes());
+            wire.extend_from_slice(&[0, 0, 2, 1]);
+            wire.extend_from_slice(&oversized_len.to_be_bytes());
+            wire.extend(std::iter::repeat_n(0xBBu8, usize::from(oversized_len)));
+
+            // Valid Keep frame with IPv6 target
+            put_reply_frame(
+                &mut wire,
+                true,
+                Packet {
+                    target: v6.clone(),
+                    data: second.clone().into(),
+                },
+            );
+
+            let mut reader = wire.as_slice();
+            let mut default = None;
+            let pkt1 = read_packet(&mut reader, true, &mut default)
+                .await
+                .unwrap()
+                .expect("first XUDP packet");
+            assert_eq!(pkt1.target, v4);
+            assert_eq!(pkt1.data, first);
+            let pkt2 = read_packet(&mut reader, true, &mut default)
+                .await
+                .unwrap()
+                .expect("subsequent XUDP packet after oversized must survive");
+            assert_eq!(pkt2.target, v6);
+            assert_eq!(pkt2.data, second);
+            assert!(
+                read_packet(&mut reader, true, &mut default)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 3. Sender::Stream rejects oversized payloads instead of truncating u16 length.
+        {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let mut sender = Sender::Stream(Box::new(Writes(writes.clone())), None, false);
+            let oversized = vec![0u8; MAX_DATAGRAM + 1];
+            assert!(sender.send(&oversized).await.is_err());
+            assert!(writes.lock().unwrap().is_empty());
+        }
+
+        // 4. put_reply_frame drops oversized payloads without emitting corrupt frames.
+        {
+            let mut out = Vec::new();
+            put_reply_frame(
+                &mut out,
+                true,
+                Packet {
+                    target: v4,
+                    data: Bytes::from(vec![0u8; MAX_DATAGRAM + 1]),
+                },
+            );
+            assert!(out.is_empty());
+        }
     }
 }

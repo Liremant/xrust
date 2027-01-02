@@ -10,7 +10,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -95,6 +95,23 @@ fn current_clash_shard() -> usize {
 #[inline]
 fn connection_shard(id: u64) -> usize {
     (id as usize) & (CONNECTION_SHARDS - 1)
+}
+
+/// Lock-free fast-path gate indicating whether the Clash API is currently active.
+/// Checked with `Ordering::Relaxed` on every TCP/UDP connection so disabled
+/// deployments never acquire the global `CLASH_API` `RwLock`.
+static CLASH_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if the Clash API is currently active.
+#[inline]
+pub fn is_clash_active() -> bool {
+    CLASH_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Updates the global Clash API active flag.
+#[inline]
+pub(crate) fn set_clash_active(active: bool) {
+    CLASH_ACTIVE.store(active, Ordering::Release);
 }
 
 /// Selects which management API server(s) `xrust` exposes.
@@ -2945,6 +2962,38 @@ mod tests {
                 .await
                 .expect("streaming/WS connection did not close on shutdown")
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn disabled_clash_api_takes_lock_free_fast_path() {
+        // Ensure disabled state first.
+        crate::backend::test_set_clash_api_global(None);
+        assert!(!is_clash_active());
+
+        // Hold an exclusive write lock on the global CLASH_API RwLock.
+        // If `clash_api_global()` attempted to acquire the RwLock, this would deadlock.
+        {
+            let _write_guard = crate::backend::test_clash_api_write_guard();
+            assert!(
+                crate::backend::clash_api_global().is_none(),
+                "disabled Clash API must return None via AtomicBool fast path without touching RwLock"
+            );
+        }
+
+        // Enabling Clash API flips CLASH_ACTIVE and exposes the state.
+        let state = Arc::new(ClashApiState::new(None));
+        crate::backend::test_set_clash_api_global(Some(state.clone()));
+        assert!(is_clash_active());
+        let fetched = crate::backend::clash_api_global().expect("Clash API state should be active");
+        assert!(Arc::ptr_eq(&fetched, &state));
+
+        // Disabling resets CLASH_ACTIVE and restores the lock-free fast path.
+        crate::backend::test_set_clash_api_global(None);
+        assert!(!is_clash_active());
+        {
+            let _write_guard = crate::backend::test_clash_api_write_guard();
+            assert!(crate::backend::clash_api_global().is_none());
         }
     }
 }

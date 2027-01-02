@@ -1668,64 +1668,122 @@ impl RuleSetManager {
         }
     }
 
+    /// Returns `true` if at least one remote `.srs` rule-set is configured.
+    pub fn has_remote(&self) -> bool {
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|e| e.config.kind == RuleSetKind::Remote)
+    }
+
     /// Spawn a background task that performs an initial fetch for all remote
     /// rule-sets and periodically refreshes each one according to its `update_interval`.
+    /// Returns `None` when no remote rule-sets are configured.
     ///
     /// Child updater tasks live in a `JoinSet` holding `Weak<RuleSetManager>`, so
-    /// aborting the returned handle cancels all child tasks immediately and never
+    /// aborting or signalling shutdown cancels all child tasks immediately and never
     /// pins dropped `RuleSetManager` instances.
-    pub fn start_background_updater(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+    pub fn start_background_updater_with_shutdown(
+        self: &Arc<Self>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let remote_targets: Vec<(String, Duration)> = {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .filter(|e| e.config.kind == RuleSetKind::Remote)
+                .map(|e| (e.config.tag.clone(), e.update_interval))
+                .collect()
+        };
+        if remote_targets.is_empty() {
+            return None;
+        }
         let weak_manager = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let remote_targets: Vec<(String, Duration)> = {
-                let Some(manager) = weak_manager.upgrade() else {
-                    return;
-                };
-                let guard = manager.entries.read().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .values()
-                    .filter(|e| e.config.kind == RuleSetKind::Remote)
-                    .map(|e| (e.config.tag.clone(), e.update_interval))
-                    .collect()
-            };
-            if remote_targets.is_empty() {
-                return;
-            }
+        Some(tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             for (tag, interval) in remote_targets {
                 let weak_mgr = weak_manager.clone();
+                let mut rx = shutdown.clone();
                 tasks.spawn(async move {
-                    // Initial fetch on startup; scope strong Arc so it is never held across sleeps.
+                    if *rx.borrow() {
+                        return;
+                    }
+                    // Initial fetch on startup, cancellable on shutdown;
+                    // scope strong Arc so it is never held across sleeps.
                     {
                         let Some(mgr) = weak_mgr.upgrade() else {
                             return;
                         };
-                        if let Err(err) = mgr.update_one(&tag).await {
-                            crate::log::warn(
-                                "app/srs",
-                                &format!("initial rule-set update failed for {tag}: {err:#}"),
-                            );
+                        tokio::select! {
+                            biased;
+                            res = rx.changed() => {
+                                if res.is_err() || *rx.borrow() {
+                                    return;
+                                }
+                            }
+                            res = mgr.update_one(&tag) => {
+                                if let Err(err) = res {
+                                    crate::log::warn(
+                                        "app/srs",
+                                        &format!("initial rule-set update failed for {tag}: {err:#}"),
+                                    );
+                                }
+                            }
                         }
                     }
                     let period = interval.max(Duration::from_secs(60));
                     let mut ticker = tokio::time::interval(period);
                     ticker.tick().await; // consume immediate tick
                     loop {
-                        ticker.tick().await;
-                        let Some(mgr) = weak_mgr.upgrade() else {
-                            return;
-                        };
-                        if let Err(err) = mgr.update_one(&tag).await {
-                            crate::log::warn(
-                                "app/srs",
-                                &format!("periodic rule-set update failed for {tag}: {err:#}"),
-                            );
+                        tokio::select! {
+                            biased;
+                            res = rx.changed() => {
+                                if res.is_err() || *rx.borrow() {
+                                    return;
+                                }
+                            }
+                            _ = ticker.tick() => {
+                                let Some(mgr) = weak_mgr.upgrade() else {
+                                    return;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    res = rx.changed() => {
+                                        if res.is_err() || *rx.borrow() {
+                                            return;
+                                        }
+                                    }
+                                    res = mgr.update_one(&tag) => {
+                                        if let Err(err) = res {
+                                            crate::log::warn(
+                                                "app/srs",
+                                                &format!("periodic rule-set update failed for {tag}: {err:#}"),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 });
             }
             while tasks.join_next().await.is_some() {}
-        })
+        }))
+    }
+
+    /// Spawn a background task that performs an initial fetch for all remote
+    /// rule-sets and periodically refreshes each one according to its `update_interval`.
+    #[allow(dead_code)]
+    pub fn start_background_updater(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        match self.start_background_updater_with_shutdown(rx) {
+            Some(handle) => tokio::spawn(async move {
+                let _keep_tx_alive = tx;
+                let _ = handle.await;
+            }),
+            None => tokio::spawn(async {}),
+        }
     }
 }
 

@@ -2783,6 +2783,7 @@ pub(crate) struct ReloadConfig {
     pub fakedns: Option<crate::fakedns::FakeDnsConfig>,
     pub observatory: Option<crate::balancer::ObservatoryConfig>,
     pub burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
+    pub metrics_listen: Option<SocketAddr>,
     /// Built here so an invalid `hints` section fails before anything changes.
     pub hints: crate::hints::NodeLoadSampler,
     pub client_hints: bool,
@@ -3149,6 +3150,7 @@ pub(crate) fn parse_reload_parts_allowing(
         .map(serde_json::from_value)
         .transpose()
         .context("unsupported native DNS settings")?;
+    let metrics_listen = resolve_metrics_listen(profile.metrics.as_ref())?;
     Ok(ReloadConfig {
         log: profile.log,
         policy,
@@ -3169,6 +3171,7 @@ pub(crate) fn parse_reload_parts_allowing(
         fakedns: profile.fakedns,
         observatory: profile.observatory,
         burst_observatory: profile.burst_observatory,
+        metrics_listen,
         client_hints: crate::hints::client_enabled(profile.hints.as_ref()),
         hints: crate::hints::NodeLoadSampler::new(&profile.hints.unwrap_or_default())?,
     })
