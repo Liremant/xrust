@@ -656,10 +656,23 @@ where
 }
 
 enum CascadeReadState {
-    Uuid { buf: [u8; 16], pos: usize },
-    Header { buf: [u8; 5], pos: usize },
-    Content { cmd: u8, left: usize, padding: usize },
-    Padding { cmd: u8, left: usize },
+    Uuid {
+        buf: [u8; 16],
+        pos: usize,
+    },
+    Header {
+        buf: [u8; 5],
+        pos: usize,
+    },
+    Content {
+        cmd: u8,
+        left: usize,
+        padding: usize,
+    },
+    Padding {
+        cmd: u8,
+        left: usize,
+    },
     Passthrough,
 }
 
@@ -1103,9 +1116,8 @@ impl<S> RelayTcp<S> {
 impl<S: AsyncWrite + Unpin> RelayTcp<S> {
     fn poll_drain_header(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         while self.header_pos < self.header.len() {
-            let n = ready!(
-                Pin::new(&mut self.stream).poll_write(cx, &self.header[self.header_pos..])
-            )?;
+            let n =
+                ready!(Pin::new(&mut self.stream).poll_write(cx, &self.header[self.header_pos..]))?;
             if n == 0 {
                 return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
             }
@@ -1231,7 +1243,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RelayTcp<S> {
             }
             let header_len = rem_header.len();
             let poll = if this.stream.is_write_vectored() {
-                let slices = [std::io::IoSlice::new(rem_header), std::io::IoSlice::new(data)];
+                let slices = [
+                    std::io::IoSlice::new(rem_header),
+                    std::io::IoSlice::new(data),
+                ];
                 Pin::new(&mut this.stream).poll_write_vectored(cx, &slices)
             } else {
                 let mut combined = [0u8; 4096];

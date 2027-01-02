@@ -1828,10 +1828,7 @@ async fn read_length(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<usi
     ))
 }
 
-async fn read_data(
-    reader: &mut (impl AsyncRead + Unpin),
-    length: usize,
-) -> Result<Option<Bytes>> {
+async fn read_data(reader: &mut (impl AsyncRead + Unpin), length: usize) -> Result<Option<Bytes>> {
     if length > MAX_DATAGRAM {
         // Drain the oversized payload so the carrier stream stays synchronized
         // and subsequent valid datagrams can still be processed.

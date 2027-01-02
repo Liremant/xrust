@@ -183,7 +183,10 @@ impl EvalCtx {
     /// custom `metadata` map entries).
     #[inline]
     pub fn get_metadata(&self, name: &str) -> Option<u64> {
-        self.metadata.get(name).copied().or_else(|| self.addr_meta.get(name))
+        self.metadata
+            .get(name)
+            .copied()
+            .or_else(|| self.addr_meta.get(name))
     }
 
     /// Go's `newEvalContextWithAddrs`: `local_port`/`dst_port_u16` and

@@ -277,7 +277,9 @@ where
                 while this.pos < buf.len() {
                     match Pin::new(&mut *this.writer).poll_write(cx, &buf[this.pos..]) {
                         Poll::Ready(Ok(0)) => {
-                            break 'outer Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                            break 'outer Poll::Ready(Err(io::Error::from(
+                                io::ErrorKind::WriteZero,
+                            )));
                         }
                         Poll::Ready(Ok(n)) => {
                             this.pos += n;

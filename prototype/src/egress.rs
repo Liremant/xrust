@@ -1596,7 +1596,9 @@ impl FragmentedStream {
                                 tokio::time::Instant::now() + Duration::from_millis(delay);
                             match self.sleep.as_mut() {
                                 Some(s) => s.as_mut().reset(deadline),
-                                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+                                None => {
+                                    self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline)))
+                                }
                             }
                             self.sleep_active = true;
                         }
@@ -2141,7 +2143,10 @@ impl HttpProxy {
             && !has_proxy_auth
         {
             let credentials = STANDARD.encode(format!("{}:{}", user.user, user.pass));
-            let _ = write!(static_headers, "Proxy-Authorization: Basic {credentials}\r\n");
+            let _ = write!(
+                static_headers,
+                "Proxy-Authorization: Basic {credentials}\r\n"
+            );
         }
         for (name, value) in &self.headers {
             ensure!(
@@ -2227,10 +2232,7 @@ impl HttpProxy {
             };
             ensure!(n != 0, "unexpected EOF reading HTTP CONNECT response");
             let data: &[u8] = overflow.as_deref().unwrap_or(&stack_buf[..filled]);
-            if let Some(pos) = data[scan_from..]
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-            {
+            if let Some(pos) = data[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
                 break scan_from + pos + 4;
             }
             scan_from = data.len().saturating_sub(3);

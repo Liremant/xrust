@@ -736,9 +736,16 @@ mod tests {
         let mut encoder = Encoder::new(Uuid::from_u128(9), false);
         let progress = crate::half_close::Progress::default();
         let relay = tokio::spawn(async move {
-            crate::relay_vision_padded(&mut src_rx, &mut writer, &mut encoder, None, None, &progress)
-                .await
-                .unwrap();
+            crate::relay_vision_padded(
+                &mut src_rx,
+                &mut writer,
+                &mut encoder,
+                None,
+                None,
+                &progress,
+            )
+            .await
+            .unwrap();
         });
 
         // Write a TLS ServerHello without closing the source (simulating TLS handshake pause).

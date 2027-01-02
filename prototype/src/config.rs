@@ -1109,12 +1109,13 @@ impl InboundTlsSettings {
 
         let acme_cfg = self.acme.take().filter(|a| a.enabled);
         let acme_paths = if let Some(ref acme) = acme_cfg {
-            let existing_paths = self.certificates.iter().find_map(|c| {
-                match (&c.certificate_file, &c.key_file) {
-                    (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
-                    _ => None,
-                }
-            });
+            let existing_paths =
+                self.certificates
+                    .iter()
+                    .find_map(|c| match (&c.certificate_file, &c.key_file) {
+                        (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
+                        _ => None,
+                    });
             let (cert_path, key_path) = existing_paths.unwrap_or_else(|| {
                 let (c, k) = acme.default_cert_paths();
                 if self.certificates.is_empty() {

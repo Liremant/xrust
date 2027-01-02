@@ -452,7 +452,8 @@ impl Transport {
                 let user_agent = if settings.user_agent.is_empty() {
                     HeaderValue::from_static("grpc-go/1.76.0")
                 } else {
-                    HeaderValue::from_str(&settings.user_agent).context("invalid gRPC user_agent")?
+                    HeaderValue::from_str(&settings.user_agent)
+                        .context("invalid gRPC user_agent")?
                 };
                 Self::Grpc {
                     http_uri,

@@ -12,7 +12,6 @@ mod cert_reload;
 mod cli;
 mod cli_api;
 mod cli_tls;
-mod doctor;
 mod client;
 #[cfg(test)]
 mod client_profile_tests;
@@ -20,6 +19,7 @@ mod client_profile_tests;
 mod compat_tests;
 mod config;
 pub mod dns;
+mod doctor;
 mod dokodemo;
 mod domain_trie;
 pub mod ech_server;
@@ -373,7 +373,9 @@ enum CliAction {
     },
 }
 
-fn strip_lang_flag(args: impl IntoIterator<Item = String>) -> Result<(Option<i18n::Language>, Vec<String>)> {
+fn strip_lang_flag(
+    args: impl IntoIterator<Item = String>,
+) -> Result<(Option<i18n::Language>, Vec<String>)> {
     let mut lang: Option<i18n::Language> = None;
     let mut rest = Vec::new();
     let mut iter = args.into_iter();
@@ -539,7 +541,11 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
             paths.push(arg);
         }
     }
-    ensure!(!paths.is_empty(), "{}", i18n::t(i18n::Msg::SupplyConfigFile));
+    ensure!(
+        !paths.is_empty(),
+        "{}",
+        i18n::t(i18n::Msg::SupplyConfigFile)
+    );
     if strict || json {
         ensure!(
             strict && !dump && watch_secs.is_none(),
@@ -913,10 +919,7 @@ pub async fn run_cli() -> Result<()> {
                             )
                             .await
                             {
-                                log::warn(
-                                    "proxy/shadowtls",
-                                    &format!("forward failed: {err}"),
-                                );
+                                log::warn("proxy/shadowtls", &format!("forward failed: {err}"));
                             }
                         }
                         Ok(shadowtls::ShadowTlsAcceptResult::FallbackCompleted) => {}
@@ -967,10 +970,8 @@ pub async fn run_cli() -> Result<()> {
                             let tag = Arc::clone(&tag);
                             async move {
                                 let target = parse_target_authority(&target_str)?;
-                                let email = user
-                                    .as_ref()
-                                    .map(|u| u.username.as_str())
-                                    .unwrap_or("");
+                                let email =
+                                    user.as_ref().map(|u| u.username.as_str()).unwrap_or("");
                                 forward_tcp_stream(
                                     backend, traffic, &tag, email, peer, local_addr, target, stream,
                                 )
@@ -1029,10 +1030,7 @@ pub async fn run_cli() -> Result<()> {
                                     )
                                     .await
                                     {
-                                        log::warn(
-                                            "proxy/mieru",
-                                            &format!("forward failed: {err}"),
-                                        );
+                                        log::warn("proxy/mieru", &format!("forward failed: {err}"));
                                     }
                                 });
                             }
@@ -1647,7 +1645,13 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         };
         let ours = if head.len() >= 18 && head[0] == 0 && valid_command {
             if let Ok(id) = Uuid::from_slice(&head[1..17]) {
-                if let Some(u) = inbound.users.read().unwrap().get(&state::user_key(id)).cloned() {
+                if let Some(u) = inbound
+                    .users
+                    .read()
+                    .unwrap()
+                    .get(&state::user_key(id))
+                    .cloned()
+                {
                     prefetched_user = Some((id, u));
                     true
                 } else {
@@ -2706,9 +2710,7 @@ impl RealityConnection {
     }
 }
 
-async fn resolve_reality_domain_cached(
-    target: &routing::Target,
-) -> Result<Arc<[SocketAddr]>> {
+async fn resolve_reality_domain_cached(target: &routing::Target) -> Result<Arc<[SocketAddr]>> {
     const REALITY_DNS_TTL: Duration = Duration::from_secs(30);
     static CACHE: std::sync::OnceLock<
         std::sync::RwLock<std::collections::HashMap<routing::Target, (Instant, Arc<[SocketAddr]>)>>,
@@ -3653,7 +3655,10 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CoalescingWriter<W> {
             }
             let header_len = rem_header.len();
             let poll = if this.inner.is_write_vectored() {
-                let slices = [std::io::IoSlice::new(rem_header), std::io::IoSlice::new(buf)];
+                let slices = [
+                    std::io::IoSlice::new(rem_header),
+                    std::io::IoSlice::new(buf),
+                ];
                 std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, &slices)
             } else {
                 let mut combined = [0u8; 4096];
@@ -3707,7 +3712,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CoalescingWriter<W> {
             slices[0] = std::io::IoSlice::new(rem_header);
             let count = bufs.len().min(16);
             slices[1..1 + count].copy_from_slice(&bufs[..count]);
-            match std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, &slices[..1 + count]) {
+            match std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, &slices[..1 + count])
+            {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
                 std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
                 std::task::Poll::Ready(Ok(0)) => return std::task::Poll::Ready(Ok(0)),
@@ -4074,13 +4080,8 @@ async fn relay_raw_uplink(
         }
     }
     let mut read = read;
-    half_close::copy_with_capacity_progress(
-        &mut read,
-        write,
-        RELAY_BUFFER,
-        Some(progress.clone()),
-    )
-    .await?;
+    half_close::copy_with_capacity_progress(&mut read, write, RELAY_BUFFER, Some(progress.clone()))
+        .await?;
     Ok(())
 }
 

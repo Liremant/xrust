@@ -236,7 +236,7 @@ mod imp {
                         Some(pipe)
                     }
                 });
-                if let Ok(Some(pipe)) | Err(_) = returned {
+                if let Ok(Some(pipe)) = returned {
                     let cap = global_shard_limit();
                     if cap > 0 {
                         let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
