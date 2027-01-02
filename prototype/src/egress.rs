@@ -2772,12 +2772,15 @@ impl VlessProxy {
         let default_host = stream
             .tls_settings
             .as_ref()
-            .and_then(|tls| tls.server_name.clone())
+            .and_then(|tls| tls.server_name.as_deref())
+            .map(str::trim)
             .filter(|name| !name.is_empty())
             .or_else(|| {
                 let reality = stream.reality_settings.as_ref()?;
-                (!reality.server_name.is_empty()).then(|| reality.server_name.clone())
+                let name = reality.server_name.trim();
+                (!name.is_empty()).then_some(name)
             })
+            .map(str::to_owned)
             .unwrap_or_else(|| server.address.clone());
         let transport = Transport::compile(
             &stream.network,
