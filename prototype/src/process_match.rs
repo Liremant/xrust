@@ -94,7 +94,7 @@ pub fn lookup_process(
     })?;
 
     if entry.inode != 0
-        && let Some(cached) = lookup_cached_inode(entry.inode)
+        && let Some(cached) = lookup_cached_inode(entry.inode, entry.uid)
     {
         return Some(cached);
     }
@@ -104,10 +104,12 @@ pub fn lookup_process(
         ..Default::default()
     };
 
+    let mut extra_inodes = Vec::new();
     if entry.inode != 0
-        && let Some(pid) = find_pid_by_socket_inode(entry.inode)
+        && let Some((pid, discovered)) = find_pid_by_socket_inode(entry.inode, Some(entry.uid))
     {
-        let (proc_name, proc_path) = lookup_cached_pid(pid);
+        extra_inodes = discovered;
+        let (proc_name, proc_path) = lookup_cached_pid(pid, entry.uid);
         info.process_name = proc_name;
         info.process_path = proc_path;
         if info.process_name.is_none()
@@ -123,7 +125,7 @@ pub fn lookup_process(
     info.package_name = lookup_cached_package(entry.uid);
 
     if entry.inode != 0 {
-        store_cached_inode(entry.inode, info.clone());
+        store_cached_inodes(entry.inode, &extra_inodes, info.clone());
     }
 
     Some(info)
@@ -152,14 +154,15 @@ pub async fn lookup_process_async(
 mod netlink_diag {
     use super::{ProcNetEntry, SocketProtocol};
     use std::cell::RefCell;
-    use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+    use std::net::{IpAddr, SocketAddr};
     use std::os::fd::RawFd;
 
     const NETLINK_SOCK_DIAG: libc::c_int = 4;
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
     const NLM_F_REQUEST: u16 = 0x01;
     const NLMSG_ERROR: u16 = 2;
-    const NLMSG_DONE: u16 = 3;
+    const MAX_RECV_ITERS: usize = 8;
+    const MAX_SEND_EINTR_RETRIES: usize = 4;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -250,6 +253,14 @@ mod netlink_diag {
             Some(Self { fd, seq: 1 })
         }
 
+        /// Queries the kernel for an exact socket 4-tuple.
+        ///
+        /// Returns:
+        /// - `Ok(Some((uid, inode)))` when the socket is found (socket synchronized).
+        /// - `Ok(None)` on a clean `NLMSG_ERROR` with matching `nlmsg_seq` and `-ENOENT`
+        ///   (socket not found, stream still synchronized).
+        /// - `Err(())` on I/O error, timeout, unexpected sequence, or loop exhaustion
+        ///   (caller MUST close and discard this `DiagSocket` to avoid permanent desync).
         fn query_exact(
             &mut self,
             proto: SocketProtocol,
@@ -258,7 +269,7 @@ mod netlink_diag {
             src_port: u16,
             dst_ip: [u8; 16],
             dst_port: u16,
-        ) -> Option<(u32, u64)> {
+        ) -> Result<Option<(u32, u64)>, ()> {
             let seq = self.seq;
             self.seq = self.seq.wrapping_add(1).max(1);
             let msg = DiagRequest {
@@ -291,49 +302,87 @@ mod netlink_diag {
 
             let mut kernel_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
             kernel_addr.nl_family = libc::AF_NETLINK as u16;
-            // SAFETY: sending well-formed repr(C) netlink request to kernel pid 0.
-            let sent = unsafe {
-                libc::sendto(
-                    self.fd,
-                    (&msg as *const DiagRequest).cast(),
-                    std::mem::size_of::<DiagRequest>(),
-                    0,
-                    (&kernel_addr as *const libc::sockaddr_nl).cast(),
-                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-                )
-            };
+            let mut sent = -1isize;
+            for _ in 0..MAX_SEND_EINTR_RETRIES {
+                // SAFETY: sending well-formed repr(C) netlink request to kernel pid 0.
+                sent = unsafe {
+                    libc::sendto(
+                        self.fd,
+                        (&msg as *const DiagRequest).cast(),
+                        std::mem::size_of::<DiagRequest>(),
+                        0,
+                        (&kernel_addr as *const libc::sockaddr_nl).cast(),
+                        std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                    )
+                };
+                if sent >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                {
+                    break;
+                }
+            }
             if sent != std::mem::size_of::<DiagRequest>() as isize {
-                return None;
+                return Err(());
             }
 
             let mut buf = [0u8; 512];
-            // SAFETY: receiving netlink reply into stack buffer.
-            let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-            let min_len = std::mem::size_of::<NlMsgHdr>() + std::mem::size_of::<InetDiagMsg>();
-            if n < std::mem::size_of::<NlMsgHdr>() as isize {
-                return None;
+            let hdr_len = std::mem::size_of::<NlMsgHdr>();
+            let min_len = hdr_len + std::mem::size_of::<InetDiagMsg>();
+            let err_min_len = hdr_len + std::mem::size_of::<libc::c_int>();
+
+            for _ in 0..MAX_RECV_ITERS {
+                // SAFETY: receiving netlink reply into stack buffer.
+                let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                if n < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    // Timeout (EAGAIN/EWOULDBLOCK) or I/O error: socket state is unknown.
+                    return Err(());
+                }
+                let n = n as usize;
+                if n < hdr_len {
+                    return Err(());
+                }
+                // SAFETY: `n >= size_of::<NlMsgHdr>()`, read_unaligned handles any alignment.
+                let nlh = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<NlMsgHdr>()) };
+                if nlh.nlmsg_seq != seq {
+                    // Drain stale delayed replies whose sequence is behind `seq` (wrap-safe).
+                    let behind = seq.wrapping_sub(nlh.nlmsg_seq);
+                    if behind > 0 && behind < (u32::MAX / 2) {
+                        continue;
+                    }
+                    // Future or unexpected sequence number -> desynced.
+                    return Err(());
+                }
+                if nlh.nlmsg_type == NLMSG_ERROR {
+                    if n >= err_min_len {
+                        // SAFETY: `n >= hdr_len + size_of::<libc::c_int>()`.
+                        let err = unsafe {
+                            std::ptr::read_unaligned(
+                                buf.as_ptr().add(hdr_len).cast::<libc::c_int>(),
+                            )
+                        };
+                        if err == -libc::ENOENT {
+                            // Clean negative reply: socket not found, stream still synchronized.
+                            return Ok(None);
+                        }
+                    }
+                    return Err(());
+                }
+                if nlh.nlmsg_type == SOCK_DIAG_BY_FAMILY
+                    && (nlh.nlmsg_len as usize) >= min_len
+                    && n >= min_len
+                {
+                    // SAFETY: `n >= size_of::<NlMsgHdr>() + size_of::<InetDiagMsg>()`.
+                    let diag = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(hdr_len).cast::<InetDiagMsg>())
+                    };
+                    return Ok(Some((diag.idiag_uid, u64::from(diag.idiag_inode))));
+                }
+                return Err(());
             }
-            let n = n as usize;
-            // SAFETY: `n >= size_of::<NlMsgHdr>()`, read_unaligned handles any alignment.
-            let nlh = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<NlMsgHdr>()) };
-            if nlh.nlmsg_seq != seq
-                || nlh.nlmsg_type == NLMSG_ERROR
-                || nlh.nlmsg_type == NLMSG_DONE
-                || nlh.nlmsg_type != SOCK_DIAG_BY_FAMILY
-                || (nlh.nlmsg_len as usize) < min_len
-                || n < min_len
-            {
-                return None;
-            }
-            // SAFETY: `n >= size_of::<NlMsgHdr>() + size_of::<InetDiagMsg>()`.
-            let diag = unsafe {
-                std::ptr::read_unaligned(
-                    buf.as_ptr()
-                        .add(std::mem::size_of::<NlMsgHdr>())
-                        .cast::<InetDiagMsg>(),
-                )
-            };
-            Some((diag.idiag_uid, u64::from(diag.idiag_inode)))
+            // Exhausted recv bound without observing our sequence -> reset socket.
+            Err(())
         }
     }
 
@@ -358,66 +407,79 @@ mod netlink_diag {
         let rem = remote?;
         TL_DIAG.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let sock = slot.get_or_insert_with(DiagSocket::open).as_mut()?;
-            let res = match (local.ip(), rem.ip()) {
-                (IpAddr::V4(l4), IpAddr::V4(r4)) => {
-                    let mut src = [0u8; 16];
-                    let mut dst = [0u8; 16];
-                    src[..4].copy_from_slice(&l4.octets());
-                    dst[..4].copy_from_slice(&r4.octets());
-                    sock.query_exact(
-                        proto,
-                        libc::AF_INET as u8,
-                        src,
-                        local.port(),
-                        dst,
-                        rem.port(),
-                    )
-                    .or_else(|| {
-                        // Dual-stack IPv6 socket holding an IPv4-mapped connection.
-                        let l6 = l4.to_ipv6_mapped().octets();
-                        let r6 = r4.to_ipv6_mapped().octets();
-                        sock.query_exact(
+            let res = {
+                let sock = slot.get_or_insert_with(DiagSocket::open).as_mut()?;
+                match (local.ip(), rem.ip()) {
+                    (IpAddr::V4(l4), IpAddr::V4(r4)) => {
+                        let mut src = [0u8; 16];
+                        let mut dst = [0u8; 16];
+                        src[..4].copy_from_slice(&l4.octets());
+                        dst[..4].copy_from_slice(&r4.octets());
+                        match sock.query_exact(
                             proto,
-                            libc::AF_INET6 as u8,
-                            l6,
+                            libc::AF_INET as u8,
+                            src,
                             local.port(),
-                            r6,
+                            dst,
                             rem.port(),
-                        )
-                    })
+                        ) {
+                            Ok(Some(found)) => Ok(Some(found)),
+                            Ok(None) => {
+                                // Dual-stack IPv6 socket holding an IPv4-mapped connection.
+                                let l6 = l4.to_ipv6_mapped().octets();
+                                let r6 = r4.to_ipv6_mapped().octets();
+                                sock.query_exact(
+                                    proto,
+                                    libc::AF_INET6 as u8,
+                                    l6,
+                                    local.port(),
+                                    r6,
+                                    rem.port(),
+                                )
+                            }
+                            Err(()) => Err(()),
+                        }
+                    }
+                    (IpAddr::V6(l6), IpAddr::V6(r6)) => sock.query_exact(
+                        proto,
+                        libc::AF_INET6 as u8,
+                        l6.octets(),
+                        local.port(),
+                        r6.octets(),
+                        rem.port(),
+                    ),
+                    (IpAddr::V4(l4), IpAddr::V6(r6)) => sock.query_exact(
+                        proto,
+                        libc::AF_INET6 as u8,
+                        l4.to_ipv6_mapped().octets(),
+                        local.port(),
+                        r6.octets(),
+                        rem.port(),
+                    ),
+                    (IpAddr::V6(l6), IpAddr::V4(r4)) => sock.query_exact(
+                        proto,
+                        libc::AF_INET6 as u8,
+                        l6.octets(),
+                        local.port(),
+                        r4.to_ipv6_mapped().octets(),
+                        rem.port(),
+                    ),
                 }
-                (IpAddr::V6(l6), IpAddr::V6(r6)) => sock.query_exact(
-                    proto,
-                    libc::AF_INET6 as u8,
-                    l6.octets(),
-                    local.port(),
-                    r6.octets(),
-                    rem.port(),
-                ),
-                (IpAddr::V4(l4), IpAddr::V6(r6)) => sock.query_exact(
-                    proto,
-                    libc::AF_INET6 as u8,
-                    l4.to_ipv6_mapped().octets(),
-                    local.port(),
-                    r6.octets(),
-                    rem.port(),
-                ),
-                (IpAddr::V6(l6), IpAddr::V4(r4)) => sock.query_exact(
-                    proto,
-                    libc::AF_INET6 as u8,
-                    l6.octets(),
-                    local.port(),
-                    Ipv6Addr::from(r4.to_ipv6_mapped()).octets(),
-                    rem.port(),
-                ),
             };
-            res.map(|(uid, inode)| ProcNetEntry {
-                local_addr: local,
-                remote_addr: rem,
-                uid,
-                inode,
-            })
+            match res {
+                Ok(Some((uid, inode))) => Some(ProcNetEntry {
+                    local_addr: local,
+                    remote_addr: rem,
+                    uid,
+                    inode,
+                }),
+                Ok(None) => None,
+                Err(()) => {
+                    // Desynced or errored netlink socket: close and clear so next lookup reopens.
+                    *slot = None;
+                    None
+                }
+            }
         })
     }
 }
@@ -439,6 +501,10 @@ const INODE_CACHE_MAX: usize = 4096;
 const PID_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const PID_CACHE_MAX: usize = 2048;
+#[cfg(target_os = "linux")]
+const MAX_CACHED_PID_PROBES: usize = 64;
+#[cfg(target_os = "linux")]
+const MAX_OPPORTUNISTIC_INODES: usize = 64;
 
 #[cfg(target_os = "linux")]
 fn inode_cache() -> &'static std::sync::RwLock<HashMap<u64, (std::time::Instant, ProcessInfo)>> {
@@ -449,23 +515,34 @@ fn inode_cache() -> &'static std::sync::RwLock<HashMap<u64, (std::time::Instant,
 }
 
 #[cfg(target_os = "linux")]
-fn lookup_cached_inode(inode: u64) -> Option<ProcessInfo> {
+fn lookup_cached_inode(inode: u64, uid: u32) -> Option<ProcessInfo> {
     let guard = inode_cache().read().ok()?;
     let (ts, info) = guard.get(&inode)?;
-    (ts.elapsed() < INODE_CACHE_TTL).then(|| info.clone())
+    (ts.elapsed() < INODE_CACHE_TTL && info.uid == Some(uid)).then(|| info.clone())
 }
 
 #[cfg(target_os = "linux")]
-fn store_cached_inode(inode: u64, info: ProcessInfo) {
+fn store_cached_inodes(primary_inode: u64, extra_inodes: &[u64], info: ProcessInfo) {
     if let Ok(mut guard) = inode_cache().write() {
         let now = std::time::Instant::now();
-        if guard.len() >= INODE_CACHE_MAX {
+        let needed = 1usize.saturating_add(extra_inodes.len());
+        if guard.len().saturating_add(needed) > INODE_CACHE_MAX {
             guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < INODE_CACHE_TTL);
-            if guard.len() >= INODE_CACHE_MAX {
+            if guard.len().saturating_add(needed) > INODE_CACHE_MAX {
                 guard.clear();
             }
         }
-        guard.insert(inode, (now, info));
+        for &inode in extra_inodes {
+            if guard.len().saturating_add(1) >= INODE_CACHE_MAX {
+                break;
+            }
+            if inode != 0 && inode != primary_inode {
+                guard.insert(inode, (now, info.clone()));
+            }
+        }
+        if primary_inode != 0 {
+            guard.insert(primary_inode, (now, info));
+        }
     }
 }
 
@@ -473,20 +550,27 @@ fn store_cached_inode(inode: u64, info: ProcessInfo) {
 type PidMeta = (Option<String>, Option<String>);
 
 #[cfg(target_os = "linux")]
-fn pid_cache() -> &'static std::sync::RwLock<HashMap<u32, (std::time::Instant, PidMeta)>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::RwLock<HashMap<u32, (std::time::Instant, PidMeta)>>,
-    > = std::sync::OnceLock::new();
+struct PidCacheEntry {
+    updated_at: std::time::Instant,
+    uid: u32,
+    meta: PidMeta,
+}
+
+#[cfg(target_os = "linux")]
+fn pid_cache() -> &'static std::sync::RwLock<HashMap<u32, PidCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<u32, PidCacheEntry>>> =
+        std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
 }
 
 #[cfg(target_os = "linux")]
-fn lookup_cached_pid(pid: u32) -> PidMeta {
+fn lookup_cached_pid(pid: u32, uid: u32) -> PidMeta {
     if let Ok(guard) = pid_cache().read()
-        && let Some((ts, meta)) = guard.get(&pid)
-        && ts.elapsed() < PID_CACHE_TTL
+        && let Some(entry) = guard.get(&pid)
+        && entry.uid == uid
+        && entry.updated_at.elapsed() < PID_CACHE_TTL
     {
-        return meta.clone();
+        return entry.meta.clone();
     }
     let name = read_proc_comm(pid);
     let path = read_proc_exe(pid).or_else(|| read_proc_cmdline_argv0(pid));
@@ -494,14 +578,52 @@ fn lookup_cached_pid(pid: u32) -> PidMeta {
     if let Ok(mut guard) = pid_cache().write() {
         let now = std::time::Instant::now();
         if guard.len() >= PID_CACHE_MAX {
-            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < PID_CACHE_TTL);
+            guard.retain(|_, e| now.saturating_duration_since(e.updated_at) < PID_CACHE_TTL);
             if guard.len() >= PID_CACHE_MAX {
                 guard.clear();
             }
         }
-        guard.insert(pid, (now, meta.clone()));
+        guard.insert(
+            pid,
+            PidCacheEntry {
+                updated_at: now,
+                uid,
+                meta: meta.clone(),
+            },
+        );
     }
     meta
+}
+
+#[cfg(target_os = "linux")]
+fn recent_cached_pids(uid: Option<u32>) -> Vec<u32> {
+    let Ok(guard) = pid_cache().read() else {
+        return Vec::new();
+    };
+    if guard.is_empty() {
+        return Vec::new();
+    }
+    let now = std::time::Instant::now();
+    let mut candidates: Vec<(std::time::Instant, u32)> = guard
+        .iter()
+        .filter_map(|(&pid, entry)| {
+            if now.saturating_duration_since(entry.updated_at) >= PID_CACHE_TTL {
+                return None;
+            }
+            if let Some(expected_uid) = uid
+                && entry.uid != expected_uid
+            {
+                return None;
+            }
+            Some((entry.updated_at, pid))
+        })
+        .collect();
+    if candidates.len() > MAX_CACHED_PID_PROBES {
+        candidates.select_nth_unstable_by(MAX_CACHED_PID_PROBES, |a, b| b.0.cmp(&a.0));
+        candidates.truncate(MAX_CACHED_PID_PROBES);
+    }
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().map(|(_, pid)| pid).collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -596,28 +718,281 @@ pub fn lookup_process(
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    u32::try_from(parse_ascii_u64(bytes)?).ok()
+}
+
+/// Parses a Linux `/proc/<pid>/fd/<n>` symlink target of the form `socket:[<inode>]`.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn parse_socket_inode_link(bytes: &[u8]) -> Option<u64> {
+    let rest = bytes.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
+    parse_ascii_u64(rest)
+}
+
+/// Formats `pid` as a NUL-terminated decimal string into `buf`, returning its byte length
+/// excluding the trailing NUL.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn format_pid_cstr(pid: u32, buf: &mut [u8; 32]) -> usize {
+    let mut tmp = [0u8; 10];
+    let mut n = pid;
+    let mut i = 0;
+    loop {
+        tmp[i] = b'0' + (n % 10) as u8;
+        i += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for j in 0..i {
+        buf[j] = tmp[i - 1 - j];
+    }
+    buf[i] = 0;
+    i
+}
+
 #[cfg(target_os = "linux")]
-fn find_pid_by_socket_inode(inode: u64) -> Option<u32> {
-    let target = format!("socket:[{inode}]");
-    let entries = std::fs::read_dir("/proc").ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid_str) = name.to_str() else {
-            continue;
-        };
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        let fd_dir = entry.path().join("fd");
-        let Ok(fds) = std::fs::read_dir(fd_dir) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            if let Ok(link) = std::fs::read_link(fd.path())
-                && link.to_str() == Some(target.as_str())
-            {
-                return Some(pid);
+struct OwnedRawFd(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl OwnedRawFd {
+    #[inline]
+    fn fd(&self) -> libc::c_int {
+        self.0
+    }
+
+    #[inline]
+    fn into_raw(self) -> libc::c_int {
+        let fd = self.0;
+        std::mem::forget(self);
+        fd
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OwnedRawFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: closing owned file descriptor.
+            unsafe {
+                libc::close(self.0);
             }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct OwnedDir {
+    dir: *mut libc::DIR,
+    fd: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl OwnedDir {
+    /// Takes ownership of `fd`. On success, `closedir` closes `fd` on drop.
+    /// On failure, `fd` is closed immediately and `None` is returned.
+    fn from_owned_fd(fd: OwnedRawFd) -> Option<Self> {
+        let raw = fd.into_raw();
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is an open directory fd; ownership transfers to `fdopendir` on success.
+        let dir = unsafe { libc::fdopendir(raw) };
+        if dir.is_null() {
+            // SAFETY: `fdopendir` failed, so ownership did not transfer; close `raw`.
+            unsafe {
+                libc::close(raw);
+            }
+            None
+        } else {
+            Some(Self { dir, fd: raw })
+        }
+    }
+
+    #[inline]
+    fn fd(&self) -> libc::c_int {
+        self.fd
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        // SAFETY: `self.dir` is a valid non-null `DIR*` from `fdopendir`; `closedir` also closes `self.fd`.
+        unsafe {
+            libc::closedir(self.dir);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn stat_matches_uid(
+    proc_fd: libc::c_int,
+    name_cstr: *const libc::c_char,
+    expected_uid: u32,
+) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `proc_fd` is open `/proc`, `name_cstr` is a NUL-terminated entry name.
+    let rc = unsafe { libc::fstatat(proc_fd, name_cstr, &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    rc == 0 && st.st_uid == expected_uid as libc::uid_t
+}
+
+/// Scans `/proc/<pid>/fd` (relative to `proc_fd`) for `socket:[target_inode]` using
+/// `openat` + `fdopendir` + `readdir` + `readlinkat` into a stack buffer (0 heap allocs/FD).
+///
+/// If `uid_filter` is `Some(u)`, checks `fstatat` on `/proc/<pid>` first and skips the PID
+/// when `st_uid != u`. On match, `discovered_inodes` contains up to `MAX_OPPORTUNISTIC_INODES`
+/// other socket inodes observed in this PID's fd table.
+#[cfg(target_os = "linux")]
+fn scan_pid_fds(
+    proc_fd: libc::c_int,
+    pid: u32,
+    uid_filter: Option<u32>,
+    target_inode: u64,
+    discovered_inodes: &mut Vec<u64>,
+) -> bool {
+    let mut path_buf = [0u8; 32];
+    let pid_len = format_pid_cstr(pid, &mut path_buf);
+
+    if let Some(expected_uid) = uid_filter
+        && !stat_matches_uid(
+            proc_fd,
+            path_buf.as_ptr().cast::<libc::c_char>(),
+            expected_uid,
+        )
+    {
+        return false;
+    }
+
+    // Build "<pid>/fd\0" on the stack (max 10 + 4 = 14 bytes <= 32).
+    path_buf[pid_len..pid_len + 4].copy_from_slice(b"/fd\0");
+    // SAFETY: `proc_fd` is open `/proc`, `path_buf` is NUL-terminated `"<pid>/fd\0"`.
+    let raw_fd = unsafe {
+        libc::openat(
+            proc_fd,
+            path_buf.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return false;
+    }
+    let Some(fd_dir) = OwnedDir::from_owned_fd(OwnedRawFd(raw_fd)) else {
+        return false;
+    };
+
+    discovered_inodes.clear();
+    let mut link_buf = [0u8; 64];
+    loop {
+        // SAFETY: `fd_dir.dir` is a valid exclusively owned `DIR*`.
+        let ent = unsafe { libc::readdir(fd_dir.dir) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` is non-null; `d_name` is a NUL-terminated C string.
+        let d_name_ptr = unsafe { (*ent).d_name.as_ptr() };
+        let first_byte = unsafe { *(d_name_ptr.cast::<u8>()) };
+        if !first_byte.is_ascii_digit() {
+            continue;
+        }
+        // SAFETY: `fd_dir.fd()` is open `<pid>/fd`, `d_name_ptr` is NUL-terminated, `link_buf` is 64 B.
+        let n = unsafe {
+            libc::readlinkat(
+                fd_dir.fd(),
+                d_name_ptr,
+                link_buf.as_mut_ptr().cast::<libc::c_char>(),
+                link_buf.len(),
+            )
+        };
+        if n <= 0 {
+            continue;
+        }
+        let Some(inode) = parse_socket_inode_link(&link_buf[..n as usize]) else {
+            continue;
+        };
+        if inode == target_inode {
+            return true;
+        }
+        if inode != 0 && discovered_inodes.len() < MAX_OPPORTUNISTIC_INODES {
+            discovered_inodes.push(inode);
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn find_pid_by_socket_inode(inode: u64, uid: Option<u32>) -> Option<(u32, Vec<u64>)> {
+    // SAFETY: static NUL-terminated path with standard directory flags.
+    let raw_proc_fd = unsafe {
+        libc::open(
+            b"/proc\0".as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_proc_fd < 0 {
+        return None;
+    }
+    let proc_fd = OwnedRawFd(raw_proc_fd);
+    let mut discovered = Vec::new();
+
+    // Fast path: probe recently matched PIDs from `pid_cache` before scanning `/proc`.
+    let probed_pids = recent_cached_pids(uid);
+    for &pid in &probed_pids {
+        if scan_pid_fds(proc_fd.fd(), pid, uid, inode, &mut discovered) {
+            return Some((pid, discovered));
+        }
+    }
+
+    let proc_dir = OwnedDir::from_owned_fd(proc_fd)?;
+    loop {
+        // SAFETY: `proc_dir.dir` is a valid exclusively owned `DIR*`.
+        let ent = unsafe { libc::readdir(proc_dir.dir) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` is non-null; `d_name` is a NUL-terminated C string.
+        let d_name_ptr = unsafe { (*ent).d_name.as_ptr() };
+        let first_byte = unsafe { *(d_name_ptr.cast::<u8>()) };
+        if !first_byte.is_ascii_digit() {
+            continue;
+        }
+        // SAFETY: `d_name_ptr` is NUL-terminated within `dirent::d_name`.
+        let name_bytes = unsafe { std::ffi::CStr::from_ptr(d_name_ptr).to_bytes() };
+        let Some(pid) = parse_ascii_u32(name_bytes) else {
+            continue;
+        };
+        if probed_pids.contains(&pid) {
+            continue;
+        }
+        if let Some(expected_uid) = uid
+            && !stat_matches_uid(proc_dir.fd(), d_name_ptr, expected_uid)
+        {
+            continue;
+        }
+        // UID already verified via fstatat above; skip redundant stat inside scan_pid_fds.
+        if scan_pid_fds(proc_dir.fd(), pid, None, inode, &mut discovered) {
+            return Some((pid, discovered));
         }
     }
     None
@@ -1102,5 +1477,39 @@ org.telegram.messenger 10145 0 /data/user/0/org.telegram.messenger default none 
         assert!(
             find_proc_net_entry(&content, false, "10.0.0.2:9999".parse().unwrap(), None).is_none()
         );
+    }
+
+    #[test]
+    fn parse_socket_inode_link_and_pid_cstr() {
+        assert_eq!(parse_socket_inode_link(b"socket:[0]"), Some(0));
+        assert_eq!(parse_socket_inode_link(b"socket:[54321]"), Some(54321));
+        assert_eq!(
+            parse_socket_inode_link(b"socket:[18446744073709551615]"),
+            Some(u64::MAX)
+        );
+        assert_eq!(parse_socket_inode_link(b"socket:[]"), None);
+        assert_eq!(parse_socket_inode_link(b"socket:[123a]"), None);
+        assert_eq!(parse_socket_inode_link(b"socket:[123"), None);
+        assert_eq!(parse_socket_inode_link(b"pipe:[12345]"), None);
+        assert_eq!(parse_socket_inode_link(b"/dev/null"), None);
+
+        assert_eq!(parse_ascii_u32(b"0"), Some(0));
+        assert_eq!(parse_ascii_u32(b"4294967295"), Some(u32::MAX));
+        assert_eq!(parse_ascii_u32(b"4294967296"), None);
+        assert_eq!(parse_ascii_u32(b""), None);
+        assert_eq!(parse_ascii_u32(b"self"), None);
+
+        let mut buf = [0u8; 32];
+        let len = format_pid_cstr(0, &mut buf);
+        assert_eq!(&buf[..len], b"0");
+        assert_eq!(buf[len], 0);
+
+        let len = format_pid_cstr(12345, &mut buf);
+        assert_eq!(&buf[..len], b"12345");
+        assert_eq!(buf[len], 0);
+
+        let len = format_pid_cstr(u32::MAX, &mut buf);
+        assert_eq!(&buf[..len], b"4294967295");
+        assert_eq!(buf[len], 0);
     }
 }

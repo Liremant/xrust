@@ -197,29 +197,70 @@ pub(crate) const SYSTEM_POSITIVE_TTL: Duration = Duration::from_secs(10);
 pub(crate) const SYSTEM_NEGATIVE_TTL: Duration = Duration::from_secs(2);
 /// Bound on distinct names (anti-DoS: clients choose the names).
 const SYSTEM_CACHE_LIMIT: usize = 4096;
+/// Default timeout for bounded system resolver (`getaddrinfo`) lookups.
+pub(crate) const SYSTEM_LOOKUP_TIMEOUT: Duration = Duration::from_millis(4000);
+
+type SystemSingleflightResult = std::result::Result<Arc<[IpAddr]>, Arc<str>>;
+type SystemSingleflightValue = tokio::sync::watch::Receiver<Option<SystemSingleflightResult>>;
+type SystemSingleflightShard = Mutex<HashMap<Arc<str>, SystemSingleflightValue>>;
+
+struct SystemInflightGuard<'a> {
+    shard: &'a SystemSingleflightShard,
+    key: Option<Arc<str>>,
+    tx: Option<tokio::sync::watch::Sender<Option<SystemSingleflightResult>>>,
+}
+
+impl<'a> SystemInflightGuard<'a> {
+    fn complete(mut self, result: SystemSingleflightResult) {
+        if let Some(key) = self.key.take() {
+            let mut map = self.shard.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for SystemInflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut map = self.shard.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key);
+        }
+        // Drop sender after removing the shard entry so waking waiters never re-read a dead slot.
+        let _ = self.tx.take();
+    }
+}
 
 /// A short-lived cache in front of the system resolver; see [`SYSTEM_POSITIVE_TTL`].
-pub(crate) struct SystemCache(AnswerCache);
+pub(crate) struct SystemCache {
+    cache: AnswerCache,
+    inflight: Box<[SystemSingleflightShard; CACHE_SHARDS]>,
+}
 
 impl Default for SystemCache {
     fn default() -> Self {
-        Self(AnswerCache::new(SYSTEM_CACHE_LIMIT, Some(Duration::ZERO)))
+        Self {
+            cache: AnswerCache::new(SYSTEM_CACHE_LIMIT, Some(Duration::ZERO)),
+            inflight: Box::new(std::array::from_fn(|_| Default::default())),
+        }
     }
 }
 
 impl SystemCache {
     /// The addresses of `name` (an empty answer is a cached failure), or `None`
     /// when they must be asked for.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn get(&self, name: &str) -> Option<Arc<[IpAddr]>> {
         let name = name.to_ascii_lowercase_cow();
-        self.0
+        self.cache
             .get(&name)
             .filter(|answer| answer.expires > Instant::now())
             .map(|answer| answer.ips)
     }
 
-    pub(crate) fn insert(&self, name: &str, ips: Option<&[IpAddr]>) {
-        let name = name.to_ascii_lowercase_cow();
+    fn insert_normalized(&self, name: &str, ips: Option<&[IpAddr]>) -> Arc<[IpAddr]> {
         match ips {
             Some(ips) if !ips.is_empty() => {
                 let mut kept: Vec<IpAddr> = Vec::with_capacity(ips.len().min(MAX_ANSWER_IPS));
@@ -228,14 +269,129 @@ impl SystemCache {
                         kept.push(*ip);
                     }
                 }
-                self.0.insert(&name, kept.into(), SYSTEM_POSITIVE_TTL);
+                let shared: Arc<[IpAddr]> = kept.into();
+                self.cache
+                    .insert(name, Arc::clone(&shared), SYSTEM_POSITIVE_TTL);
+                shared
             }
-            _ => self.0.insert(&name, Arc::from([]), SYSTEM_NEGATIVE_TTL),
+            _ => {
+                let empty: Arc<[IpAddr]> = Arc::from([]);
+                self.cache
+                    .insert(name, Arc::clone(&empty), SYSTEM_NEGATIVE_TTL);
+                empty
+            }
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn insert(&self, name: &str, ips: Option<&[IpAddr]>) {
+        let name = name.to_ascii_lowercase_cow();
+        self.insert_normalized(&name, ips);
+    }
+
     pub(crate) fn clear(&self) {
-        self.0.clear();
+        self.cache.clear();
+    }
+
+    /// Resolves `name` via the system resolver (`getaddrinfo`) with sharded
+    /// singleflight deduplication, `SYSTEM_LOOKUPS` concurrency limiting,
+    /// bounded `limit` timeout, and short-lived positive/negative caching.
+    pub(crate) async fn resolve(&self, name: &str, limit: Duration) -> Result<Arc<[IpAddr]>> {
+        let key_cow = name.to_ascii_lowercase_cow();
+        let key_str: &str = key_cow.as_ref();
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if let Some(answer) = self
+                .cache
+                .get(key_str)
+                .filter(|answer| answer.expires > Instant::now())
+            {
+                ensure!(!answer.ips.is_empty(), "failed to resolve {name} (cached)");
+                return Ok(answer.ips);
+            }
+            let shard = &self.inflight[fast_shard_index(key_str)];
+            let role = {
+                let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rx) = map.get(key_str) {
+                    Err(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    let key: Arc<str> = Arc::from(key_str);
+                    map.insert(Arc::clone(&key), rx);
+                    Ok(SystemInflightGuard {
+                        shard,
+                        key: Some(key),
+                        tx: Some(tx),
+                    })
+                }
+            };
+            match role {
+                Ok(guard) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let lookup_res = if remaining.is_zero() {
+                        Err(anyhow::anyhow!("system DNS lookup timed out for {name}"))
+                    } else {
+                        match timeout(remaining, async {
+                            let _permit = SYSTEM_LOOKUPS.acquire().await?;
+                            Ok::<_, anyhow::Error>(
+                                lookup_host((name, 0))
+                                    .await?
+                                    .map(|a| a.ip())
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(ips)) => Ok(ips),
+                            Ok(Err(err)) => Err(err),
+                            Err(_) => {
+                                Err(anyhow::anyhow!("system DNS lookup timed out for {name}"))
+                            }
+                        }
+                    };
+                    match lookup_res {
+                        Ok(ips) if !ips.is_empty() => {
+                            let kept = self.insert_normalized(key_str, Some(&ips));
+                            guard.complete(Ok(Arc::clone(&kept)));
+                            return Ok(kept);
+                        }
+                        Ok(_) => {
+                            self.insert_normalized(key_str, None);
+                            let msg: Arc<str> =
+                                Arc::from(format!("system DNS returned no addresses for {name}"));
+                            guard.complete(Err(Arc::clone(&msg)));
+                            bail!("{msg}");
+                        }
+                        Err(err) => {
+                            self.insert_normalized(key_str, None);
+                            let msg: Arc<str> = Arc::from(err.to_string());
+                            guard.complete(Err(msg));
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(mut rx) => loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res.map_err(|msg| anyhow::anyhow!("{msg}"));
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        bail!("system DNS lookup timed out for {name}");
+                    }
+                    match timeout(remaining, rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) => {
+                            if let Some(res) = rx.borrow().clone() {
+                                return res.map_err(|msg| anyhow::anyhow!("{msg}"));
+                            }
+                            // Leader was cancelled before finishing; retry from top of loop.
+                            break;
+                        }
+                        Err(_) => bail!("system DNS lookup timed out for {name}"),
+                    }
+                },
+            }
+        }
     }
 }
 
@@ -1007,7 +1163,7 @@ fn load_quinn_roots() -> Result<quinn::rustls::RootCertStore> {
     Ok(roots)
 }
 
-fn system_quinn_roots() -> Result<Arc<quinn::rustls::RootCertStore>> {
+pub(crate) fn system_quinn_roots() -> Result<Arc<quinn::rustls::RootCertStore>> {
     if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
         return Ok(Arc::new(load_quinn_roots()?));
     }
@@ -1095,7 +1251,59 @@ impl SharedDnsErr {
     }
 }
 
-type SingleflightKey = (Box<str>, bool, bool);
+#[derive(Clone, Eq, PartialEq)]
+struct SingleflightKey(Arc<str>, bool, bool);
+
+trait SingleflightKeyView {
+    fn key_parts(&self) -> (&str, bool, bool);
+}
+
+impl SingleflightKeyView for SingleflightKey {
+    #[inline]
+    fn key_parts(&self) -> (&str, bool, bool) {
+        (&self.0, self.1, self.2)
+    }
+}
+
+impl std::hash::Hash for SingleflightKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+struct SingleflightKeyRef<'a>(&'a str, bool, bool);
+
+impl SingleflightKeyView for SingleflightKeyRef<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, bool, bool) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn SingleflightKeyView + 'a> for SingleflightKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn SingleflightKeyView + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn SingleflightKeyView + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn SingleflightKeyView + '_ {}
+
+impl std::hash::Hash for dyn SingleflightKeyView + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
 type SingleflightResult = std::result::Result<Arc<[IpAddr]>, SharedDnsErr>;
 type SingleflightValue = tokio::sync::watch::Receiver<Option<SingleflightResult>>;
 type SingleflightShard = Mutex<HashMap<SingleflightKey, SingleflightValue>>;
@@ -1167,6 +1375,7 @@ pub struct Resolver {
     doq: Option<quinn::ClientConfig>,
     doh3: Option<quinn::ClientConfig>,
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
+    has_fakedns_server: bool,
 }
 
 fn parse_ip_endpoint(
@@ -1524,10 +1733,10 @@ impl Resolver {
             .any(|server| matches!(server.address, ServerAddress::H3(_)))
             .then(system_h3_client_config)
             .transpose()?;
-        let fakedns = if servers
+        let has_fakedns_server = servers
             .iter()
-            .any(|server| matches!(server.address, ServerAddress::FakeDns))
-        {
+            .any(|server| matches!(server.address, ServerAddress::FakeDns));
+        let fakedns = if has_fakedns_server {
             Some(Arc::new(crate::fakedns::FakeDns::compile(Vec::new())?))
         } else {
             None
@@ -1557,6 +1766,7 @@ impl Resolver {
             doq,
             doh3,
             fakedns,
+            has_fakedns_server,
         })
     }
 
@@ -1711,54 +1921,49 @@ impl Resolver {
                 stale_ips = Some(answer.ips);
             }
         }
-        let priority = |server: &&Server| {
-            server.domains.matches_normalized(name)
-                || matches!(server.address, ServerAddress::System) && is_local_name(name)
-        };
-        let order = self.order(priority);
-        let skip_singleflight = fake
-            && order
-                .first()
-                .is_some_and(|first| matches!(first.address, ServerAddress::FakeDns));
-        if skip_singleflight {
-            return self
-                .execute_lookup(
-                    name,
-                    &order,
-                    v4,
-                    v6,
-                    fake,
-                    cache,
-                    stale_ips.as_ref(),
-                    &allow_udp,
-                    &allow_tcp,
-                )
-                .await;
+        // Fast path: single FakeDNS server resolves purely in memory without singleflight.
+        if fake && self.has_fakedns_server && self.servers.len() == 1 {
+            return Box::pin(self.execute_lookup(
+                name,
+                v4,
+                v6,
+                fake,
+                cache,
+                stale_ips.as_ref(),
+                &allow_udp,
+                &allow_tcp,
+            ))
+            .await;
         }
 
         let shard = &self.inflight[fast_shard_index(name)];
-        let key: SingleflightKey = (Box::<str>::from(name), ipv4_only, fake);
+        let mut checked_fakedns = !(fake && self.has_fakedns_server);
         loop {
             let role = {
                 let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rx) = map.get(&key) {
-                    Err(rx.clone())
+                let key_ref = SingleflightKeyRef(name, ipv4_only, fake);
+                if let Some(rx) = map.get(&key_ref as &dyn SingleflightKeyView) {
+                    Some(Err(rx.clone()))
+                } else if !checked_fakedns {
+                    // Release shard lock before evaluating server domain rules.
+                    None
                 } else {
                     let (tx, rx) = tokio::sync::watch::channel(None);
+                    let key = SingleflightKey(Arc::from(name), ipv4_only, fake);
                     map.insert(key.clone(), rx);
-                    Ok(InflightGuard {
+                    Some(Ok(InflightGuard {
                         shard,
-                        key: Some(key.clone()),
+                        key: Some(key),
                         tx: Some(tx),
-                    })
+                    }))
                 }
             };
             match role {
-                Ok(guard) => {
-                    let result = self
-                        .execute_lookup(
+                None => {
+                    checked_fakedns = true;
+                    if self.first_server_is_fakedns(name) {
+                        return Box::pin(self.execute_lookup(
                             name,
-                            &order,
                             v4,
                             v6,
                             fake,
@@ -1766,8 +1971,23 @@ impl Resolver {
                             stale_ips.as_ref(),
                             &allow_udp,
                             &allow_tcp,
-                        )
+                        ))
                         .await;
+                    }
+                    continue;
+                }
+                Some(Ok(guard)) => {
+                    let result = Box::pin(self.execute_lookup(
+                        name,
+                        v4,
+                        v6,
+                        fake,
+                        cache,
+                        stale_ips.as_ref(),
+                        &allow_udp,
+                        &allow_tcp,
+                    ))
+                    .await;
                     match result {
                         Ok(ips) => {
                             guard.complete(Ok(Arc::clone(&ips)));
@@ -1779,7 +1999,7 @@ impl Resolver {
                         }
                     }
                 }
-                Err(mut rx) => loop {
+                Some(Err(mut rx)) => loop {
                     if let Some(res) = rx.borrow().clone() {
                         return res.map_err(SharedDnsErr::into_anyhow);
                     }
@@ -1800,11 +2020,20 @@ impl Resolver {
         }
     }
 
+    fn first_server_is_fakedns(&self, name: &str) -> bool {
+        let priority = |server: &&Server| {
+            server.domains.matches_normalized(name)
+                || matches!(server.address, ServerAddress::System) && is_local_name(name)
+        };
+        self.order(priority)
+            .first()
+            .is_some_and(|first| matches!(first.address, ServerAddress::FakeDns))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_lookup(
         &self,
         name: &str,
-        order: &[&Server],
         v4: bool,
         v6: bool,
         fake: bool,
@@ -1813,6 +2042,12 @@ impl Resolver {
         allow_udp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
         allow_tcp: &impl Fn(&str, SocketAddr) -> Option<crate::address::Options>,
     ) -> Result<Arc<[IpAddr]>> {
+        let priority = |server: &&Server| {
+            server.domains.matches_normalized(name)
+                || matches!(server.address, ServerAddress::System) && is_local_name(name)
+        };
+        let order = self.order(priority);
+        let order: &[&Server] = &order;
         let query = std::sync::OnceLock::new();
         let finalize = |mut ips: Vec<IpAddr>, ttl: u32, disable_cache: bool| -> Arc<[IpAddr]> {
             dedup_ips(&mut ips);
@@ -2042,6 +2277,7 @@ impl Resolver {
             cache.clear();
         }
         BOOTSTRAP_DNS_CACHE.clear();
+        FORWARD_UDP_POOL.clear();
         for server in &self.servers {
             match &server.address {
                 ServerAddress::Udp(upstream) => {
@@ -2102,6 +2338,7 @@ impl Resolver {
             cache.clear();
         }
         BOOTSTRAP_DNS_CACHE.clear();
+        FORWARD_UDP_POOL.clear();
         for server in &self.servers {
             match &server.address {
                 ServerAddress::Udp(upstream) => {
@@ -2172,8 +2409,67 @@ impl Resolver {
 
     /// Xray's order: the servers matching the domain, then the rest where
     /// falling back is allowed; the first server if that leaves none.
-    fn order(&self, matches: impl Fn(&&Server) -> bool) -> Vec<&Server> {
+    fn order(&self, matches: impl Fn(&&Server) -> bool) -> ServerOrder<'_> {
+        let Some(first) = self.servers.first() else {
+            return ServerOrder::Heap(Vec::new());
+        };
+        if self.servers.len() == 1 {
+            return ServerOrder::Inline {
+                buf: [first; INLINE_SERVER_ORDER],
+                len: 1,
+            };
+        }
         let (always, after_match) = self.fallback;
+        if self.servers.len() <= INLINE_SERVER_ORDER {
+            let mut buf = [first; INLINE_SERVER_ORDER];
+            let mut len = 0usize;
+            if !always {
+                for server in &self.servers {
+                    if matches(&server) {
+                        buf[len] = server;
+                        len += 1;
+                    }
+                }
+            } else if !after_match {
+                for server in &self.servers {
+                    if matches(&server) {
+                        buf[len] = server;
+                        len += 1;
+                    }
+                }
+                if len == 0 {
+                    for server in &self.servers {
+                        if !server.skip_fallback {
+                            buf[len] = server;
+                            len += 1;
+                        }
+                    }
+                }
+            } else {
+                let mut fb_buf = [first; INLINE_SERVER_ORDER];
+                let mut fb_len = 0usize;
+                for server in &self.servers {
+                    if matches(&server) {
+                        buf[len] = server;
+                        len += 1;
+                    } else if !server.skip_fallback {
+                        fb_buf[fb_len] = server;
+                        fb_len += 1;
+                    }
+                }
+                buf[len..len + fb_len].copy_from_slice(&fb_buf[..fb_len]);
+                len += fb_len;
+            }
+            if len == 0 {
+                buf[0] = first;
+                len = 1;
+            }
+            // Xray `sortClients`: the list ends at the first `finalQuery` server.
+            if let Some(position) = buf[..len].iter().position(|server| server.final_query) {
+                len = position + 1;
+            }
+            return ServerOrder::Inline { buf, len };
+        }
         let mut order = Vec::with_capacity(self.servers.len());
         if !always {
             for server in &self.servers {
@@ -2206,13 +2502,35 @@ impl Resolver {
             order.extend(fallback);
         }
         if order.is_empty() {
-            order.extend(self.servers.first());
+            order.push(first);
         }
         // Xray `sortClients`: the list ends at the first `finalQuery` server.
         if let Some(position) = order.iter().position(|server| server.final_query) {
             order.truncate(position + 1);
         }
-        order
+        ServerOrder::Heap(order)
+    }
+}
+
+const INLINE_SERVER_ORDER: usize = 16;
+
+enum ServerOrder<'a> {
+    Inline {
+        buf: [&'a Server; INLINE_SERVER_ORDER],
+        len: usize,
+    },
+    Heap(Vec<&'a Server>),
+}
+
+impl<'a> std::ops::Deref for ServerOrder<'a> {
+    type Target = [&'a Server];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
     }
 }
 
@@ -2409,18 +2727,11 @@ async fn send_doh_request(
 async fn doq_stream_exchange(conn: &quinn::Connection, bytes: &[u8]) -> Result<Vec<u8>> {
     let len = u16::try_from(bytes.len()).context("DoQ query too large")?;
     let (mut send, mut recv) = conn.open_bi().await?;
-    let total = 2 + bytes.len();
-    if total <= 512 {
-        let mut framed = [0u8; 512];
-        framed[..2].copy_from_slice(&len.to_be_bytes());
-        framed[2..total].copy_from_slice(bytes);
-        send.write_all(&framed[..total]).await?;
-    } else {
-        let mut framed = Vec::with_capacity(total);
-        framed.extend_from_slice(&len.to_be_bytes());
-        framed.extend_from_slice(bytes);
-        send.write_all(&framed).await?;
-    }
+    let mut framed = Vec::with_capacity(2 + bytes.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(bytes);
+    send.write_all(&framed).await?;
+    drop(framed);
     send.finish()?;
     let mut len_buf = [0u8; 2];
     recv.read_exact(&mut len_buf).await?;
@@ -3244,27 +3555,8 @@ async fn bootstrap_resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    if let Some(ips) = BOOTSTRAP_DNS_CACHE.get(host) {
-        if !ips.is_empty() {
-            return Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect());
-        }
-        bail!("bootstrap DNS lookup failed for {host}");
-    }
-    match system_lookup(host, port, QUERY_TIMEOUT).await {
-        Ok(addrs) if !addrs.is_empty() => {
-            let ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
-            BOOTSTRAP_DNS_CACHE.insert(host, Some(&ips));
-            Ok(addrs)
-        }
-        Ok(_) => {
-            BOOTSTRAP_DNS_CACHE.insert(host, None);
-            bail!("bootstrap DNS returned no addresses for {host}");
-        }
-        Err(err) => {
-            BOOTSTRAP_DNS_CACHE.insert(host, None);
-            Err(err)
-        }
-    }
+    let ips = BOOTSTRAP_DNS_CACHE.resolve(host, QUERY_TIMEOUT).await?;
+    Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
 }
 
 /// System (getaddrinfo) lookup bounded in time and in concurrent blocking threads.
@@ -3327,7 +3619,7 @@ async fn udp_exchange_with_pool(
             return Err(err.into());
         }
     }
-    let mut buffer = [0u8; 4096];
+    let mut buffer = vec![0u8; 4096];
     // The socket is connected, but datagrams with a wrong id/question (spoof attempts
     // or late replies) are ignored; the caller's timeout bounds the wait.
     let reply = loop {
@@ -3357,16 +3649,11 @@ async fn tcp_exchange(
     bytes: &[u8],
 ) -> Result<Vec<u8>> {
     let len = u16::try_from(bytes.len())?;
-    let total = 2 + bytes.len();
-    if total <= 512 {
-        let mut framed = [0u8; 512];
-        framed[..2].copy_from_slice(&len.to_be_bytes());
-        framed[2..total].copy_from_slice(bytes);
-        stream.write_all(&framed[..total]).await?;
-    } else {
-        stream.write_u16(len).await?;
-        stream.write_all(bytes).await?;
-    }
+    let mut framed = Vec::with_capacity(2 + bytes.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(bytes);
+    stream.write_all(&framed).await?;
+    drop(framed);
     stream.flush().await?;
     let mut response = vec![0; usize::from(stream.read_u16().await?)];
     stream.read_exact(&mut response).await?;
@@ -3412,7 +3699,125 @@ fn rcode_u8(code: u16) -> u8 {
     }
 }
 
-struct FastIpQuery {
+const FORWARD_UDP_POOL_MAX_ADDRS: usize = 16;
+
+struct ForwardUdpPool {
+    pools: Mutex<HashMap<SocketAddr, Vec<(tokio::net::UdpSocket, Instant, u32)>>>,
+}
+
+impl ForwardUdpPool {
+    fn take(&self, addr: SocketAddr) -> Option<(tokio::net::UdpSocket, u32)> {
+        let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let vec = pools.get_mut(&addr)?;
+        vec.retain(|(_, used, uses)| {
+            now.duration_since(*used) < POOL_IDLE_TTL && *uses < UDP_SOCKET_MAX_USES
+        });
+        let item = vec.pop().map(|(sock, _, uses)| (sock, uses));
+        if vec.is_empty() {
+            pools.remove(&addr);
+        }
+        item
+    }
+
+    fn put(&self, addr: SocketAddr, socket: tokio::net::UdpSocket, uses: u32) {
+        if uses >= UDP_SOCKET_MAX_USES {
+            return;
+        }
+        let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if !pools.contains_key(&addr) && pools.len() >= FORWARD_UDP_POOL_MAX_ADDRS {
+            pools.retain(|_, vec| {
+                vec.retain(|(_, used, u)| {
+                    now.duration_since(*used) < POOL_IDLE_TTL && *u < UDP_SOCKET_MAX_USES
+                });
+                !vec.is_empty()
+            });
+            if pools.len() >= FORWARD_UDP_POOL_MAX_ADDRS {
+                return;
+            }
+        }
+        let vec = pools.entry(addr).or_default();
+        vec.retain(|(_, used, u)| {
+            now.duration_since(*used) < POOL_IDLE_TTL && *u < UDP_SOCKET_MAX_USES
+        });
+        if vec.len() < UDP_POOL_MAX_IDLE {
+            vec.push((socket, now, uses));
+        }
+    }
+
+    fn clear(&self) {
+        self.pools.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+static FORWARD_UDP_POOL: std::sync::LazyLock<ForwardUdpPool> =
+    std::sync::LazyLock::new(|| ForwardUdpPool {
+        pools: Mutex::new(HashMap::new()),
+    });
+
+async fn bind_forward_udp(addr: SocketAddr) -> Result<tokio::net::UdpSocket> {
+    let bind: SocketAddr = if addr.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = crate::address::bind_udp(bind).await?;
+    sock.connect(addr).await?;
+    Ok(sock)
+}
+
+async fn forward_dns_udp(addr: SocketAddr, raw: &[u8], expected_id: u16) -> Result<Vec<u8>> {
+    let (mut sock, mut uses) = match FORWARD_UDP_POOL.take(addr) {
+        Some((sock, uses)) => {
+            // Drain any stale datagrams queued while idle; rebind on socket error.
+            let mut healthy = true;
+            let mut discard = [0u8; 1];
+            for _ in 0..16 {
+                match sock.try_recv(&mut discard) {
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        healthy = false;
+                        break;
+                    }
+                }
+            }
+            if healthy {
+                (sock, uses)
+            } else {
+                (bind_forward_udp(addr).await?, 0)
+            }
+        }
+        None => (bind_forward_udp(addr).await?, 0),
+    };
+    if let Err(err) = sock.send(raw).await {
+        if uses > 0 {
+            sock = bind_forward_udp(addr).await?;
+            uses = 0;
+            sock.send(raw).await?;
+        } else {
+            return Err(err.into());
+        }
+    }
+    let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let n = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("forwarded DNS query timed out");
+        }
+        let n = timeout(remaining, sock.recv(&mut buf)).await??;
+        if n >= 12 && u16::from_be_bytes([buf[0], buf[1]]) == expected_id && (buf[2] & 0x80) != 0 {
+            break n;
+        }
+    };
+    FORWARD_UDP_POOL.put(addr, sock, uses.saturating_add(1));
+    buf.truncate(n);
+    Ok(buf)
+}
+
+struct FastQuery {
     id: u16,
     rd: bool,
     qtype: u16,
@@ -3421,7 +3826,7 @@ struct FastIpQuery {
     name_len: usize,
 }
 
-fn parse_fast_ip_query(raw: &[u8]) -> Option<FastIpQuery> {
+fn parse_fast_query(raw: &[u8]) -> Option<FastQuery> {
     if raw.len() < 17 {
         return None;
     }
@@ -3475,7 +3880,7 @@ fn parse_fast_ip_query(raw: &[u8]) -> Option<FastIpQuery> {
     }
     let qtype = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
     let qclass = u16::from_be_bytes([raw[pos + 2], raw[pos + 3]]);
-    if qclass != 1 || (qtype != 1 && qtype != 28) {
+    if qclass != 1 {
         return None;
     }
     let q_end = pos + 4;
@@ -3498,7 +3903,7 @@ fn parse_fast_ip_query(raw: &[u8]) -> Option<FastIpQuery> {
         }
     }
 
-    Some(FastIpQuery {
+    Some(FastQuery {
         id: u16::from_be_bytes([raw[0], raw[1]]),
         rd: (raw[2] & 0x01) != 0,
         qtype,
@@ -3508,15 +3913,43 @@ fn parse_fast_ip_query(raw: &[u8]) -> Option<FastIpQuery> {
     })
 }
 
+fn build_fast_empty_response(raw: &[u8], fq: &FastQuery, rcode: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(fq.q_end);
+    out.extend_from_slice(&fq.id.to_be_bytes());
+    out.push(0x80 | if fq.rd { 0x01 } else { 0x00 });
+    out.push(0x80 | (rcode & 0x0F));
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&raw[12..fq.q_end]);
+    out
+}
+
 /// Handles a single raw DNS wire query for Xray's `dns` outbound (`protocol: "dns"`).
 pub async fn handle_dns_packet(
     raw: &[u8],
     outbound: &crate::egress::DnsOutbound,
     resolver: Option<&Arc<Resolver>>,
 ) -> Result<Option<Vec<u8>>> {
-    if let Some(fq) = parse_fast_ip_query(raw)
-        && !outbound.blocks_type(fq.qtype)
-    {
+    if let Some(fq) = parse_fast_query(raw) {
+        if outbound.blocks_type(fq.qtype) {
+            return Ok(Some(build_fast_empty_response(raw, &fq, 5)));
+        }
+        if fq.qtype != 1 && fq.qtype != 28 {
+            return match outbound.non_ip_query.as_str() {
+                "drop" => Ok(None),
+                "reject" => Ok(Some(build_fast_empty_response(raw, &fq, 5))),
+                _ => {
+                    if let Some(addr) = outbound.forward_addr() {
+                        let id = fq.id;
+                        drop(fq);
+                        return Ok(Some(forward_dns_udp(addr, raw, id).await?));
+                    }
+                    Ok(Some(build_fast_empty_response(raw, &fq, 0)))
+                }
+            };
+        }
         let domain = std::str::from_utf8(&fq.name_buf[..fq.name_len])
             .expect("fast DNS QNAME parser validates ASCII bytes");
         let ipv4_only = fq.qtype == 1;
@@ -3615,17 +4048,7 @@ pub async fn handle_dns_packet(
             }
             _ => {
                 if let Some(addr) = outbound.forward_addr() {
-                    let bind: SocketAddr = if addr.is_ipv4() {
-                        (Ipv4Addr::UNSPECIFIED, 0).into()
-                    } else {
-                        (Ipv6Addr::UNSPECIFIED, 0).into()
-                    };
-                    let sock = crate::address::bind_udp(bind).await?;
-                    sock.connect(addr).await?;
-                    sock.send(raw).await?;
-                    let mut buf = [0u8; 4096];
-                    let n = timeout(Duration::from_secs(3), sock.recv(&mut buf)).await??;
-                    return Ok(Some(buf[..n].to_vec()));
+                    return Ok(Some(forward_dns_udp(addr, raw, request.metadata.id).await?));
                 }
                 let mut resp =
                     Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
@@ -3763,7 +4186,102 @@ mod tests {
         for n in 0..(SYSTEM_CACHE_LIMIT * 3) {
             cache.insert(&format!("r{n}.test"), Some(&answer));
         }
-        assert!(cache.0.len() <= SYSTEM_CACHE_LIMIT + CACHE_SHARDS);
+        assert!(cache.cache.len() <= SYSTEM_CACHE_LIMIT + CACHE_SHARDS);
+    }
+
+    #[tokio::test]
+    async fn system_cache_resolve_deduplicates_and_caches() {
+        let cache = SystemCache::default();
+        let (a, b) = tokio::join!(
+            cache.resolve("localhost", SYSTEM_LOOKUP_TIMEOUT),
+            cache.resolve("LOCALHOST", SYSTEM_LOOKUP_TIMEOUT),
+        );
+        let a = a.expect("localhost should resolve");
+        let b = b.expect("LOCALHOST should resolve");
+        assert!(!a.is_empty());
+        assert_eq!(&*a, &*b);
+        // Cached negative entry returns error without hitting system resolver.
+        cache.insert("cached-dead.invalid", None);
+        assert!(
+            cache
+                .resolve("cached-dead.invalid", SYSTEM_LOOKUP_TIMEOUT)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_dns_packet_fast_path_handles_https_non_ip_queries() -> Result<()> {
+        let mut msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        msg.metadata.recursion_desired = true;
+        msg.add_query(Query::query(
+            Name::from_ascii("example.com.")?,
+            RecordType::HTTPS,
+        ));
+        let raw = msg.to_vec()?;
+        assert!(parse_fast_query(&raw).is_some());
+
+        let drop_out = crate::egress::DnsOutbound {
+            non_ip_query: "drop".into(),
+            ..Default::default()
+        };
+        assert!(handle_dns_packet(&raw, &drop_out, None).await?.is_none());
+
+        let reject_out = crate::egress::DnsOutbound {
+            non_ip_query: "reject".into(),
+            ..Default::default()
+        };
+        let rejected = handle_dns_packet(&raw, &reject_out, None)
+            .await?
+            .expect("reject must return REFUSED");
+        let parsed_reject = Message::from_vec(&rejected)?;
+        assert_eq!(parsed_reject.metadata.id, 0x1234);
+        assert_eq!(parsed_reject.metadata.response_code, ResponseCode::Refused);
+        assert_eq!(parsed_reject.queries.len(), 1);
+        assert_eq!(parsed_reject.queries[0].query_type(), RecordType::HTTPS);
+
+        let skip_no_forward = crate::egress::DnsOutbound {
+            non_ip_query: "skip".into(),
+            ..Default::default()
+        };
+        let skipped = handle_dns_packet(&raw, &skip_no_forward, None)
+            .await?
+            .expect("skip without forward addr returns empty NOERROR");
+        let parsed_skip = Message::from_vec(&skipped)?;
+        assert_eq!(parsed_skip.metadata.response_code, ResponseCode::NoError);
+        assert!(parsed_skip.answers.is_empty());
+
+        // Forwarded non-IP query reuses pooled UDP socket across sequential queries.
+        let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        let server = tokio::spawn(async move {
+            let mut ports = Vec::new();
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (n, peer) = upstream.recv_from(&mut buf).await?;
+                ports.push(peer.port());
+                let req = Message::from_vec(&buf[..n])?;
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.add_query(req.queries[0].clone());
+                upstream.send_to(&resp.to_vec()?, peer).await?;
+            }
+            Ok::<_, anyhow::Error>(ports)
+        });
+        let forward_out = crate::egress::DnsOutbound {
+            address: Some(upstream_addr.ip()),
+            port: upstream_addr.port(),
+            non_ip_query: "skip".into(),
+            ..Default::default()
+        };
+        let r1 = handle_dns_packet(&raw, &forward_out, None).await?.unwrap();
+        let r2 = handle_dns_packet(&raw, &forward_out, None).await?.unwrap();
+        assert_eq!(Message::from_vec(&r1)?.metadata.id, 0x1234);
+        assert_eq!(Message::from_vec(&r2)?.metadata.id, 0x1234);
+        let ports = server.await??;
+        assert_eq!(ports[0], ports[1], "forwarded UDP socket should be pooled");
+        Ok(())
     }
     use hickory_proto::rr::{Record, rdata::A};
     use tokio::net::UdpSocket;

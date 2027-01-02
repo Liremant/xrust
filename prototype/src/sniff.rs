@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -184,7 +185,7 @@ impl Sniffing {
     }
 
     pub fn udp_quic(&self, packet: &[u8]) -> (Detected, Option<QuicProbe>) {
-        if !self.enabled || self.metadata_only {
+        if !self.enabled || self.metadata_only || !is_quic_initial_header(packet) {
             return (Detected::default(), None);
         }
         let mut probe = QuicProbe::default();
@@ -831,13 +832,31 @@ const QUIC_MAX_CRYPTO: usize = 16 * 1024;
 const QUIC_BITSET_WORDS: usize = QUIC_MAX_CRYPTO / 64;
 const QUIC_STACK_PLAIN_LEN: usize = 1600;
 
+/// Fast 5-byte QUIC v1 / v2 Initial long-header check to reject non-QUIC UDP
+/// packets before constructing `QuicProbe` or touching stack decryption buffers.
+#[inline]
+fn is_quic_initial_header(packet: &[u8]) -> bool {
+    if packet.len() < 5 {
+        return false;
+    }
+    let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+    matches!((version, packet[0] & 0xf0), (1, 0xc0) | (0x6b3343cf, 0xd0))
+}
+
+/// SAFETY: `len <= N` and the first `len` bytes of `buf` must have been initialized.
+#[inline]
+unsafe fn assume_init_prefix<const N: usize>(buf: &MaybeUninit<[u8; N]>, len: usize) -> &[u8] {
+    debug_assert!(len <= N);
+    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) }
+}
+
 pub struct QuicProbe {
     id: [u8; 20],
     id_len: u8,
     cached_keys: Option<(Version, DirectionalKeys)>,
     /// Stores 5 leading TLS record header bytes followed by reassembled CRYPTO bytes.
     crypto: Vec<u8>,
-    present: [u64; QUIC_BITSET_WORDS],
+    present: Option<Box<[u64; QUIC_BITSET_WORDS]>>,
     max_end: usize,
 }
 
@@ -848,7 +867,7 @@ impl Default for QuicProbe {
             id_len: 0,
             cached_keys: None,
             crypto: Vec::new(),
-            present: [0u64; QUIC_BITSET_WORDS],
+            present: None,
             max_end: 0,
         }
     }
@@ -896,14 +915,27 @@ fn probe_tls_record_slice(crypto_bytes: &[u8]) -> Option<String> {
     {
         return None;
     }
-    let mut record = [0u8; QUIC_STACK_PLAIN_LEN];
-    record[0] = 22;
-    record[1] = 3;
-    record[2] = 3;
-    record[3..5].copy_from_slice(&(crypto_bytes.len() as u16).to_be_bytes());
-    record[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + crypto_bytes.len()]
-        .copy_from_slice(crypto_bytes);
-    RealityClientHelloProbe::from_tls_records(&record[..TLS_RECORD_HEADER_LEN + crypto_bytes.len()])
+    let total_len = TLS_RECORD_HEADER_LEN + crypto_bytes.len();
+    let mut record = MaybeUninit::<[u8; QUIC_STACK_PLAIN_LEN]>::uninit();
+    let ptr = record.as_mut_ptr().cast::<u8>();
+    let len_bytes = (crypto_bytes.len() as u16).to_be_bytes();
+    // SAFETY: `total_len <= QUIC_STACK_PLAIN_LEN`, `ptr` points to `QUIC_STACK_PLAIN_LEN`
+    // writable bytes in `record`, `crypto_bytes` cannot alias `record`, and every byte
+    // in `0..total_len` is initialized before creating the shared slice.
+    let slice = unsafe {
+        ptr.write(22);
+        ptr.add(1).write(3);
+        ptr.add(2).write(3);
+        ptr.add(3).write(len_bytes[0]);
+        ptr.add(4).write(len_bytes[1]);
+        std::ptr::copy_nonoverlapping(
+            crypto_bytes.as_ptr(),
+            ptr.add(TLS_RECORD_HEADER_LEN),
+            crypto_bytes.len(),
+        );
+        assume_init_prefix(&record, total_len)
+    };
+    RealityClientHelloProbe::from_tls_records(slice)
         .ok()
         .flatten()
         .and_then(|hello| hello.server_name().and_then(normalize))
@@ -911,9 +943,12 @@ fn probe_tls_record_slice(crypto_bytes: &[u8]) -> Option<String> {
 
 impl QuicProbe {
     pub fn push(&mut self, datagram: &[u8]) -> Option<Detected> {
+        if !is_quic_initial_header(datagram) {
+            return None;
+        }
         let mut packets = datagram;
         let mut matched = false;
-        let mut plain_stack = [0u8; QUIC_STACK_PLAIN_LEN];
+        let mut plain_stack = MaybeUninit::<[u8; QUIC_STACK_PLAIN_LEN]>::uninit();
         let mut plain_heap = Vec::new();
         while let Some((rest, plain_len, used_heap)) =
             self.decrypt_initial(packets, &mut plain_stack, &mut plain_heap)
@@ -923,7 +958,9 @@ impl QuicProbe {
             let plain = if used_heap {
                 &plain_heap[..plain_len]
             } else {
-                &plain_stack[..plain_len]
+                // SAFETY: `decrypt_initial` initialized `payload.len() <= QUIC_STACK_PLAIN_LEN`
+                // bytes in `plain_stack` and decrypted in-place returning `plain_len <= payload.len()`.
+                unsafe { assume_init_prefix(&plain_stack, plain_len) }
             };
             // Fast path: single-packet contiguous offset==0 ClientHello with zero heap allocs.
             if self.max_end == 0
@@ -939,7 +976,10 @@ impl QuicProbe {
         if !matched {
             return None;
         }
-        let contiguous = contiguous_present(&self.present, self.max_end);
+        let contiguous = self
+            .present
+            .as_deref()
+            .map_or(0, |bits| contiguous_present(bits, self.max_end));
         let domain = if contiguous > 0 {
             self.crypto[0] = 22;
             self.crypto[1] = 3;
@@ -963,7 +1003,7 @@ impl QuicProbe {
     fn decrypt_initial<'a>(
         &mut self,
         datagram: &'a [u8],
-        plain_stack: &mut [u8; QUIC_STACK_PLAIN_LEN],
+        plain_stack: &mut MaybeUninit<[u8; QUIC_STACK_PLAIN_LEN]>,
         plain_heap: &mut Vec<u8>,
     ) -> Option<(&'a [u8], usize, bool)> {
         let mut input = datagram;
@@ -1031,9 +1071,16 @@ impl QuicProbe {
             .iter()
             .fold(0, |n, byte| (n << 8) | u64::from(*byte));
         let payload = input.get(number_len..packet_len)?;
-        let (plain_len, used_heap) = if payload.len() <= plain_stack.len() {
-            let buf = &mut plain_stack[..payload.len()];
-            buf.copy_from_slice(payload);
+        let (plain_len, used_heap) = if payload.len() <= QUIC_STACK_PLAIN_LEN {
+            let ptr = plain_stack.as_mut_ptr().cast::<u8>();
+            // SAFETY: `payload.len() <= QUIC_STACK_PLAIN_LEN`, `ptr` points to
+            // `QUIC_STACK_PLAIN_LEN` writable bytes in `plain_stack`, and `payload`
+            // cannot alias `plain_stack`; copying `payload.len()` bytes initializes
+            // `0..payload.len()` before constructing the mutable slice.
+            let buf = unsafe {
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+                std::slice::from_raw_parts_mut(ptr, payload.len())
+            };
             let len = keys
                 .packet
                 .decrypt_in_place(packet_number, header, buf, None)
@@ -1095,7 +1142,13 @@ impl QuicProbe {
                         self.crypto.resize(needed, 0);
                     }
                     self.crypto[TLS_RECORD_HEADER_LEN + offset..needed].copy_from_slice(part);
-                    set_present_bits(&mut self.present, offset, end);
+                    let present = self.present.get_or_insert_with(|| {
+                        vec![0u64; QUIC_BITSET_WORDS]
+                            .into_boxed_slice()
+                            .try_into()
+                            .expect("bitset length matches QUIC_BITSET_WORDS")
+                    });
+                    set_present_bits(present, offset, end);
                     if end > self.max_end {
                         self.max_end = end;
                     }
@@ -2218,5 +2271,25 @@ Host: localhost\nfirst_name=John";
             probe.crypto.is_empty(),
             "single-packet offset==0 ClientHello should not allocate reassembly buffer"
         );
+        assert!(
+            probe.present.is_none(),
+            "single-packet offset==0 ClientHello should not allocate present bitset"
+        );
+
+        // Non-QUIC UDP packets must be rejected by the 5-byte header check without probing.
+        let s = sniffing(serde_json::json!({"enabled": true, "destOverride": ["quic"]}));
+        for non_quic in [
+            b"".as_slice(),
+            b"\xc0\x00\x00\x00",
+            b"\x00\x00\x00\x00\x01\x08abcdefgh",
+            b"\xe0\x00\x00\x00\x01\x08abcdefgh", // QUIC v1 Handshake (0xe0), not Initial
+            b"\xc0\x6b\x33\x43\xcf\x08abcdefgh", // QUIC v2 version with v1 Initial bits
+            b"\xd0\x00\x00\x00\x01\x08abcdefgh", // QUIC v1 version with v2 Initial bits
+        ] {
+            let (det, pending) = s.udp_quic(non_quic);
+            assert!(det.protocol.is_empty());
+            assert!(det.domain.is_none());
+            assert!(pending.is_none());
+        }
     }
 }

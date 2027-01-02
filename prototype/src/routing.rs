@@ -1330,6 +1330,44 @@ enum Pending {
     OnMiss { gen_before: u64 },
 }
 
+enum RouteStep {
+    Done {
+        tag: Arc<str>,
+        egress: Arc<Egress>,
+        action: Option<crate::tblocker::RuleAction>,
+        balancer: Option<Arc<str>>,
+        open: bool,
+        system_dns: bool,
+    },
+    Loopback(String),
+    NeedsDns {
+        pending: Pending,
+        dns: Option<Arc<Resolver>>,
+    },
+}
+
+enum TagRef<'a> {
+    Borrowed(&'a str),
+    Shared(Arc<str>),
+}
+
+impl AsRef<str> for TagRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(s) => s.as_ref(),
+        }
+    }
+}
+
+impl TagRef<'_> {
+    #[inline]
+    fn into_string(self) -> String {
+        self.as_ref().to_owned()
+    }
+}
+
 static NEXT_ROUTER_ID: AtomicU64 = AtomicU64::new(1);
 
 struct CachedPolicy {
@@ -1600,8 +1638,40 @@ pub struct Route {
 }
 
 impl Router {
-    /// Lock-free snapshot of the current `Policy` validated by `rules_gen`.
-    /// Falls back to a single `RwLock::read` only when `rules_gen` changes.
+    /// Lock-free borrowed view of the current `Policy` validated by `rules_gen`.
+    /// Borrows `&cached.policy` directly from `POLICY_CACHE` without cloning
+    /// `Arc<Policy>` on the hot path; falls back to a single `RwLock::read` only
+    /// when `rules_gen` changes.
+    #[inline]
+    fn with_policy<R>(&self, f: impl FnOnce(u64, &Policy) -> R) -> R {
+        let generation = self.rules_gen.load(Acquire);
+        let id = self.router_id;
+        POLICY_CACHE.with(|cell| {
+            if let Ok(borrow) = cell.try_borrow()
+                && let Some(cached) = borrow.as_ref()
+                && cached.router_id == id
+                && cached.generation == generation
+            {
+                return f(generation, &cached.policy);
+            }
+            let (fresh_gen, fresh_policy) = {
+                let guard = self.policy.read().unwrap();
+                let g = self.rules_gen.load(Acquire);
+                (g, Arc::clone(&*guard))
+            };
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                *borrow = Some(CachedPolicy {
+                    router_id: id,
+                    generation: fresh_gen,
+                    policy: Arc::clone(&fresh_policy),
+                });
+            }
+            f(fresh_gen, &fresh_policy)
+        })
+    }
+
+    /// Lock-free owned snapshot of the current `Policy` (test helper).
+    #[cfg(test)]
     #[inline]
     fn load_policy(&self) -> (u64, Arc<Policy>) {
         let generation = self.rules_gen.load(Acquire);
@@ -1638,13 +1708,14 @@ impl Router {
     }
 
     pub fn reset_connections(&self) {
-        let (_, policy) = self.load_policy();
-        for egress in policy.outbounds.values() {
-            egress.reset_connections();
-        }
-        if let Some(dns) = &policy.dns {
-            dns.reset_pools();
-        }
+        self.with_policy(|_, policy| {
+            for egress in policy.outbounds.values() {
+                egress.reset_connections();
+            }
+            if let Some(dns) = &policy.dns {
+                dns.reset_pools();
+            }
+        });
     }
 
     /// Fast Rebind handler triggered on OS network / route / IP changes or
@@ -1652,25 +1723,25 @@ impl Router {
     pub fn on_network_changed(&self) {
         // Another network may well have another resolver and other answers.
         self.system_dns.clear();
-        let (_, policy) = self.load_policy();
-        for egress in policy.outbounds.values() {
-            egress.on_network_changed();
-        }
-        if let Some(dns) = &policy.dns {
-            dns.on_network_changed();
-        }
+        self.with_policy(|_, policy| {
+            for egress in policy.outbounds.values() {
+                egress.on_network_changed();
+            }
+            if let Some(dns) = &policy.dns {
+                dns.on_network_changed();
+            }
+        });
     }
 
     pub fn has_reverse_portals(&self) -> bool {
-        self.load_policy().1.has_portals
+        self.with_policy(|_, policy| policy.has_portals)
     }
 
     pub fn reverse_portal(&self, tag: &str) -> Option<Arc<crate::reverse::Portal>> {
-        let (_, policy) = self.load_policy();
-        match policy.outbounds.get(tag)?.as_ref() {
+        self.with_policy(|_, policy| match policy.outbounds.get(tag)?.as_ref() {
             Egress::ReversePortal(portal) => Some(portal.clone()),
             _ => None,
-        }
+        })
     }
 
     pub(crate) fn add_vless_portal(&self, tag: &str) -> Result<()> {
@@ -2004,7 +2075,7 @@ impl Router {
     }
 
     pub fn dns_resolver(&self) -> Option<Arc<Resolver>> {
-        self.load_policy().1.dns.clone()
+        self.with_policy(|_, policy| policy.dns.clone())
     }
 
     pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
@@ -2013,11 +2084,11 @@ impl Router {
 
     #[cfg(test)]
     pub fn fakedns(&self) -> Option<Arc<crate::fakedns::FakeDns>> {
-        self.load_policy().1.fakedns.clone()
+        self.with_policy(|_, policy| policy.fakedns.clone())
     }
 
     pub fn fakedns_lookup(&self, ip: IpAddr) -> Option<String> {
-        self.load_policy().1.fakedns.as_ref()?.lookup(ip)
+        self.with_policy(|_, policy| policy.fakedns.as_ref()?.lookup(ip))
     }
 
     pub async fn resolve(
@@ -2035,7 +2106,7 @@ impl Router {
             }
             Host::Name(name) => {
                 let dns = if configured {
-                    self.load_policy().1.dns.clone()
+                    self.with_policy(|_, policy| policy.dns.clone())
                 } else {
                     None
                 };
@@ -2073,24 +2144,14 @@ impl Router {
         Ok(ips)
     }
 
-    /// `getaddrinfo` through [`dns::SystemCache`]: a burst of connections to one
-    /// name costs one lookup, failures included.
+    /// `getaddrinfo` through [`dns::SystemCache`]: singleflight-deduplicated,
+    /// concurrency-bounded, and timeout-bounded; failures are cached briefly too.
     async fn system_lookup_ips(&self, name: &str) -> Result<Vec<IpAddr>> {
-        if let Some(ips) = self.system_dns.get(name) {
-            ensure!(!ips.is_empty(), "failed to resolve {name} (cached)");
-            return Ok(ips.to_vec());
-        }
-        match lookup_host((name, 0)).await {
-            Ok(addresses) => {
-                let ips: Vec<IpAddr> = addresses.map(|a| a.ip()).collect();
-                self.system_dns.insert(name, Some(&ips));
-                Ok(ips)
-            }
-            Err(error) => {
-                self.system_dns.insert(name, None);
-                Err(error.into())
-            }
-        }
+        let ips = self
+            .system_dns
+            .resolve(name, dns::SYSTEM_LOOKUP_TIMEOUT)
+            .await?;
+        Ok(ips.to_vec())
     }
 
     /// The addresses to dial a server at, as an outbound's `domainStrategy` says.
@@ -2099,7 +2160,7 @@ impl Router {
         if !strategy.resolves() || !matches!(target.host, Host::Name(_)) {
             return self.resolve(target, false, false).await;
         }
-        let has_dns = self.load_policy().1.dns.is_some();
+        let has_dns = self.with_policy(|_, policy| policy.dns.is_some());
         match self
             .resolve(target, true, strategy.ipv4_only())
             .await
@@ -2119,46 +2180,65 @@ impl Router {
         address: SocketAddr,
         network: &str,
     ) -> Option<crate::address::Options> {
-        let (_, policy) = self.load_policy();
-        let query = Query {
-            domain_lower: None,
-            dst_port: address.port(),
-            source: None,
-            source_port: 0,
-            local: None,
-            local_port: 0,
-            route: 0,
-            user_level: 0,
-            network_bit: network_bit(network),
-            inbound,
-            user: "",
-            protocol: "",
-            process: None,
-        };
-        let rule = policy
-            .match_direct(&query, Some(address.ip()))
-            .and_then(|idx| policy.rules.get(idx).map(Arc::as_ref));
-        let tag = self.destination(&policy, rule);
-        match policy.outbounds.get(tag.as_ref()).map(Arc::as_ref) {
-            Some(Egress::Direct(direct)) => Some(direct.dial_options()),
-            _ => None,
-        }
+        self.with_policy(|_, policy| {
+            let query = Query {
+                domain_lower: None,
+                dst_port: address.port(),
+                source: None,
+                source_port: 0,
+                local: None,
+                local_port: 0,
+                route: 0,
+                user_level: 0,
+                network_bit: network_bit(network),
+                inbound,
+                user: "",
+                protocol: "",
+                process: None,
+            };
+            let rule = policy
+                .match_direct(&query, Some(address.ip()))
+                .and_then(|idx| policy.rules.get(idx).map(Arc::as_ref));
+            let tag = self.destination(policy, rule);
+            match policy.outbounds.get(tag.as_ref()).map(Arc::as_ref) {
+                Some(Egress::Direct(direct)) => Some(direct.dial_options()),
+                _ => None,
+            }
+        })
     }
 
     /// The outbound a matched rule names; the default one without a rule, or
     /// when a balancer has nothing to offer.
-    fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> Cow<'a, str> {
+    fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> TagRef<'a> {
         match rule.map(|rule| &rule.tag) {
-            Some(Destination::Outbound(tag)) => Cow::Borrowed(tag.as_ref()),
+            Some(Destination::Outbound(tag)) => TagRef::Borrowed(tag.as_ref()),
             Some(Destination::Balancer(tag)) => match policy.balancers.get(tag.as_ref()) {
                 Some(balancer) => balancer
-                    .pick(policy.observer.as_deref(), self.active_hints())
-                    .map(Cow::Owned)
-                    .unwrap_or_else(|| Cow::Borrowed(policy.default.as_ref())),
-                None => Cow::Borrowed("block"),
+                    .pick_arc(policy.observer.as_deref(), self.active_hints())
+                    .map(TagRef::Shared)
+                    .unwrap_or_else(|| TagRef::Borrowed(policy.default.as_ref())),
+                None => TagRef::Borrowed("block"),
             },
-            Some(Destination::Block) => Cow::Borrowed("block"),
-            None => Cow::Borrowed(policy.default.as_ref()),
+            Some(Destination::Block) => TagRef::Borrowed("block"),
+            None => TagRef::Borrowed(policy.default.as_ref()),
+        }
+    }
+
+    /// Like [`Self::destination`], returning a shared `Arc<str>` with zero heap
+    /// allocation so tags can leave a `with_policy` closure cheaply.
+    fn destination_arc(&self, policy: &Policy, rule: Option<&Rule>) -> Arc<str> {
+        static BLOCK_TAG: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+        let block = || Arc::clone(BLOCK_TAG.get_or_init(|| Arc::from("block")));
+        match rule.map(|rule| &rule.tag) {
+            Some(Destination::Outbound(tag)) => Arc::clone(tag),
+            Some(Destination::Balancer(tag)) => match policy.balancers.get(tag.as_ref()) {
+                Some(balancer) => balancer
+                    .pick_arc(policy.observer.as_deref(), self.active_hints())
+                    .unwrap_or_else(|| Arc::clone(&policy.default)),
+                None => block(),
+            },
+            Some(Destination::Block) => block(),
+            None => Arc::clone(&policy.default),
         }
     }
 
@@ -2189,45 +2269,48 @@ impl Router {
             protocol: protocol.unwrap_or(""),
             process: None,
         };
-        let (_, policy) = self.load_policy();
-        let matched = policy.match_direct(&query, ip);
-        let rule = matched.and_then(|idx| policy.rules.get(idx).map(Arc::as_ref));
-        let is_blackhole = matches!(rule.map(|r| &r.tag), Some(Destination::Block))
-            || matches!(rule.map(|r| &r.tag), Some(Destination::Balancer(b)) if !policy.balancers.contains_key(b.as_ref()));
-        let tag = self.destination(&policy, rule).into_owned();
-        (tag, is_blackhole)
+        self.with_policy(|_, policy| {
+            let matched = policy.match_direct(&query, ip);
+            let rule = matched.and_then(|idx| policy.rules.get(idx).map(Arc::as_ref));
+            let is_blackhole = matches!(rule.map(|r| &r.tag), Some(Destination::Block))
+                || matches!(rule.map(|r| &r.tag), Some(Destination::Balancer(b)) if !policy.balancers.contains_key(b.as_ref()));
+            let tag = self.destination(policy, rule).into_string();
+            (tag, is_blackhole)
+        })
     }
 
     pub fn balancer_info(&self, tag: &str) -> Result<(Option<String>, Vec<String>)> {
-        let (_, policy) = self.load_policy();
-        let balancer = policy
-            .balancers
-            .get(tag)
-            .with_context(|| format!("unknown balancer {tag:?}"))?;
-        Ok((
-            balancer.override_target(),
-            balancer.principle_targets(policy.observer.as_deref(), self.active_hints()),
-        ))
+        self.with_policy(|_, policy| {
+            let balancer = policy
+                .balancers
+                .get(tag)
+                .with_context(|| format!("unknown balancer {tag:?}"))?;
+            Ok((
+                balancer.override_target(),
+                balancer.principle_targets(policy.observer.as_deref(), self.active_hints()),
+            ))
+        })
     }
 
     pub fn override_balancer_target(&self, balancer_tag: &str, target: &str) -> Result<()> {
-        let (_, policy) = self.load_policy();
-        let balancer = policy
-            .balancers
-            .get(balancer_tag)
-            .with_context(|| format!("unknown balancer {balancer_tag:?}"))?;
-        if !target.is_empty() {
-            ensure!(
-                policy.outbounds.contains_key(target),
-                "unknown outbound {target:?}"
-            );
-        }
-        balancer.set_override(if target.is_empty() {
-            None
-        } else {
-            Some(target.to_owned())
-        });
-        Ok(())
+        self.with_policy(|_, policy| {
+            let balancer = policy
+                .balancers
+                .get(balancer_tag)
+                .with_context(|| format!("unknown balancer {balancer_tag:?}"))?;
+            if !target.is_empty() {
+                ensure!(
+                    policy.outbounds.contains_key(target),
+                    "unknown outbound {target:?}"
+                );
+            }
+            balancer.set_override(if target.is_empty() {
+                None
+            } else {
+                Some(target.to_owned())
+            });
+            Ok(())
+        })
     }
 
     pub fn remove_rule(&self, rule_tag: &str) -> bool {
@@ -2264,7 +2347,7 @@ impl Router {
     pub(crate) fn add_rules(&self, configs: Vec<RuleConfig>, should_append: bool) -> Result<()> {
         // Compile before locking: reading geodata takes long enough that holding
         // the write lock would stall routing on every worker thread.
-        let rule_sets = self.load_policy().1.rule_sets.clone();
+        let rule_sets = self.with_policy(|_, policy| policy.rule_sets.clone());
         let mut geodata = Geodata::shared();
         let mut domain_index = DomainTrie::new();
         let mut ip_index_builder = IpIntervalIndexBuilder::default();
@@ -2353,20 +2436,21 @@ impl Router {
     }
 
     pub fn list_rules(&self) -> Vec<(String, String)> {
-        let (_, policy) = self.load_policy();
-        policy
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| !policy.removed_rules[i])
-            .map(|(_, rule)| {
-                let tag = match &rule.tag {
-                    Destination::Outbound(t) | Destination::Balancer(t) => t.to_string(),
-                    Destination::Block => "block".to_owned(),
-                };
-                (tag, rule.rule_tag.clone())
-            })
-            .collect()
+        self.with_policy(|_, policy| {
+            policy
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !policy.removed_rules[i])
+                .map(|(_, rule)| {
+                    let tag = match &rule.tag {
+                        Destination::Outbound(t) | Destination::Balancer(t) => t.to_string(),
+                        Destination::Block => "block".to_owned(),
+                    };
+                    (tag, rule.rule_tag.clone())
+                })
+                .collect()
+        })
     }
 
     pub fn add_outbound(&self, outbound: Outbound) -> Result<()> {
@@ -2400,14 +2484,15 @@ impl Router {
     }
 
     pub fn list_outbounds(&self) -> Vec<(String, String)> {
-        let (_, policy) = self.load_policy();
-        let mut list: Vec<(String, String)> = policy
-            .outbounds
-            .iter()
-            .map(|(tag, egress)| (tag.to_string(), egress.protocol_type().to_owned()))
-            .collect();
-        list.sort_by(|a, b| a.0.cmp(&b.0));
-        list
+        self.with_policy(|_, policy| {
+            let mut list: Vec<(String, String)> = policy
+                .outbounds
+                .iter()
+                .map(|(tag, egress)| (tag.to_string(), egress.protocol_type().to_owned()))
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list
+        })
     }
 
     pub fn subscribe_routing_events(&self) -> tokio::sync::broadcast::Receiver<RoutingEvent> {
@@ -2444,47 +2529,49 @@ impl Router {
         let local = event.local_ips.first().copied();
         let mut current_inbound = Cow::Borrowed(event.inbound_tag.as_str());
         let mut loopback_hops = 0u8;
-        let (_, policy) = self.load_policy();
-        let (tag, group_tags) = loop {
-            let query = Query {
-                inbound: current_inbound.as_ref(),
-                network_bit: net_bit,
-                protocol: event.protocol.as_str(),
-                domain_lower: domain_lower.as_deref(),
-                dst_port: event.target_port,
-                source,
-                source_port: event.source_port,
-                local,
-                local_port: event.local_port,
-                user: event.user.as_str(),
-                route: event.vless_route,
-                user_level: event.user_level,
-                process: None,
-            };
-            let matched_idx = policy.match_direct(&query, initial_ip);
-            let matched_rule = matched_idx.map(|i| policy.rules[i].as_ref());
-            let mut groups = Vec::new();
-            if let Some(rule) = matched_rule
-                && let Destination::Balancer(btag) = &rule.tag
-            {
-                groups.push(btag.to_string());
+        let (tag, group_tags) = self.with_policy(|_, policy| -> Result<(String, Vec<String>)> {
+            loop {
+                let query = Query {
+                    inbound: current_inbound.as_ref(),
+                    network_bit: net_bit,
+                    protocol: event.protocol.as_str(),
+                    domain_lower: domain_lower.as_deref(),
+                    dst_port: event.target_port,
+                    source,
+                    source_port: event.source_port,
+                    local,
+                    local_port: event.local_port,
+                    user: event.user.as_str(),
+                    route: event.vless_route,
+                    user_level: event.user_level,
+                    process: None,
+                };
+                let matched_idx = policy.match_direct(&query, initial_ip);
+                let matched_rule = matched_idx.map(|i| policy.rules[i].as_ref());
+                let mut groups = Vec::new();
+                if let Some(rule) = matched_rule
+                    && let Destination::Balancer(btag) = &rule.tag
+                {
+                    groups.push(btag.to_string());
+                }
+                let tag = self.destination(policy, matched_rule);
+                let loopback_next =
+                    policy
+                        .outbounds
+                        .get(tag.as_ref())
+                        .and_then(|e| match e.as_ref() {
+                            Egress::Loopback(next) => Some(next.clone()),
+                            _ => None,
+                        });
+                if let Some(next_inbound) = loopback_next {
+                    loopback_hops += 1;
+                    ensure!(loopback_hops <= 4, "loopback routing cycle detected");
+                    current_inbound = Cow::Owned(next_inbound);
+                    continue;
+                }
+                return Ok((tag.into_string(), groups));
             }
-            let tag = self.destination(&policy, matched_rule).into_owned();
-            let loopback_next = policy
-                .outbounds
-                .get(tag.as_str())
-                .and_then(|e| match e.as_ref() {
-                    Egress::Loopback(next) => Some(next.clone()),
-                    _ => None,
-                });
-            if let Some(next_inbound) = loopback_next {
-                loopback_hops += 1;
-                ensure!(loopback_hops <= 4, "loopback routing cycle detected");
-                current_inbound = Cow::Owned(next_inbound);
-                continue;
-            }
-            break (tag, groups);
-        };
+        })?;
         event.outbound_tag = tag;
         event.outbound_group_tags = group_tags;
         if publish {
@@ -2526,7 +2613,7 @@ impl Router {
     }
 
     pub fn observer(&self) -> Option<Arc<Observer>> {
-        self.load_policy().1.observer.clone()
+        self.with_policy(|_, policy| policy.observer.clone())
     }
 
     #[cfg(test)]
@@ -2543,13 +2630,14 @@ impl Router {
     }
 
     pub fn has_bittorrent_rule(&self) -> bool {
-        let (_, policy) = self.load_policy();
-        policy.rules.iter().enumerate().any(|(i, rule)| {
-            !policy.removed_rules[i]
-                && rule
-                    .protocols
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case("bittorrent"))
+        self.with_policy(|_, policy| {
+            policy.rules.iter().enumerate().any(|(i, rule)| {
+                !policy.removed_rules[i]
+                    && rule
+                        .protocols
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case("bittorrent"))
+            })
         })
     }
 
@@ -2562,7 +2650,7 @@ impl Router {
     }
 
     pub fn egress(&self, tag: &str) -> Option<Arc<Egress>> {
-        self.load_policy().1.outbounds.get(tag).cloned()
+        self.with_policy(|_, policy| policy.outbounds.get(tag).cloned())
     }
 
     fn is_proxy_egress(egress: &Egress) -> bool {
@@ -2583,12 +2671,13 @@ impl Router {
         if !Self::is_proxy_egress(egress) {
             return;
         }
-        let (_, policy) = self.load_policy();
-        if let Some(observer) = &policy.observer
-            && observer.tracks(tag)
-        {
-            observer.record_dial_failure(tag);
-        }
+        self.with_policy(|_, policy| {
+            if let Some(observer) = &policy.observer
+                && observer.tracks(tag)
+            {
+                observer.record_dial_failure(tag);
+            }
+        });
     }
 
     /// Reports a successful proxy dial/handshake duration for adaptive RTT spike detection.
@@ -2596,21 +2685,23 @@ impl Router {
         if !Self::is_proxy_egress(egress) {
             return;
         }
-        let (_, policy) = self.load_policy();
-        if let Some(observer) = &policy.observer
-            && observer.tracks(tag)
-        {
-            observer.record_dial_success(tag, elapsed);
-        }
+        self.with_policy(|_, policy| {
+            if let Some(observer) = &policy.observer
+                && observer.tracks(tag)
+            {
+                observer.record_dial_success(tag, elapsed);
+            }
+        });
     }
 
     /// Returns true if `balancer_tag` has at least one outbound outside `excluded`.
     pub fn has_balancer_alternative(&self, balancer_tag: &str, excluded: &[String]) -> bool {
-        let (_, policy) = self.load_policy();
-        policy
-            .balancers
-            .get(balancer_tag)
-            .is_some_and(|b| b.has_alternative(excluded))
+        self.with_policy(|_, policy| {
+            policy
+                .balancers
+                .get(balancer_tag)
+                .is_some_and(|b| b.has_alternative(excluded))
+        })
     }
 
     /// Picks an alternative outbound from `balancer_tag`, excluding already-tried tags.
@@ -2621,21 +2712,20 @@ impl Router {
         inbound: &str,
         excluded: &[String],
     ) -> Option<(String, Arc<Egress>, Vec<SocketAddr>)> {
-        let (tag, egress, open) = {
-            let (_, policy) = self.load_policy();
+        let (tag, egress, open) = self.with_policy(|_, policy| {
             let balancer = policy.balancers.get(balancer_tag)?;
-            let tag = balancer.pick_excluding(
+            let tag = balancer.pick_arc_excluding(
                 policy.observer.as_deref(),
                 self.active_hints(),
                 excluded,
             )?;
-            if excluded.iter().any(|e| e == &tag) {
+            if excluded.iter().any(|e| e.as_str() == tag.as_ref()) {
                 return None;
             }
-            let egress = policy.outbounds.get(tag.as_str())?.clone();
+            let egress = policy.outbounds.get(tag.as_ref())?.clone();
             let open = self.allow.is_some() || policy.local.contains(inbound);
-            (tag, egress, open)
-        };
+            Some((tag, egress, open))
+        })?;
         let mut addresses = Vec::new();
         if let Egress::Direct(direct) = egress.as_ref()
             && direct.dialer_proxy().is_none()
@@ -2650,7 +2740,7 @@ impl Router {
                 return None;
             }
         }
-        Some((tag, egress, addresses))
+        Some((tag.to_string(), egress, addresses))
     }
 
     pub async fn route(
@@ -2666,14 +2756,12 @@ impl Router {
             !bans.is_banned(flow.peer.ip(), flow.email, flow.id),
             "client is temporarily banned"
         );
-        // Single lock-free policy snapshot shared across fakedns, pass 1, and DNS extraction.
-        let (mut cur_gen, mut policy) = self.load_policy();
         let target_ip = match target.host {
             Host::Ip(ip) => Some(ip),
             Host::Name(_) => None,
         };
         let faked_name = if sniffing.wants_fakedns() {
-            target_ip.and_then(|ip| policy.fakedns.as_ref()?.lookup_arc(ip))
+            target_ip.and_then(|ip| self.with_policy(|_, p| p.fakedns.as_ref()?.lookup_arc(ip)))
         } else {
             None
         };
@@ -2703,11 +2791,8 @@ impl Router {
             .unwrap_or(0);
         let mut current_inbound = Cow::Borrowed(flow.inbound);
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
-        // Set from the policy that picked the route.
-        let mut open: bool;
-        let mut system_dns: bool;
         let mut loopback_hops = 0u8;
-        let (tag, egress, action, balancer) = loop {
+        let (tag, egress, action, balancer, open, system_dns) = loop {
             let query = Query {
                 domain_lower: domain_lower.as_deref(),
                 dst_port: target.port,
@@ -2724,19 +2809,16 @@ impl Router {
                 process: None,
             };
             let resolve_matched = |policy: &Policy,
-                                   matched_rule_idx: Option<usize>|
-             -> Result<(
-                String,
-                Arc<Egress>,
-                Option<crate::tblocker::RuleAction>,
-                Option<String>,
-            )> {
+                                   matched_rule_idx: Option<usize>,
+                                   open: bool,
+                                   system_dns: bool|
+             -> Result<RouteStep> {
                 let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx).map(Arc::as_ref));
                 let balancer_tag = match rule.map(|r| &r.tag) {
-                    Some(Destination::Balancer(b)) => Some(b.to_string()),
+                    Some(Destination::Balancer(b)) => Some(Arc::clone(b)),
                     _ => None,
                 };
-                let tag = self.destination(policy, rule);
+                let tag = self.destination_arc(policy, rule);
                 let action = rule.and_then(|rule| rule.action.clone());
                 let ban_scope = rule.map(|r| r.ban_scope).unwrap_or_default();
                 let ban_duration_sec = action
@@ -2779,42 +2861,57 @@ impl Router {
                         .context("outbound unavailable")?
                         .clone()
                 };
-                Ok((tag.into_owned(), egress, action, balancer_tag))
-            };
-            let gen_before = cur_gen;
-            open = self.allow.is_some() || policy.local.contains(flow.inbound);
-            system_dns = policy.dns.is_none();
-            let step = if policy.resolve_before && initial_ip.is_none() {
-                let trie_hit = policy.trie_hit(&query);
-                match policy.match_on_demand_pass(&query, 0, trie_hit, resolved_ips.as_deref()) {
-                    OnDemandStep::Matched(matched) => Ok(resolve_matched(&policy, matched)?),
-                    OnDemandStep::NeedsDns { resume_rule_idx } => Err(Pending::OnDemand {
-                        gen_before,
-                        resume_rule_idx,
-                        trie_hit,
-                    }),
+                if let Egress::Loopback(next_inbound) = egress.as_ref() {
+                    return Ok(RouteStep::Loopback(next_inbound.clone()));
                 }
-            } else {
-                let direct_hit = policy.match_direct(&query, initial_ip);
-                if direct_hit.is_some()
-                    || !(policy.resolve_on_miss && initial_ip.is_none() && policy.has_ip_rules())
-                {
-                    Ok(resolve_matched(&policy, direct_hit)?)
+                Ok(RouteStep::Done {
+                    tag,
+                    egress,
+                    action,
+                    balancer: balancer_tag,
+                    open,
+                    system_dns,
+                })
+            };
+            let step = self.with_policy(|gen_before, policy| -> Result<RouteStep> {
+                let open = self.allow.is_some() || policy.local.contains(flow.inbound);
+                let system_dns = policy.dns.is_none();
+                if policy.resolve_before && initial_ip.is_none() {
+                    let trie_hit = policy.trie_hit(&query);
+                    match policy.match_on_demand_pass(&query, 0, trie_hit, resolved_ips.as_deref())
+                    {
+                        OnDemandStep::Matched(matched) => {
+                            resolve_matched(policy, matched, open, system_dns)
+                        }
+                        OnDemandStep::NeedsDns { resume_rule_idx } => Ok(RouteStep::NeedsDns {
+                            pending: Pending::OnDemand {
+                                gen_before,
+                                resume_rule_idx,
+                                trie_hit,
+                            },
+                            dns: policy.dns.clone(),
+                        }),
+                    }
                 } else {
-                    Err(Pending::OnMiss { gen_before })
+                    let direct_hit = policy.match_direct(&query, initial_ip);
+                    if direct_hit.is_some()
+                        || !(policy.resolve_on_miss
+                            && initial_ip.is_none()
+                            && policy.has_ip_rules())
+                    {
+                        resolve_matched(policy, direct_hit, open, system_dns)
+                    } else {
+                        Ok(RouteStep::NeedsDns {
+                            pending: Pending::OnMiss { gen_before },
+                            dns: policy.dns.clone(),
+                        })
+                    }
                 }
-            };
-            let (tag, egress, action, balancer) = match step {
-                Ok(res) => res,
-                Err(Pending::OnDemand {
-                    gen_before,
-                    resume_rule_idx,
-                    trie_hit,
-                }) => {
-                    let dns_snapshot = policy.dns.clone();
+            })?;
+            let step = match step {
+                RouteStep::NeedsDns { pending, dns } => {
                     let ips = match route_domain {
-                        Some(name) => self
-                            .resolve_ips_with_dns(name, dns_snapshot, false)
+                        Some(name) => Box::pin(self.resolve_ips_with_dns(name, dns, false))
                             .await
                             .unwrap_or_default(),
                         None => Vec::new(),
@@ -2824,56 +2921,63 @@ impl Router {
                     // Re-evaluate every guard from the policy that now decides
                     // the route, before any private address is handed to the
                     // dialer.
-                    (cur_gen, policy) = self.load_policy();
-                    open = self.allow.is_some() || policy.local.contains(flow.inbound);
-                    system_dns = policy.dns.is_none();
-                    let (start_idx, effective_trie_hit) = if cur_gen == gen_before {
-                        (resume_rule_idx, trie_hit)
-                    } else {
-                        (0, policy.trie_hit(&query))
-                    };
-                    let matched = match policy.match_on_demand_pass(
-                        &query,
-                        start_idx,
-                        effective_trie_hit,
-                        resolved_ips.as_deref(),
-                    ) {
-                        OnDemandStep::Matched(matched) => matched,
-                        OnDemandStep::NeedsDns { .. } => unreachable!(),
-                    };
-                    resolve_matched(&policy, matched)?
+                    self.with_policy(|cur_gen, policy| -> Result<RouteStep> {
+                        let open = self.allow.is_some() || policy.local.contains(flow.inbound);
+                        let system_dns = policy.dns.is_none();
+                        let matched = match pending {
+                            Pending::OnDemand {
+                                gen_before,
+                                resume_rule_idx,
+                                trie_hit,
+                            } => {
+                                let (start_idx, effective_trie_hit) = if cur_gen == gen_before {
+                                    (resume_rule_idx, trie_hit)
+                                } else {
+                                    (0, policy.trie_hit(&query))
+                                };
+                                match policy.match_on_demand_pass(
+                                    &query,
+                                    start_idx,
+                                    effective_trie_hit,
+                                    resolved_ips.as_deref(),
+                                ) {
+                                    OnDemandStep::Matched(matched) => matched,
+                                    OnDemandStep::NeedsDns { .. } => unreachable!(),
+                                }
+                            }
+                            Pending::OnMiss { gen_before } => {
+                                let ips_slice = resolved_ips.as_deref().unwrap_or(&[]);
+                                if cur_gen == gen_before {
+                                    policy.match_ip_pass(&query, ips_slice)
+                                } else {
+                                    policy
+                                        .match_direct(&query, initial_ip)
+                                        .or_else(|| policy.match_ip_pass(&query, ips_slice))
+                                }
+                            }
+                        };
+                        resolve_matched(policy, matched, open, system_dns)
+                    })?
                 }
-                Err(Pending::OnMiss { gen_before }) => {
-                    let dns_snapshot = policy.dns.clone();
-                    let ips = match route_domain {
-                        Some(name) => self
-                            .resolve_ips_with_dns(name, dns_snapshot, false)
-                            .await
-                            .unwrap_or_default(),
-                        None => Vec::new(),
-                    };
-                    resolved_ips = Some(ips);
-                    (cur_gen, policy) = self.load_policy();
-                    open = self.allow.is_some() || policy.local.contains(flow.inbound);
-                    system_dns = policy.dns.is_none();
-                    let ips_slice = resolved_ips.as_deref().unwrap_or(&[]);
-                    let matched_rule_idx = if cur_gen == gen_before {
-                        policy.match_ip_pass(&query, ips_slice)
-                    } else {
-                        policy
-                            .match_direct(&query, initial_ip)
-                            .or_else(|| policy.match_ip_pass(&query, ips_slice))
-                    };
-                    resolve_matched(&policy, matched_rule_idx)?
-                }
+                other => other,
             };
-            if let Egress::Loopback(next_inbound) = egress.as_ref() {
-                loopback_hops += 1;
-                ensure!(loopback_hops <= 4, "loopback routing cycle detected");
-                current_inbound = Cow::Owned(next_inbound.clone());
-                continue;
+            match step {
+                RouteStep::Done {
+                    tag,
+                    egress,
+                    action,
+                    balancer,
+                    open,
+                    system_dns,
+                } => break (tag, egress, action, balancer, open, system_dns),
+                RouteStep::Loopback(next_inbound) => {
+                    loopback_hops += 1;
+                    ensure!(loopback_hops <= 4, "loopback routing cycle detected");
+                    current_inbound = Cow::Owned(next_inbound);
+                    continue;
+                }
+                RouteStep::NeedsDns { .. } => unreachable!(),
             }
-            break (tag, egress, action, balancer);
         };
         let mut blocked = matches!(egress.as_ref(), Egress::Block)
             || (matches!(egress.as_ref(), Egress::BlockHttp) && network != "tcp");
@@ -2918,7 +3022,7 @@ impl Router {
                 user: flow.email.to_owned(),
                 attributes: HashMap::new(),
                 outbound_group_tags: Vec::new(),
-                outbound_tag: tag.clone(),
+                outbound_tag: tag.to_string(),
                 local_ips: vec![flow.listener.ip()],
                 local_port: flow.listener.port(),
                 vless_route: flow.route,
@@ -2932,7 +3036,7 @@ impl Router {
                 network,
                 &connect_target.authority(),
                 flow.inbound,
-                &tag,
+                tag.as_ref(),
                 flow.email,
                 blocked,
             );
@@ -2967,11 +3071,11 @@ impl Router {
             ensure!(!addresses.is_empty(), "destination not permitted");
         }
         Ok(Route {
-            tag,
+            tag: tag.to_string(),
             target: connect_target.into_owned(),
             egress,
             addresses,
-            balancer,
+            balancer: balancer.map(|b| b.to_string()),
         })
     }
 

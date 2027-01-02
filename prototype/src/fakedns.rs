@@ -174,6 +174,10 @@ impl Pool {
 
     #[inline]
     fn record_touch(&self, slot: usize) {
+        let idx = self.touch_idx.load(Ordering::Relaxed);
+        if self.touch_ring[idx.wrapping_sub(1) & TOUCH_RING_MASK].load(Ordering::Relaxed) == slot {
+            return;
+        }
         let pos = self.touch_idx.fetch_add(1, Ordering::Relaxed) & TOUCH_RING_MASK;
         self.touch_ring[pos].store(slot, Ordering::Release);
     }
@@ -743,5 +747,33 @@ mod tests {
         assert_eq!(fdns.lookup_arc(ip_a).as_deref(), Some("example.com"));
         assert_eq!(fdns.lookup_arc(ip_c).as_deref(), Some("third.example"));
         assert_eq!(fdns.lookup_arc(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), None);
+    }
+
+    #[test]
+    fn fakedns_record_touch_deduplicates_consecutive_and_resets_after_drain() {
+        let fdns = pool("198.18.0.0/24", 2).unwrap();
+        let ip_a = fdns.resolve("a.example", true, false)[0];
+        let _ip_b = fdns.resolve("b.example", true, false)[0];
+
+        let pool_ref = Arc::clone(&fdns.pools.read().unwrap()[0]);
+        let before = pool_ref.touch_idx.load(Ordering::Relaxed);
+        for _ in 0..8 {
+            assert_eq!(fdns.lookup_arc(ip_a).as_deref(), Some("a.example"));
+        }
+        // Consecutive touches on the same slot should only advance touch_idx once.
+        assert_eq!(pool_ref.touch_idx.load(Ordering::Relaxed), before + 1);
+
+        // Allocate c.example -> drains touches (evicting b.example, resetting ring to NO_SLOT).
+        let ip_c = fdns.resolve("c.example", true, false)[0];
+        assert_ne!(ip_c, ip_a);
+        assert_eq!(fdns.lookup_arc(ip_a).as_deref(), Some("a.example"));
+        // After drain_touches cleared the ring entry to NO_SLOT, touching ip_a again must record.
+        assert_eq!(pool_ref.touch_idx.load(Ordering::Relaxed), before + 2);
+
+        // Allocating d.example must evict c.example and preserve the freshly touched a.example.
+        let ip_d = fdns.resolve("d.example", true, false)[0];
+        assert_eq!(ip_d, ip_c);
+        assert_eq!(fdns.lookup_arc(ip_a).as_deref(), Some("a.example"));
+        assert_eq!(fdns.lookup_arc(ip_d).as_deref(), Some("d.example"));
     }
 }
