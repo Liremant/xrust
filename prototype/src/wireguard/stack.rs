@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, State as TcpState};
@@ -22,6 +22,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 pub const TCP_SOCKET_BUF: usize = 256 * 1024;
 pub const TCP_CHANNEL_CAP: usize = 64;
+pub const TCP_RX_SLAB_CAP: usize = 128 * 1024;
+const TCP_RX_CHUNK_MAX: usize = 32 * 1024;
 /// How long a dropped stream may keep draining unsent data before the socket is reset.
 const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -599,8 +601,9 @@ impl TcpBridge {
         }
     }
 
-    /// Pumps data between `WgTcpStream` channels and the `smoltcp` TCP socket.
-    pub fn pump(&mut self, sockets: &mut SocketSet<'_>) -> PumpOutcome {
+    /// Pumps data between `WgTcpStream` channels and the `smoltcp` TCP socket,
+    /// carving RX chunks from the actor's reusable `rx_slab`.
+    pub fn pump(&mut self, sockets: &mut SocketSet<'_>, rx_slab: &mut BytesMut) -> PumpOutcome {
         let sock = sockets.get_mut::<tcp::Socket>(self.handle);
         let state = sock.state();
         let mut progressed = false;
@@ -735,16 +738,20 @@ impl TcpBridge {
                         break;
                     }
                 };
-                let mut chunk = Vec::new();
+                rx_slab.clear();
+                if rx_slab.capacity() < TCP_RX_CHUNK_MAX {
+                    rx_slab.reserve(TCP_RX_SLAB_CAP);
+                }
                 let res = sock.recv(|data| {
-                    let take = data.len().min(32 * 1024);
-                    chunk.extend_from_slice(&data[..take]);
+                    let take = data.len().min(TCP_RX_CHUNK_MAX);
+                    rx_slab.extend_from_slice(&data[..take]);
                     (take, ())
                 });
-                if res.is_err() || chunk.is_empty() {
+                if res.is_err() || rx_slab.is_empty() {
+                    rx_slab.clear();
                     break;
                 }
-                permit.send(Bytes::from(chunk));
+                permit.send(rx_slab.split().freeze());
                 progressed = true;
             }
             if drop_to_app {
@@ -1152,5 +1159,74 @@ mod tests {
         // Dropping the last half triggers WriteOp::Close.
         drop(read);
         assert!(matches!(from_app.recv().await, Some(WriteOp::Close)));
+    }
+
+    #[tokio::test]
+    async fn tcp_bridge_pump_reuses_rx_slab_across_chunks() {
+        let epoch = Instant::now();
+        let mut dev_a = ChannelDevice::new(1500);
+        let mut dev_b = ChannelDevice::new(1500);
+        let ip_a: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut iface_a = build_interface(&mut dev_a, &[ip_a], false, smol_instant(epoch, epoch));
+        let mut iface_b = build_interface(&mut dev_b, &[ip_b], false, smol_instant(epoch, epoch));
+        let mut sockets_a = SocketSet::new(Vec::new());
+        let mut sockets_b = SocketSet::new(Vec::new());
+
+        let mut server = new_tcp_socket();
+        server
+            .listen(to_smol_endpoint(SocketAddr::new(ip_b, 8080)))
+            .unwrap();
+        let server_h = sockets_b.add(server);
+
+        let mut client = new_tcp_socket();
+        client
+            .connect(
+                iface_a.context(),
+                to_smol_endpoint(SocketAddr::new(ip_b, 8080)),
+                to_smol_endpoint(SocketAddr::new(ip_a, 40000)),
+            )
+            .unwrap();
+        let client_h = sockets_a.add(client);
+
+        let wake = Arc::new(Notify::new());
+        let (mut stream, to_app, from_app, rx_stalled) = WgTcpStream::pair_bridged(wake);
+        let mut bridge = TcpBridge::new_with_stall(server_h, to_app, from_app, None, rx_stalled);
+        let mut rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
+
+        let payload = vec![0x5au8; 80 * 1024];
+        let mut sent = 0usize;
+        let mut received = Vec::new();
+        for step in 0..200 {
+            let now = smol_instant(epoch, epoch + std::time::Duration::from_millis(step));
+            iface_a.poll(now, &mut dev_a, &mut sockets_a);
+            while let Some(p) = dev_a.pop_tx() {
+                dev_b.push_rx(p);
+            }
+            iface_b.poll(now, &mut dev_b, &mut sockets_b);
+            while let Some(p) = dev_b.pop_tx() {
+                dev_a.push_rx(p);
+            }
+            let c = sockets_a.get_mut::<tcp::Socket>(client_h);
+            if sent < payload.len() && c.can_send() {
+                sent += c.send_slice(&payload[sent..]).unwrap();
+            }
+            let _ = bridge.pump(&mut sockets_b, &mut rx_slab);
+            let mut tmp = [0u8; 8192];
+            while let Ok(Ok(n)) =
+                tokio::time::timeout(std::time::Duration::from_millis(1), stream.read(&mut tmp))
+                    .await
+            {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&tmp[..n]);
+            }
+            if received.len() == payload.len() {
+                break;
+            }
+        }
+        assert_eq!(received, payload);
+        assert!(rx_slab.is_empty());
     }
 }

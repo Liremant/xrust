@@ -13,7 +13,10 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU16, AtomicU64,
+    Ordering::{self, Relaxed},
+};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -21,6 +24,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::hmac;
 use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::FutureExt;
 use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls as tls;
@@ -687,17 +691,42 @@ fn encode_udp_datagram(assoc_id: u16, target: &Target, payload: &[u8]) -> Result
     Ok(buf.freeze())
 }
 
-/// Reads an `SQReq` from a QUIC unidirectional stream, taking a zero-copy
-/// `read_chunk` fast path when the entire frame arrives in one chunk.
-async fn read_uni_req(recv: &mut quinn::RecvStream) -> Result<SQReq> {
-    let Some(first) = recv.read_chunk(MAX_UNI_FRAME_BYTES, true).await? else {
-        bail!("unexpected EOF on ShadowQUIC unidirectional stream");
-    };
-    if let Ok((req, _)) = SQReq::decode_bytes(first.bytes.clone()) {
-        return Ok(req);
+/// Result of a non-blocking single-poll probe on a QUIC unidirectional stream.
+enum UniProbe<T> {
+    Ready(T),
+    NeedMore(Option<Bytes>),
+    Closed,
+}
+
+/// Attempts a non-blocking single-poll read of a complete `SQReq` from `recv`.
+fn try_read_uni_req(recv: &mut quinn::RecvStream) -> UniProbe<SQReq> {
+    match std::pin::pin!(recv.read_chunk(MAX_UNI_FRAME_BYTES, true)).now_or_never() {
+        Some(Ok(Some(chunk))) => match SQReq::decode_bytes(chunk.bytes.clone()) {
+            Ok((req, _)) => UniProbe::Ready(req),
+            Err(_) => UniProbe::NeedMore(Some(chunk.bytes)),
+        },
+        Some(Ok(None)) | Some(Err(_)) => UniProbe::Closed,
+        None => UniProbe::NeedMore(None),
     }
+}
+
+/// Reads an `SQReq` from a QUIC unidirectional stream, continuing from a
+/// partial `prefix` chunk if one was already pulled during the non-blocking probe.
+async fn read_uni_req(recv: &mut quinn::RecvStream, prefix: Option<Bytes>) -> Result<SQReq> {
+    let first = match prefix {
+        Some(bytes) => bytes,
+        None => {
+            let Some(chunk) = recv.read_chunk(MAX_UNI_FRAME_BYTES, true).await? else {
+                bail!("unexpected EOF on ShadowQUIC unidirectional stream");
+            };
+            if let Ok((req, _)) = SQReq::decode_bytes(chunk.bytes.clone()) {
+                return Ok(req);
+            }
+            chunk.bytes
+        }
+    };
     let mut chained = AsyncReadExt::chain(
-        std::io::Cursor::new(first.bytes),
+        std::io::Cursor::new(first),
         BufReader::with_capacity(2048, recv),
     );
     SQReq::read_from(&mut chained).await
@@ -743,7 +772,7 @@ fn build_server_config(
     max_idle_secs: u64,
     zero_rtt: bool,
 ) -> Result<quinn::ServerConfig> {
-    let provider = Arc::new(tls::crypto::aws_lc_rs::default_provider());
+    let provider = quic::provider();
     let mut crypto = tls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&tls::version::TLS13])?
         .with_no_client_auth()
@@ -810,7 +839,7 @@ fn build_client_config(config: &ShadowQuicOutboundConfig) -> Result<quinn::Clien
     };
 
     let quic_crypto: Arc<QuicClientConfig> = if config.allow_insecure {
-        let provider = Arc::new(tls::crypto::aws_lc_rs::default_provider());
+        let provider = quic::provider();
         let algorithms = provider.signature_verification_algorithms;
         let mut tls_cfg = tls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&tls::version::TLS13])?
@@ -1168,51 +1197,53 @@ async fn handle_inbound_connection(
         let closed_rx = closed_rx.clone();
         async move {
             let mut uni_tasks = JoinSet::new();
+            let mut last: Option<CachedUdpSession> = None;
             loop {
                 while uni_tasks.len() >= MAX_INFLIGHT_UNI {
                     let _ = uni_tasks.join_next().await;
                 }
-                tokio::select! {
-                    stream = connection.accept_uni() => {
-                        let mut recv = stream?;
+                let mut recv = if uni_tasks.is_empty() {
+                    connection.accept_uni().await?
+                } else {
+                    tokio::select! {
+                        stream = connection.accept_uni() => stream?,
+                        Some(_) = uni_tasks.join_next() => continue,
+                    }
+                };
+                match try_read_uni_req(&mut recv) {
+                    UniProbe::Ready(req) => {
+                        handle_inbound_uni_req(
+                            req,
+                            &connection,
+                            &session,
+                            &udp_sessions,
+                            &closed_rx,
+                            Some(&mut last),
+                        );
+                    }
+                    UniProbe::Closed => {}
+                    UniProbe::NeedMore(prefix) => {
                         let connection = connection.clone();
                         let session = session.clone();
                         let udp_sessions = udp_sessions.clone();
                         let closed_rx = closed_rx.clone();
                         uni_tasks.spawn(async move {
-                            let Ok(Ok(req)) = timeout(Duration::from_secs(5), read_uni_req(&mut recv)).await else {
+                            let Ok(Ok(req)) =
+                                timeout(Duration::from_secs(5), read_uni_req(&mut recv, prefix))
+                                    .await
+                            else {
                                 return;
                             };
-                            match req {
-                                SQReq::UdpDatagram {
-                                    assoc_id,
-                                    target,
-                                    payload,
-                                } => {
-                                    let _ = dispatch_inbound_udp(
-                                        &connection,
-                                        &session,
-                                        &udp_sessions,
-                                        &closed_rx,
-                                        assoc_id,
-                                        target,
-                                        payload,
-                                    );
-                                }
-                                SQReq::AssocUdp { assoc_id } => {
-                                    ensure_inbound_udp_assoc(
-                                        &connection,
-                                        &session,
-                                        &udp_sessions,
-                                        &closed_rx,
-                                        assoc_id,
-                                    );
-                                }
-                                SQReq::KeepAlive | SQReq::ConnectTcp { .. } => {}
-                            }
+                            handle_inbound_uni_req(
+                                req,
+                                &connection,
+                                &session,
+                                &udp_sessions,
+                                &closed_rx,
+                                None,
+                            );
                         });
                     }
-                    Some(_) = uni_tasks.join_next() => {}
                 }
             }
             #[allow(unreachable_code)]
@@ -1400,6 +1431,54 @@ impl Replies {
     }
 }
 
+fn handle_inbound_uni_req(
+    req: SQReq,
+    connection: &quinn::Connection,
+    session: &Arc<InboundSession>,
+    udp_sessions: &Arc<Mutex<HashMap<u16, UdpSessionHandle>>>,
+    closed_rx: &watch::Receiver<bool>,
+    mut last: Option<&mut Option<CachedUdpSession>>,
+) {
+    match req {
+        SQReq::UdpDatagram {
+            assoc_id,
+            target,
+            payload,
+        } => {
+            if let Some(last_slot) = last.as_deref_mut()
+                && let Some(cached) = last_slot.as_ref()
+                && cached.assoc_id == assoc_id
+            {
+                if let Some(tx) = cached.tx.upgrade() {
+                    cached.activity.touch();
+                    let _ = tx.try_send(UdpPacket {
+                        target,
+                        data: Vec::from(payload),
+                    });
+                    return;
+                }
+                *last_slot = None;
+            }
+            let cached = dispatch_inbound_udp(
+                connection,
+                session,
+                udp_sessions,
+                closed_rx,
+                assoc_id,
+                target,
+                payload,
+            );
+            if let (Some(last_slot), Some(cached)) = (last, cached) {
+                *last_slot = Some(cached);
+            }
+        }
+        SQReq::AssocUdp { assoc_id } => {
+            ensure_inbound_udp_assoc(connection, session, udp_sessions, closed_rx, assoc_id);
+        }
+        SQReq::KeepAlive | SQReq::ConnectTcp { .. } => {}
+    }
+}
+
 fn ensure_inbound_udp_assoc(
     connection: &quinn::Connection,
     session: &Arc<InboundSession>,
@@ -1425,10 +1504,18 @@ fn ensure_inbound_udp_assoc(
     let sess = session.clone();
     let map_weak: Weak<Mutex<HashMap<u16, UdpSessionHandle>>> = Arc::downgrade(udp_sessions);
     let closed = closed_rx.clone();
+    let task_activity = activity.clone();
     tokio::spawn(async move {
-        let _ = run_inbound_udp_assoc(conn, sess, assoc_id, rx, activity, closed).await;
+        let _ =
+            run_inbound_udp_assoc(conn, sess, assoc_id, rx, task_activity.clone(), closed).await;
         if let Some(map_ref) = map_weak.upgrade() {
-            map_ref.lock().unwrap().remove(&assoc_id);
+            let mut map = map_ref.lock().unwrap();
+            if map
+                .get(&assoc_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.activity, &task_activity))
+            {
+                map.remove(&assoc_id);
+            }
         }
     });
     Some(handle)
@@ -1494,13 +1581,33 @@ async fn run_inbound_udp_assoc(
 
 type UdpReply = (Target, Bytes);
 
+/// Closes the QUIC connection unless disarmed: a failed or cancelled dial
+/// must not leave the connection (and its UDP socket) alive until idle timeout.
+struct CloseOnDrop(Option<quinn::Connection>);
+
+impl CloseOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(quic) = self.0.take() {
+            quic.close(0u32.into(), b"");
+        }
+    }
+}
+
 /// ShadowQUIC outbound client with connection pooling and network-change handling.
 #[derive(Clone)]
 pub struct ShadowQuicOutbound(Arc<OutboundShared>);
 
 struct OutboundShared {
     config: ShadowQuicOutboundConfig,
-    connection: tokio::sync::Mutex<Option<Arc<OutboundConnection>>>,
+    client_config: quinn::ClientConfig,
+    connection: RwLock<Option<Arc<OutboundConnection>>>,
+    dial_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
 }
 
@@ -1520,61 +1627,114 @@ impl ShadowQuicOutbound {
             !config.username.is_empty(),
             "ShadowQUIC outbound username must not be empty"
         );
-        // Validate transport/TLS config upfront.
-        build_client_config(&config)?;
+        // Build and cache the QUIC client config once instead of per dial.
+        let client_config = build_client_config(&config)?;
         Ok(Self(Arc::new(OutboundShared {
             config,
-            connection: tokio::sync::Mutex::default(),
+            client_config,
+            connection: RwLock::new(None),
+            dial_lock: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
         })))
     }
 
     /// Rebinds the underlying UDP socket on network changes, or evicts the connection.
     pub fn on_network_changed(&self) {
-        if let Ok(mut current) = self.0.connection.try_lock() {
-            if let Some(conn) = current.as_ref() {
-                if conn.quic.close_reason().is_none() && conn.endpoint.rebind().is_ok() {
-                    return;
-                }
-                conn.quic.close(0u32.into(), b"network changed");
+        let evicted = {
+            let mut current = self
+                .0
+                .connection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(conn) = current.as_ref()
+                && conn.quic.close_reason().is_none()
+                && conn.endpoint.rebind().is_ok()
+            {
+                return;
             }
-            *current = None;
-            self.0.generation.fetch_add(1, Relaxed);
-        } else {
-            self.0.generation.fetch_add(1, Relaxed);
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
+            current.take()
+        };
+        if let Some(conn) = evicted {
+            conn.quic.close(0u32.into(), b"network changed");
         }
     }
 
     /// Closes and evicts the pooled QUIC connection.
     pub fn reset_connections(&self) {
-        self.0.generation.fetch_add(1, Relaxed);
-        if let Ok(mut current) = self.0.connection.try_lock() {
-            if let Some(conn) = current.take() {
-                conn.quic.close(0u32.into(), b"reset");
-            }
+        let evicted = {
+            let mut current = self
+                .0
+                .connection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
+            current.take()
+        };
+        if let Some(conn) = evicted {
+            conn.quic.close(0u32.into(), b"reset");
         }
     }
 
     async fn connection(&self, router: &Router) -> Result<Arc<OutboundConnection>> {
-        let mut current = self.0.connection.lock().await;
-        let current_gen = self.0.generation.load(Relaxed);
-        if let Some(conn) = &*current
-            && conn.generation == current_gen
-            && conn.quic.close_reason().is_none()
+        // Fast path: non-blocking read lock for healthy pooled connections.
+        let current_gen = self.0.generation.load(Ordering::Acquire);
         {
-            return Ok(conn.clone());
+            let guard = self
+                .0
+                .connection
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(conn) = guard.as_ref()
+                && conn.generation == current_gen
+                && conn.quic.close_reason().is_none()
+            {
+                return Ok(Arc::clone(conn));
+            }
         }
-        if let Some(stale) = current.take() {
+
+        // Slow path: serialize reconnects so a burst of tunnels dials once.
+        let _dialing = self.0.dial_lock.lock().await;
+        let stale = {
+            let mut guard = self
+                .0
+                .connection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current_gen = self.0.generation.load(Ordering::Acquire);
+            if let Some(conn) = guard.as_ref()
+                && conn.generation == current_gen
+                && conn.quic.close_reason().is_none()
+            {
+                return Ok(Arc::clone(conn));
+            }
+            guard.take()
+        };
+        if let Some(stale) = stale {
             stale.quic.close(0u32.into(), b"stale");
         }
-        let dial_gen = self.0.generation.load(Relaxed);
+        let dial_gen = self.0.generation.load(Ordering::Acquire);
         let conn = timeout(
             CONNECT_TIMEOUT,
-            dial_outbound(&self.0.config, router, dial_gen),
+            dial_outbound(
+                &self.0.config,
+                self.0.client_config.clone(),
+                router,
+                dial_gen,
+            ),
         )
         .await
         .context("ShadowQUIC server did not answer")??;
-        *current = Some(conn.clone());
+        {
+            let mut guard = self
+                .0
+                .connection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.0.generation.load(Ordering::Acquire) == dial_gen {
+                *guard = Some(Arc::clone(&conn));
+            }
+        }
         Ok(conn)
     }
 
@@ -1601,14 +1761,16 @@ impl ShadowQuicOutbound {
     ) -> Result<(ShadowQuicUdpSession, mpsc::Receiver<UdpReply>)> {
         let conn = self.connection(router).await?;
         let assoc_id = conn.next_assoc.fetch_add(1, Relaxed);
-        let (tx, rx) = mpsc::channel(64);
-        conn.sessions.lock().unwrap().insert(assoc_id, tx);
 
-        // Announce UDP association on a unidirectional stream.
+        // Announce UDP association on a unidirectional stream before registering
+        // the session so errors or cancellations never leak an entry in `conn.sessions`.
         let assoc_frame = SQReq::AssocUdp { assoc_id }.encode()?;
         let mut uni = conn.quic.open_uni().await?;
         uni.write_all(&assoc_frame).await?;
         uni.finish()?;
+
+        let (tx, rx) = mpsc::channel(64);
+        conn.sessions.lock().unwrap().insert(assoc_id, tx);
 
         Ok((
             ShadowQuicUdpSession {
@@ -1620,8 +1782,40 @@ impl ShadowQuicOutbound {
     }
 }
 
+fn handle_outbound_uni_req(
+    req: SQReq,
+    sessions_ref: &Mutex<HashMap<u16, mpsc::Sender<UdpReply>>>,
+    mut last: Option<&mut Option<(u16, mpsc::WeakSender<UdpReply>)>>,
+) {
+    let SQReq::UdpDatagram {
+        assoc_id,
+        target,
+        payload,
+    } = req
+    else {
+        return;
+    };
+    if let Some(last_slot) = last.as_deref_mut()
+        && let Some((id, tx)) = last_slot.as_ref()
+        && *id == assoc_id
+    {
+        if let Some(tx) = tx.upgrade() {
+            let _ = tx.try_send((target, payload));
+            return;
+        }
+        *last_slot = None;
+    }
+    if let Some(tx) = sessions_ref.lock().unwrap().get(&assoc_id).cloned() {
+        if let Some(last_slot) = last {
+            *last_slot = Some((assoc_id, tx.downgrade()));
+        }
+        let _ = tx.try_send((target, payload));
+    }
+}
+
 async fn dial_outbound(
     config: &ShadowQuicOutboundConfig,
+    client_cfg: quinn::ClientConfig,
     router: &Router,
     generation: u64,
 ) -> Result<Arc<OutboundConnection>> {
@@ -1630,13 +1824,13 @@ async fn dial_outbound(
     let address = *addresses
         .first()
         .context("no address for ShadowQUIC server")?;
-    let client_cfg = build_client_config(config)?;
     let mask = UdpMask::default();
     let sni = config.sni();
 
     let (quic, endpoint) =
         quic::connect_with_endpoint(address, sni, client_cfg, &mask, config.mark, &config.device)
             .await?;
+    let mut guard = CloseOnDrop(Some(quic.clone()));
 
     // Send JLS-style session authentication frame on a unidirectional stream.
     let token = export_session_token(&quic, &config.username, &config.password, sni)?;
@@ -1648,6 +1842,7 @@ async fn dial_outbound(
     let mut auth_stream = quic.open_uni().await?;
     auth_stream.write_all(&auth_bytes).await?;
     auth_stream.finish()?;
+    guard.disarm();
 
     let sessions: Arc<Mutex<HashMap<u16, mpsc::Sender<UdpReply>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -1710,31 +1905,44 @@ async fn dial_outbound(
         let sessions_ref = sessions.clone();
         tokio::spawn(async move {
             let mut uni_tasks = JoinSet::new();
+            let mut last: Option<(u16, mpsc::WeakSender<UdpReply>)> = None;
             loop {
                 while uni_tasks.len() >= MAX_INFLIGHT_UNI {
                     let _ = uni_tasks.join_next().await;
                 }
-                tokio::select! {
-                    stream = rx_conn.accept_uni() => {
-                        let Ok(mut recv) = stream else {
-                            break;
-                        };
+                let mut recv = if uni_tasks.is_empty() {
+                    let Ok(stream) = rx_conn.accept_uni().await else {
+                        break;
+                    };
+                    stream
+                } else {
+                    tokio::select! {
+                        stream = rx_conn.accept_uni() => {
+                            let Ok(recv) = stream else {
+                                break;
+                            };
+                            recv
+                        }
+                        Some(_) = uni_tasks.join_next() => continue,
+                    }
+                };
+                match try_read_uni_req(&mut recv) {
+                    UniProbe::Ready(req) => {
+                        handle_outbound_uni_req(req, &sessions_ref, Some(&mut last));
+                    }
+                    UniProbe::Closed => {}
+                    UniProbe::NeedMore(prefix) => {
                         let sessions_ref = sessions_ref.clone();
                         uni_tasks.spawn(async move {
-                            let Ok(Ok(SQReq::UdpDatagram {
-                                assoc_id,
-                                target,
-                                payload,
-                            })) = timeout(Duration::from_secs(5), read_uni_req(&mut recv)).await
+                            let Ok(Ok(req)) =
+                                timeout(Duration::from_secs(5), read_uni_req(&mut recv, prefix))
+                                    .await
                             else {
                                 return;
                             };
-                            if let Some(tx) = sessions_ref.lock().unwrap().get(&assoc_id).cloned() {
-                                let _ = tx.try_send((target, payload));
-                            }
+                            handle_outbound_uni_req(req, &sessions_ref, None);
                         });
                     }
-                    Some(_) = uni_tasks.join_next() => {}
                 }
             }
         });

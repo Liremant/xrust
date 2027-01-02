@@ -3,12 +3,13 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{
-    AtomicBool, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -16,16 +17,20 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use uuid::Uuid;
 
+const UDP_SLAB_CAP: usize = 256 * 1024;
+
 thread_local! {
-    static UDP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static UDP_SLAB: std::cell::RefCell<BytesMut> = std::cell::RefCell::new(BytesMut::new());
 }
 
-type RouteEntry = (
-    Sender,
-    Meter,
-    Arc<AtomicBool>,
-    Option<tokio::task::AbortHandle>,
-);
+struct RouteEntry {
+    sender: Sender,
+    meter: Meter,
+    active: Arc<AtomicBool>,
+    abort: Option<tokio::task::AbortHandle>,
+    published: bool,
+    published_epoch: u64,
+}
 
 /// Policy-based rejection (e.g. `xudpProxyUDP443: "reject"`) that must not be
 /// counted as an outbound dial/transport failure by the balancer.
@@ -112,9 +117,11 @@ impl Sender {
                 Ok(payload.len())
             }
             Self::Smux(sender, target) => {
-                sender
-                    .write_all(&crate::smux::datagram(Some(target), payload)?)
-                    .await?;
+                crate::smux::datagram_into(Some(target), payload, scratch)?;
+                sender.write_all(scratch).await?;
+                if scratch.capacity() > 2 * MAX_DATAGRAM {
+                    *scratch = Vec::new();
+                }
                 Ok(payload.len())
             }
             Self::Mux(sender, target) => {
@@ -218,6 +225,14 @@ pub(crate) enum Replies {
     Tuic(Arc<crate::tuic::Replies>),
     /// Encoded into a ShadowQUIC session's QUIC datagrams/streams right away.
     ShadowQuic(Arc<crate::shadowquic::Replies>),
+    /// Straight into a WireGuard inbound actor's reply queue: no intermediate forwarding task.
+    WireGuard(
+        mpsc::Sender<crate::wireguard::InboundUdpReply>,
+        usize,
+        SocketAddr,
+    ),
+    /// Straight into a TUN inbound actor's reply queue: no intermediate forwarding task.
+    Tun(mpsc::Sender<crate::tun::TunUdpReply>, SocketAddr),
 }
 
 impl Replies {
@@ -235,6 +250,33 @@ impl Replies {
             Self::Hysteria(replies) => replies.send(packet).await,
             Self::Tuic(replies) => replies.send(packet).await,
             Self::ShadowQuic(replies) => replies.send(packet).await,
+            Self::WireGuard(sender, peer_idx, dst) => {
+                if let crate::routing::Host::Ip(reply_ip) = packet.target.host {
+                    sender
+                        .send(crate::wireguard::InboundUdpReply {
+                            peer_idx: *peer_idx,
+                            src: SocketAddr::new(reply_ip, packet.target.port),
+                            dst: *dst,
+                            data: packet.data,
+                        })
+                        .await
+                        .map_err(drop)?;
+                }
+                Ok(())
+            }
+            Self::Tun(sender, dst) => {
+                if let crate::routing::Host::Ip(reply_ip) = packet.target.host {
+                    sender
+                        .send(crate::tun::TunUdpReply {
+                            src: SocketAddr::new(reply_ip, packet.target.port),
+                            dst: *dst,
+                            data: packet.data,
+                        })
+                        .await
+                        .map_err(drop)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -294,6 +336,10 @@ const DIRECT_SLOTS: usize = 4;
 pub(crate) struct Direct {
     routes: std::sync::RwLock<[Option<DirectRoute>; DIRECT_SLOTS]>,
     count: AtomicUsize,
+    /// Monotonically incremented whenever a slot is removed so cached
+    /// `RouteEntry::published` flags detect transient withdrawals without
+    /// taking `routes.read()` on every burst-queued packet.
+    epoch: AtomicU64,
     /// Packets handed to the sub-stream's relay and not yet done with.
     queued: AtomicUsize,
     /// A route whose send failed here, for the relay to drop as it drops
@@ -348,6 +394,7 @@ impl Direct {
             .is_some_and(|r| r.target == *target)
         {
             self.count.fetch_sub(1, Release);
+            self.epoch.fetch_add(1, Release);
             slots[failed_idx].take().map(|r| r.target)
         } else {
             None
@@ -384,30 +431,25 @@ impl Direct {
         }
     }
 
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Acquire)
+    }
+
     /// Publishes the route of `target` if a slot is free and it is not already cached.
-    fn publish(&self, target: &Target, entry: &RouteEntry) {
-        let (Sender::Datagram(socket, dest), meter, active, _) = entry else {
+    fn publish(&self, target: &Target, entry: &mut RouteEntry) {
+        let Sender::Datagram(socket, dest) = &entry.sender else {
             return;
         };
         if self.count.load(Relaxed) >= DIRECT_SLOTS {
             return;
-        }
-        // Check under shared read lock first to avoid taking a write lock on
-        // every relayed packet for an already-published destination.
-        {
-            let slots = self.routes.read().unwrap();
-            if slots
-                .iter()
-                .any(|s| s.as_ref().is_some_and(|r| r.target == *target))
-            {
-                return;
-            }
         }
         let mut slots = self.routes.write().unwrap();
         if slots
             .iter()
             .any(|s| s.as_ref().is_some_and(|r| r.target == *target))
         {
+            entry.published = true;
+            entry.published_epoch = self.epoch.load(Acquire);
             return;
         }
         if let Some(empty) = slots.iter_mut().find(|s| s.is_none()) {
@@ -415,10 +457,12 @@ impl Direct {
                 target: target.clone(),
                 socket: socket.clone(),
                 dest: *dest,
-                meter: meter.clone(),
-                active: active.clone(),
+                meter: entry.meter.clone(),
+                active: entry.active.clone(),
             });
             self.count.fetch_add(1, Release);
+            entry.published = true;
+            entry.published_epoch = self.epoch.load(Acquire);
         }
     }
 
@@ -440,6 +484,7 @@ impl Direct {
         }
         if removed != 0 {
             self.count.fetch_sub(removed, Release);
+            self.epoch.fetch_add(1, Release);
         }
     }
 }
@@ -662,11 +707,11 @@ async fn relay_packets_inner(
             _ = receivers.join_next(), if !receivers.is_empty() => continue,
             _ = cleanup.tick(), if !sockets.is_empty() || !torrent_sockets.is_empty() => {
                 let sweep = |routes: &mut HashMap<Target, RouteEntry>| {
-                    routes.retain(|target, (_, _, active, abort)| {
-                        if active.swap(false, Relaxed) {
+                    routes.retain(|target, entry| {
+                        if entry.active.swap(false, Relaxed) {
                             true
                         } else {
-                            if let Some(abort) = abort {
+                            if let Some(abort) = &entry.abort {
                                 abort.abort();
                             }
                             if let Some(direct) = direct {
@@ -790,14 +835,14 @@ async fn relay_packets_inner(
             };
             routes.insert(target.clone(), route);
         }
-        let (socket, meter, active, _) = routes.get_mut(&target).expect("UDP route exists");
-        active.store(true, Relaxed);
+        let entry = routes.get_mut(&target).expect("UDP route exists");
+        entry.active.store(true, Relaxed);
         let mut failed = false;
         for data in frames {
-            match socket.send_buffered(&data, &mut scratch).await {
+            match entry.sender.send_buffered(&data, &mut scratch).await {
                 Ok(sent) => {
-                    meter.add(sent, true);
-                    meter.shape(sent, true).await;
+                    entry.meter.add(sent, true);
+                    entry.meter.shape(sent, true).await;
                 }
                 Err(_) => {
                     failed = true;
@@ -805,18 +850,21 @@ async fn relay_packets_inner(
                 }
             }
         }
-        if !failed && socket.flush_if_dirty().await.is_err() {
+        if !failed && entry.sender.flush_if_dirty().await.is_err() {
             failed = true;
         }
         if failed {
-            if let Some((_, _, _, Some(abort))) = routes.remove(&target) {
-                abort.abort();
+            if let Some(mut removed) = routes.remove(&target) {
+                removed.published = false;
+                if let Some(abort) = removed.abort {
+                    abort.abort();
+                }
             }
             if let Some(direct) = direct {
                 direct.forget(Some(&target));
             }
         } else if let Some(direct) = direct
-            && let Some(entry) = routes.get(&target)
+            && let Some(entry) = routes.get_mut(&target)
         {
             // Only now: the frames held back while the route opened must
             // not be overtaken.
@@ -839,8 +887,9 @@ fn withdraw_route(
 ) -> bool {
     let mut removed = false;
     for routes in [sockets, torrent_sockets] {
-        if let Some((_, _, _, abort)) = routes.remove(target) {
-            if let Some(abort) = abort {
+        if let Some(mut entry) = routes.remove(target) {
+            entry.published = false;
+            if let Some(abort) = entry.abort {
                 abort.abort();
             }
             removed = true;
@@ -860,13 +909,13 @@ async fn flush_dirty_streams(
     direct: Option<&Direct>,
 ) {
     let mut failed = Vec::new();
-    for (target, (sender, _, _, _)) in sockets.iter_mut() {
-        if sender.is_dirty_stream() && sender.flush_if_dirty().await.is_err() {
+    for (target, entry) in sockets.iter_mut() {
+        if entry.sender.is_dirty_stream() && entry.sender.flush_if_dirty().await.is_err() {
             failed.push(target.clone());
         }
     }
-    for (target, (sender, _, _, _)) in torrent_sockets.iter_mut() {
-        if sender.is_dirty_stream() && sender.flush_if_dirty().await.is_err() {
+    for (target, entry) in torrent_sockets.iter_mut() {
+        if entry.sender.is_dirty_stream() && entry.sender.flush_if_dirty().await.is_err() {
             failed.push(target.clone());
         }
     }
@@ -897,7 +946,9 @@ async fn send_routed(
             withdraw_route(&packet.target, sockets, torrent_sockets, direct);
             return Ok(false);
         }
-        if let Some(direct) = direct {
+        if let Some(direct) = direct
+            && (!entry.published || entry.published_epoch != direct.epoch())
+        {
             // A shortcut may have been withdrawn after a transient direct
             // failure while the relay route stayed healthy. A successful send
             // through that route makes it eligible again.
@@ -911,7 +962,9 @@ async fn send_routed(
             withdraw_route(&packet.target, sockets, torrent_sockets, direct);
             return Ok(false);
         }
-        if let Some(direct) = direct {
+        if let Some(direct) = direct
+            && (!entry.published || entry.published_epoch != direct.epoch())
+        {
             direct.publish(&packet.target, entry);
         }
         return Ok(dirty);
@@ -921,13 +974,12 @@ async fn send_routed(
 
 /// Sends one datagram on a route; returns `(succeeded, needs_stream_flush)`.
 async fn send_on(entry: &mut RouteEntry, data: &[u8], scratch: &mut Vec<u8>) -> (bool, bool) {
-    let (socket, meter, active, _) = entry;
-    active.store(true, Relaxed);
-    match socket.send_buffered(data, scratch).await {
+    entry.active.store(true, Relaxed);
+    match entry.sender.send_buffered(data, scratch).await {
         Ok(sent) => {
-            let dirty = socket.is_dirty_stream();
-            meter.add(sent, true);
-            meter.shape(sent, true).await;
+            let dirty = entry.sender.is_dirty_stream();
+            entry.meter.add(sent, true);
+            entry.meter.shape(sent, true).await;
             (true, dirty)
         }
         Err(_) => (false, false),
@@ -965,14 +1017,14 @@ async fn classify(
         None
     };
     if let Some(routes) = routes {
-        if let Some((socket, meter, active, _)) = routes.get_mut(&target) {
-            active.store(true, Relaxed);
+        if let Some(entry) = routes.get_mut(&target) {
+            entry.active.store(true, Relaxed);
             let mut failed = false;
-            match socket.send_buffered(&data, scratch).await {
+            match entry.sender.send_buffered(&data, scratch).await {
                 Ok(sent) => {
-                    meter.add(sent, true);
-                    meter.shape(sent, true).await;
-                    if socket.flush_if_dirty().await.is_err() {
+                    entry.meter.add(sent, true);
+                    entry.meter.shape(sent, true).await;
+                    if entry.sender.flush_if_dirty().await.is_err() {
                         failed = true;
                     }
                 }
@@ -981,8 +1033,10 @@ async fn classify(
                 }
             }
             if failed {
-                if let Some((_, _, _, Some(abort))) = routes.remove(&target) {
-                    abort.abort();
+                if let Some(removed) = routes.remove(&target) {
+                    if let Some(abort) = removed.abort {
+                        abort.abort();
+                    }
                 }
             }
         }
@@ -1328,7 +1382,14 @@ async fn open(
                     return Err(err);
                 }
             };
-            Ok((sender, meter, active, abort))
+            Ok(RouteEntry {
+                sender,
+                meter,
+                active,
+                abort,
+                published: false,
+                published_epoch: 0,
+            })
         }
         Backend::Go(router) => {
             let stream = router
@@ -1354,12 +1415,14 @@ async fn open(
                 replies,
                 None,
             ));
-            Ok((
-                Sender::Stream(Box::new(writer), None, false),
+            Ok(RouteEntry {
+                sender: Sender::Stream(Box::new(writer), None, false),
                 meter,
                 active,
-                Some(abort),
-            ))
+                abort: Some(abort),
+                published: false,
+                published_epoch: 0,
+            })
         }
     }
 }
@@ -1377,28 +1440,31 @@ fn transient_recv_error(err: &std::io::Error) -> bool {
     )
 }
 
-fn try_recv_scratch(socket: &UdpSocket) -> std::io::Result<Option<Vec<u8>>> {
-    UDP_SCRATCH.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < MAX_DATAGRAM {
-            buf.resize(MAX_DATAGRAM, 0);
-        }
-        match socket.try_recv(&mut buf) {
-            Ok(size) => Ok(Some(buf[..size].to_vec())),
+fn ensure_udp_slab(slab: &mut BytesMut) {
+    slab.clear();
+    if slab.capacity() < MAX_DATAGRAM {
+        slab.reserve(UDP_SLAB_CAP);
+    }
+}
+
+fn try_recv_scratch(socket: &UdpSocket) -> std::io::Result<Option<BytesMut>> {
+    UDP_SLAB.with(|cell| {
+        let mut slab = cell.borrow_mut();
+        ensure_udp_slab(&mut slab);
+        match socket.try_recv_buf(&mut *slab) {
+            Ok(_) => Ok(Some(slab.split())),
             Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
             Err(err) => Err(err),
         }
     })
 }
 
-fn try_recv_from_scratch(socket: &UdpSocket) -> std::io::Result<Option<(Vec<u8>, SocketAddr)>> {
-    UDP_SCRATCH.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < MAX_DATAGRAM {
-            buf.resize(MAX_DATAGRAM, 0);
-        }
-        match socket.try_recv_from(&mut buf) {
-            Ok((size, peer)) => Ok(Some((buf[..size].to_vec(), peer))),
+fn try_recv_from_scratch(socket: &UdpSocket) -> std::io::Result<Option<(Bytes, SocketAddr)>> {
+    UDP_SLAB.with(|cell| {
+        let mut slab = cell.borrow_mut();
+        ensure_udp_slab(&mut slab);
+        match socket.try_recv_buf_from(&mut *slab) {
+            Ok((_, peer)) => Ok(Some((slab.split().freeze(), peer))),
             Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
             Err(err) => Err(err),
         }
@@ -1407,9 +1473,9 @@ fn try_recv_from_scratch(socket: &UdpSocket) -> std::io::Result<Option<(Vec<u8>,
 
 const RECV_BURST: usize = 32;
 
-/// Validates and strips a SOCKS5 UDP header (`[0, 0, 0, atyp, addr, port]`),
-/// returning the remaining payload slice without heap allocation.
-fn strip_socks_udp_header(datagram: &[u8]) -> Option<&[u8]> {
+/// Validates a SOCKS5 UDP header (`[0, 0, 0, atyp, addr, port]`) and returns
+/// its byte length so the caller can advance a `BytesMut` slab zero-copy.
+fn socks_udp_header_len(datagram: &[u8]) -> Option<usize> {
     let rest = datagram.strip_prefix(&[0, 0, 0])?;
     let &atyp = rest.first()?;
     let offset = match atyp {
@@ -1423,19 +1489,22 @@ fn strip_socks_udp_header(datagram: &[u8]) -> Option<&[u8]> {
         }
         _ => return None,
     };
-    rest.get(offset..)
+    (offset <= rest.len()).then_some(3 + offset)
 }
 
-fn try_recv_socks_scratch(socket: &UdpSocket) -> std::io::Result<Option<Option<Vec<u8>>>> {
-    UDP_SCRATCH.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < MAX_DATAGRAM {
-            buf.resize(MAX_DATAGRAM, 0);
-        }
-        match socket.try_recv(&mut buf) {
-            Ok(size) => Ok(Some(
-                strip_socks_udp_header(&buf[..size]).map(|payload| payload.to_vec()),
-            )),
+fn try_recv_socks_scratch(socket: &UdpSocket) -> std::io::Result<Option<Option<Bytes>>> {
+    UDP_SLAB.with(|cell| {
+        let mut slab = cell.borrow_mut();
+        ensure_udp_slab(&mut slab);
+        match socket.try_recv_buf(&mut *slab) {
+            Ok(_) => {
+                let mut chunk = slab.split();
+                let Some(header_len) = socks_udp_header_len(&chunk) else {
+                    return Ok(Some(None));
+                };
+                chunk.advance(header_len);
+                Ok(Some(Some(chunk.freeze())))
+            }
             Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
             Err(err) => Err(err),
         }
@@ -1467,7 +1536,7 @@ async fn receive_udp(
             let (data, reply_target) = if full_cone && control.is_none() {
                 match try_recv_from_scratch(&socket) {
                     Ok(Some((bytes, peer))) => (
-                        bytes,
+                        bytes.to_vec(),
                         Target {
                             host: crate::routing::Host::Ip(peer.ip().to_canonical()),
                             port: peer.port(),
@@ -1479,7 +1548,7 @@ async fn receive_udp(
                 }
             } else if control.is_some() {
                 match try_recv_socks_scratch(&socket) {
-                    Ok(Some(Some(payload))) => (payload, target.clone()),
+                    Ok(Some(Some(payload))) => (payload.to_vec(), target.clone()),
                     Ok(Some(None)) => continue,
                     Ok(None) => break,
                     Err(err) if transient_recv_error(&err) => continue,
@@ -1487,7 +1556,7 @@ async fn receive_udp(
                 }
             } else {
                 match try_recv_scratch(&socket) {
-                    Ok(Some(bytes)) => (bytes, target.clone()),
+                    Ok(Some(bytes)) => (bytes.to_vec(), target.clone()),
                     Ok(None) => break,
                     Err(err) if transient_recv_error(&err) => continue,
                     Err(_) => return,
@@ -1511,7 +1580,7 @@ async fn receive_udp(
 }
 
 async fn receive_hysteria(
-    mut packets: mpsc::Receiver<Vec<u8>>,
+    mut packets: mpsc::Receiver<Bytes>,
     target: Target,
     meter: Meter,
     active: Arc<AtomicBool>,
@@ -1523,7 +1592,7 @@ async fn receive_hysteria(
         meter.shape(data.len(), false).await;
         let packet = Packet {
             target: target.clone(),
-            data,
+            data: data.to_vec(),
         };
         if replies.send(packet).await.is_err() {
             break;
@@ -1764,16 +1833,19 @@ mod sender_tests {
             "127.0.0.1".parse().unwrap(),
         );
         let pending_task = tokio::spawn(std::future::pending::<()>());
-        let entry: RouteEntry = (
-            Sender::Datagram(socket, receiver.local_addr().unwrap()),
+        let mut entry = RouteEntry {
+            sender: Sender::Datagram(socket, receiver.local_addr().unwrap()),
             meter,
-            Arc::new(AtomicBool::new(false)),
-            Some(pending_task.abort_handle()),
-        );
+            active: Arc::new(AtomicBool::new(false)),
+            abort: Some(pending_task.abort_handle()),
+            published: false,
+            published_epoch: 0,
+        };
         let mut sockets = HashMap::new();
         let mut torrent_sockets = HashMap::new();
         let direct = Direct::default();
-        direct.publish(&target, &entry);
+        direct.publish(&target, &mut entry);
+        assert!(entry.published);
         assert_eq!(direct.count.load(Relaxed), 1);
         torrent_sockets.insert(target.clone(), entry);
         // Simulate a transiently withdrawn shortcut while the BitTorrent route
@@ -1957,18 +2029,21 @@ mod sender_tests {
             let task = tokio::spawn(async {});
             ((), task.abort_handle())
         };
-        let entry: RouteEntry = (
-            Sender::Datagram(Arc::new(socket), sink.local_addr().unwrap()),
+        let mut entry = RouteEntry {
+            sender: Sender::Datagram(Arc::new(socket), sink.local_addr().unwrap()),
             meter,
-            Arc::new(AtomicBool::new(false)),
-            Some(abort),
-        );
+            active: Arc::new(AtomicBool::new(false)),
+            abort: Some(abort),
+            published: false,
+            published_epoch: 0,
+        };
         let direct = Direct::default();
         // Nothing published yet.
         assert!(!direct.try_send(&target, b"a"));
-        direct.publish(&target, &entry);
+        direct.publish(&target, &mut entry);
+        assert!(entry.published);
         assert!(direct.try_send(&target, b"b"));
-        assert!(entry.2.load(Relaxed), "the route counts as active");
+        assert!(entry.active.load(Relaxed), "the route counts as active");
         // Another destination goes through the relay.
         assert!(!direct.try_send(&other, b"c"));
         // A packet queued for the relay holds the shortcut back until done.

@@ -334,7 +334,7 @@ impl Tai64nGenerator {
     }
 }
 
-/// Sliding anti-replay window of 8128 bits (matches wireguard-go `replay.WindowSize`).
+/// Sliding anti-replay window of 8128 bits (RFC 6479 / wireguard-go ring-buffer bitmap).
 #[derive(Clone)]
 pub struct AntiReplay {
     last: u64,
@@ -351,16 +351,14 @@ impl Default for AntiReplay {
 }
 
 impl AntiReplay {
-    const WORDS: usize = 127;
-    pub const WINDOW_BITS: u64 = Self::WORDS as u64 * 64; // 8128 bits
+    const WORDS: usize = 128;
+    const MASK: usize = Self::WORDS - 1;
+    pub const WINDOW_BITS: u64 = (Self::WORDS as u64 - 1) * 64; // 8128 bits
 
     /// Read-only pre-check (no state change): would `check_and_update(counter)` accept it?
     pub fn would_accept(&self, counter: u64) -> bool {
         if counter >= REJECT_AFTER_MESSAGES {
             return false;
-        }
-        if counter == 0 && self.last == 0 && self.bitmap[0] == 0 {
-            return true;
         }
         if counter > self.last {
             return true;
@@ -369,51 +367,35 @@ impl AntiReplay {
         if diff >= Self::WINDOW_BITS {
             return false;
         }
-        self.bitmap[(diff / 64) as usize] & (1u64 << (diff % 64)) == 0
+        let word = ((counter >> 6) as usize) & Self::MASK;
+        self.bitmap[word] & (1u64 << (counter & 63)) == 0
     }
 
     pub fn check_and_update(&mut self, counter: u64) -> bool {
         if counter >= REJECT_AFTER_MESSAGES {
             return false;
         }
-        if counter == 0 && self.last == 0 && self.bitmap[0] == 0 {
-            self.bitmap[0] = 1;
-            return true;
-        }
         if counter > self.last {
-            let shift = counter - self.last;
-            if shift >= Self::WINDOW_BITS {
+            let index = counter >> 6;
+            let index_cur = self.last >> 6;
+            let diff_words = index - index_cur;
+            if diff_words >= Self::WORDS as u64 {
                 self.bitmap = [0; Self::WORDS];
             } else {
-                let word_shift = (shift / 64) as usize;
-                let bit_shift = (shift % 64) as u32;
-                if word_shift > 0 {
-                    for i in (word_shift..Self::WORDS).rev() {
-                        self.bitmap[i] = self.bitmap[i - word_shift];
-                    }
-                    for i in 0..word_shift {
-                        self.bitmap[i] = 0;
-                    }
-                }
-                if bit_shift > 0 {
-                    for i in (1..Self::WORDS).rev() {
-                        self.bitmap[i] = (self.bitmap[i] << bit_shift)
-                            | (self.bitmap[i - 1] >> (64 - bit_shift));
-                    }
-                    self.bitmap[0] <<= bit_shift;
+                for i in 1..=diff_words {
+                    self.bitmap[((index_cur + i) as usize) & Self::MASK] = 0;
                 }
             }
+            self.bitmap[(index as usize) & Self::MASK] |= 1u64 << (counter & 63);
             self.last = counter;
-            self.bitmap[0] |= 1;
             true
         } else {
             let diff = self.last - counter;
             if diff >= Self::WINDOW_BITS {
                 return false;
             }
-            let word = (diff / 64) as usize;
-            let bit = (diff % 64) as u32;
-            let mask = 1u64 << bit;
+            let word = ((counter >> 6) as usize) & Self::MASK;
+            let mask = 1u64 << (counter & 63);
             if self.bitmap[word] & mask != 0 {
                 return false;
             }
@@ -1164,4 +1146,141 @@ pub fn parse_handshake_initiation(
         hash: h,
         encrypted_timestamp,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anti_replay_ring_zero_and_out_of_order_zero() {
+        let mut ar = AntiReplay::default();
+        assert!(ar.would_accept(0));
+        assert!(ar.check_and_update(0));
+        assert!(!ar.would_accept(0));
+        assert!(!ar.check_and_update(0));
+
+        // Counter 0 arriving out-of-order after a higher counter must still be accepted once.
+        let mut ar2 = AntiReplay::default();
+        assert!(ar2.check_and_update(5));
+        assert!(ar2.would_accept(0));
+        assert!(ar2.check_and_update(0));
+        assert!(!ar2.would_accept(0));
+        assert!(!ar2.check_and_update(0));
+    }
+
+    #[test]
+    fn anti_replay_ring_sequential_wraps_and_exact_window_boundaries() {
+        let mut ar = AntiReplay::default();
+        // Advance through multiple full 8192-counter ring cycles (odd counters only).
+        for c in (1..=25_000).step_by(2) {
+            assert!(ar.would_accept(c), "fresh odd counter {c}");
+            assert!(ar.check_and_update(c), "accept odd counter {c}");
+            assert!(!ar.would_accept(c), "duplicate odd counter {c}");
+            assert!(!ar.check_and_update(c), "reject dup odd counter {c}");
+        }
+        let last = 24_999u64;
+        // Exact window boundary: last - 8127 is in window; last - 8128 is outside.
+        let oldest_in = last - (AntiReplay::WINDOW_BITS - 1);
+        let newest_out = last - AntiReplay::WINDOW_BITS;
+        assert_eq!(
+            oldest_in % 2,
+            0,
+            "oldest_in should be an unseen even counter"
+        );
+        assert!(ar.would_accept(oldest_in));
+        assert!(!ar.would_accept(newest_out));
+        assert!(ar.check_and_update(oldest_in));
+        assert!(!ar.would_accept(oldest_in));
+        assert!(!ar.check_and_update(newest_out));
+        // Previously accepted odd counter inside window must still be rejected.
+        assert!(!ar.would_accept(oldest_in + 1));
+        assert!(!ar.check_and_update(oldest_in + 1));
+    }
+
+    #[test]
+    fn anti_replay_ring_word_alignment_no_aliasing() {
+        // Test every critical alignment around the 8128-bit / 128-word ring boundary.
+        for last in [8127u64, 8128, 8129, 8191, 8192, 8193, 8255, 8256, 16_384] {
+            let mut ar = AntiReplay::default();
+            assert!(ar.check_and_update(last));
+            let edge = last - (AntiReplay::WINDOW_BITS - 1);
+            assert!(
+                ar.would_accept(edge),
+                "last={last} must accept edge={edge} without aliasing"
+            );
+            assert!(ar.check_and_update(edge));
+            assert!(!ar.would_accept(edge));
+            assert!(!ar.would_accept(last));
+            if let Some(too_old) = last.checked_sub(AntiReplay::WINDOW_BITS) {
+                assert!(
+                    !ar.would_accept(too_old),
+                    "last={last} must reject too_old={too_old}"
+                );
+                assert!(!ar.check_and_update(too_old));
+            }
+        }
+    }
+
+    #[test]
+    fn anti_replay_ring_jumps_within_and_beyond_window() {
+        // Jump within window preserves prior seen bits and clears skipped ring words.
+        for jump in [63u64, 64, 65, 127 * 64 - 1, 127 * 64, 128 * 64, 1_000_000] {
+            let mut ar = AntiReplay::default();
+            // Seed early counters and stale ring slots before jumping.
+            assert!(ar.check_and_update(10));
+            assert!(ar.check_and_update(63));
+            let target = 63 + jump;
+            assert!(ar.check_and_update(target));
+            assert!(!ar.check_and_update(target));
+            if jump < AntiReplay::WINDOW_BITS {
+                // Counter 63 is still within window and was already seen -> must stay rejected.
+                assert!(
+                    !ar.would_accept(63),
+                    "jump={jump}: seen counter 63 must remain rejected"
+                );
+                // Counter 62 was never seen; if still in window it must be accepted.
+                if target - 62 < AntiReplay::WINDOW_BITS {
+                    assert!(
+                        ar.check_and_update(62),
+                        "jump={jump}: unseen counter 62 must be accepted"
+                    );
+                }
+            } else {
+                assert!(!ar.would_accept(63));
+                assert!(!ar.would_accept(10));
+                // Fresh counter just inside the new window must NOT inherit stale bits from 10/63.
+                let fresh = target - 63;
+                assert!(ar.check_and_update(fresh));
+            }
+        }
+    }
+
+    #[test]
+    fn anti_replay_ring_stale_bit_cleared_on_ring_wrap() {
+        let mut ar = AntiReplay::default();
+        // Set bit 5 in word 0 (counter 5).
+        assert!(ar.check_and_update(5));
+        // Advance word-by-word past a full 128-word wrap so word 0 is reused for counter 8192+5.
+        assert!(ar.check_and_update(8192 + 10));
+        // Counter 8192 + 5 maps to word 0, bit 5: stale bit from counter 5 must have been cleared.
+        assert!(ar.would_accept(8192 + 5));
+        assert!(ar.check_and_update(8192 + 5));
+        assert!(!ar.check_and_update(8192 + 5));
+    }
+
+    #[test]
+    fn anti_replay_ring_reject_after_messages_limit() {
+        let mut ar = AntiReplay::default();
+        let max_valid = REJECT_AFTER_MESSAGES - 1;
+        assert!(ar.would_accept(max_valid));
+        assert!(ar.check_and_update(max_valid));
+        assert!(!ar.would_accept(max_valid));
+        assert!(ar.check_and_update(max_valid - (AntiReplay::WINDOW_BITS - 1)));
+        assert!(!ar.would_accept(max_valid - AntiReplay::WINDOW_BITS));
+        assert!(!ar.would_accept(REJECT_AFTER_MESSAGES));
+        assert!(!ar.check_and_update(REJECT_AFTER_MESSAGES));
+        assert!(!ar.would_accept(u64::MAX));
+        assert!(!ar.check_and_update(u64::MAX));
+    }
 }

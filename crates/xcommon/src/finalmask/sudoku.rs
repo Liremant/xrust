@@ -790,18 +790,6 @@ fn encode_pure_into(
     }
 }
 
-fn encode_pure(
-    rng: &mut FastRng,
-    tables: &[SudokuTable],
-    table_index: &mut usize,
-    padding_chance: u32,
-    input: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_pure_into(rng, tables, table_index, padding_chance, input, &mut out);
-    out
-}
-
 fn decode_pure(
     tables: &[SudokuTable],
     table_index: &mut usize,
@@ -811,6 +799,7 @@ fn decode_pure(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     ensure!(!tables.is_empty(), "sudoku table set missing");
+    out.reserve((input.len() + *hint_len) / 4);
     for &b in input {
         let t = pick_table(tables, *table_index);
         if !t.layout.is_hint(b) {
@@ -856,17 +845,18 @@ fn maybe_pad_packed(
     }
 }
 
-fn encode_packed(
+fn encode_packed_into(
     rng: &mut FastRng,
     tables: &[SudokuTable],
     group_index: &mut usize,
     padding_chance: u32,
     input: &[u8],
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     if input.is_empty() || tables.is_empty() {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::with_capacity(input.len() * 2 + 8);
+    out.reserve(input.len() * 2 + 8);
     let mut bit_buf = 0u64;
     let mut bit_count = 0u8;
 
@@ -877,7 +867,7 @@ fn encode_packed(
             bit_count -= 6;
             let layout = &pick_table(tables, *group_index).layout;
             let group = ((bit_buf >> bit_count) & 0x3f) as u8;
-            maybe_pad_packed(rng, &mut out, layout, padding_chance);
+            maybe_pad_packed(rng, out, layout, padding_chance);
             out.push(layout.encode_group(group));
             *group_index = group_index.wrapping_add(1);
             if bit_count > 0 {
@@ -891,7 +881,7 @@ fn encode_packed(
     if bit_count > 0 {
         let layout = &pick_table(tables, *group_index).layout;
         let group = ((bit_buf << (6 - bit_count)) & 0x3f) as u8;
-        maybe_pad_packed(rng, &mut out, layout, padding_chance);
+        maybe_pad_packed(rng, out, layout, padding_chance);
         out.push(layout.encode_group(group));
         *group_index = group_index.wrapping_add(1);
         let next_layout = &pick_table(tables, *group_index).layout;
@@ -899,8 +889,7 @@ fn encode_packed(
     }
 
     let final_layout = &pick_table(tables, *group_index).layout;
-    maybe_pad_packed(rng, &mut out, final_layout, padding_chance);
-    out
+    maybe_pad_packed(rng, out, final_layout, padding_chance);
 }
 
 fn decode_packed(
@@ -912,6 +901,7 @@ fn decode_packed(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     ensure!(!tables.is_empty(), "sudoku layout set missing");
+    out.reserve((input.len().saturating_mul(6) + usize::from(*bit_count)) / 8);
     for &b in input {
         let layout = &pick_table(tables, *group_index).layout;
         if !layout.is_hint(b) {
@@ -959,22 +949,32 @@ pub struct SudokuTcpState {
 
 impl SudokuTcpState {
     pub fn encode_write(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_write_into(plaintext, &mut out);
+        out
+    }
+
+    /// Encodes `plaintext` and appends the wire bytes to `out`, allowing callers
+    /// to reuse a scratch buffer across writes.
+    pub fn encode_write_into(&mut self, plaintext: &[u8], out: &mut Vec<u8>) {
         if self.is_server {
-            encode_packed(
+            encode_packed_into(
                 &mut self.rng,
                 &self.tables,
                 &mut self.enc_index,
                 self.padding_chance,
                 plaintext,
-            )
+                out,
+            );
         } else {
-            encode_pure(
+            encode_pure_into(
                 &mut self.rng,
                 &self.tables,
                 &mut self.enc_index,
                 self.padding_chance,
                 plaintext,
-            )
+                out,
+            );
         }
     }
 

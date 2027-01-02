@@ -537,33 +537,27 @@ impl<S> SessionTable<S> {
         now: Instant,
         is_live: impl Fn(&S) -> bool,
     ) -> Option<&mut S> {
-        let live = match self.entries.get(&peer) {
-            Some(entry) => is_live(&entry.session),
-            None => return None,
-        };
-        if !live {
-            self.entries.remove(&peer);
-            return None;
-        }
-        let mut need_compact = false;
-        if let Some(entry) = self.entries.get_mut(&peer) {
-            entry.last_active = now;
-            if now.duration_since(entry.lru_pushed_at) >= LRU_TOUCH_INTERVAL {
-                entry.lru_pushed_at = now;
-                if self.lru.back().is_none_or(|(p, _)| *p != peer) {
-                    self.next_gen = self.next_gen.wrapping_add(1);
-                    entry.generation = self.next_gen;
-                    self.lru.push_back((peer, entry.generation));
-                    if self.lru.len() > self.max_sessions.saturating_mul(4).max(64) {
-                        need_compact = true;
-                    }
-                }
-            }
-        }
-        if need_compact {
+        if self.lru.len() > self.max_sessions.saturating_mul(4).max(64) {
             self.compact_lru();
         }
-        self.entries.get_mut(&peer).map(|entry| &mut entry.session)
+        let std::collections::hash_map::Entry::Occupied(occupied) = self.entries.entry(peer) else {
+            return None;
+        };
+        if !is_live(&occupied.get().session) {
+            occupied.remove();
+            return None;
+        }
+        let entry = occupied.into_mut();
+        entry.last_active = now;
+        if now.duration_since(entry.lru_pushed_at) >= LRU_TOUCH_INTERVAL {
+            entry.lru_pushed_at = now;
+            if self.lru.back().is_none_or(|(p, _)| *p != peer) {
+                self.next_gen = self.next_gen.wrapping_add(1);
+                entry.generation = self.next_gen;
+                self.lru.push_back((peer, entry.generation));
+            }
+        }
+        Some(&mut entry.session)
     }
 
     fn insert(&mut self, peer: SocketAddr, session: S, now: Instant, is_live: impl Fn(&S) -> bool) {

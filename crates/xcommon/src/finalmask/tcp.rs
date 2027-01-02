@@ -372,16 +372,24 @@ impl TcpMasks {
     }
 }
 
-fn encode_codec(codec: &mut Codec, data: &[u8]) -> Result<Vec<u8>> {
-    Ok(match codec {
-        Codec::Sudoku(s) => s.encode_write(data),
+fn encode_codec_into(codec: &mut Codec, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    match codec {
+        Codec::Sudoku(s) => s.encode_write_into(data, out),
         Codec::Realm(r) => {
-            let mut out = r.take_outgoing_punch()?.unwrap_or_default();
+            if let Some(punch) = r.take_outgoing_punch()? {
+                out.extend_from_slice(&punch);
+            }
             out.extend_from_slice(data);
-            out
         }
-        Codec::Xmc(x) => x.encode_write(data),
-    })
+        Codec::Xmc(x) => out.extend_from_slice(&x.encode_write(data)),
+    }
+    Ok(())
+}
+
+fn encode_codec(codec: &mut Codec, data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_codec_into(codec, data, &mut out)?;
+    Ok(out)
 }
 
 fn decode_codec(codec: &mut Codec, wire: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -616,19 +624,53 @@ impl TcpSession {
     /// while a `header-custom` handshake is pending or after it failed: hold
     /// the payload until [`Self::handshake_pending`] is false.
     pub fn encode(&mut self, buf: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode_into(buf, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes one payload write through the codecs, in mask order, appending
+    /// the encoded bytes to `out` so callers can reuse a buffer across writes.
+    /// `Err` while a `header-custom` handshake is pending or after it failed.
+    pub fn encode_into(&mut self, buf: &[u8], out: &mut Vec<u8>) -> Result<()> {
         ensure!(!self.failed, "{AUTH_FAILED}");
         ensure!(
             !self.handshake_pending(),
             "header-custom handshake is not finished"
         );
-        let mut data: Option<Vec<u8>> = None;
-        for layer in &mut self.layers {
-            if let Layer::Codec(codec) = layer {
-                let input = data.as_deref().unwrap_or(buf);
-                data = Some(encode_codec(codec, input)?);
+        let mut codec_count = 0usize;
+        let mut single_idx = 0usize;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if matches!(layer, Layer::Codec(_)) {
+                codec_count += 1;
+                single_idx = i;
             }
         }
-        Ok(data.unwrap_or_else(|| buf.to_vec()))
+        if codec_count == 0 {
+            out.extend_from_slice(buf);
+            return Ok(());
+        }
+        if codec_count == 1 {
+            if let Layer::Codec(codec) = &mut self.layers[single_idx] {
+                return encode_codec_into(codec, buf, out);
+            }
+        }
+        let mut cur: Option<Vec<u8>> = None;
+        let mut seen = 0usize;
+        for layer in &mut self.layers {
+            if let Layer::Codec(codec) = layer {
+                seen += 1;
+                let input = cur.as_deref().unwrap_or(buf);
+                if seen == codec_count {
+                    encode_codec_into(codec, input, out)?;
+                } else {
+                    let mut next = Vec::with_capacity(input.len());
+                    encode_codec_into(codec, input, &mut next)?;
+                    cur = Some(next);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Decodes bytes read from the peer, appending payload to `out`. While a
@@ -1465,5 +1507,30 @@ mod tests {
         s.decode(b"hi", &mut out).unwrap();
         s.decode(&vec![7; 100_000], &mut out).unwrap();
         assert_eq!(out.len(), 100_000);
+    }
+
+    #[test]
+    fn encode_into_reuses_buffer_and_round_trips() {
+        let realm = serde_json::json!({"type": "realm", "settings": {
+            "url": "realm://tok@relay.example.com/room", "stunServers": ["stun.example.com:3478"]}});
+        for list in [
+            serde_json::json!([sudoku_json()]),
+            serde_json::json!([sudoku_json(), realm]),
+        ] {
+            let m = masks(list);
+            let (mut client, mut server) = (m.session(false), m.session(true));
+            let mut buf = Vec::with_capacity(2048);
+            let cap_before = buf.capacity();
+            let mut decoded = Vec::new();
+            for round in 0..4u8 {
+                let payload = vec![round + 1; 64];
+                buf.clear();
+                client.encode_into(&payload, &mut buf).unwrap();
+                assert_eq!(buf.capacity(), cap_before);
+                decoded.clear();
+                server.decode(&buf, &mut decoded).unwrap();
+                assert_eq!(decoded, payload);
+            }
+        }
     }
 }

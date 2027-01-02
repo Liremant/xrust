@@ -32,7 +32,7 @@ use crate::backend::Backend;
 use crate::routing::Target;
 use crate::{half_close, mux, udp};
 use engine::{Session, Stream};
-pub(crate) use wire::{carrier_target, datagram, packet, sentinel};
+pub(crate) use wire::{carrier_target, datagram, datagram_into, packet, sentinel};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -379,15 +379,15 @@ where
         result
     };
     let download = async {
+        let mut buf = Vec::new();
         while let Some(packet) = down.recv().await {
             activity.touch();
-            write
-                .write_all(&wire::datagram(
-                    fixed.is_none().then_some(&packet.target),
-                    &packet.data,
-                )?)
-                .await
-                .context("SMUX UDP reply")?;
+            wire::datagram_into(
+                fixed.is_none().then_some(&packet.target),
+                &packet.data,
+                &mut buf,
+            )?;
+            write.write_all(&buf).await.context("SMUX UDP reply")?;
         }
         Ok(())
     };

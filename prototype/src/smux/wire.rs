@@ -381,8 +381,8 @@ pub(super) fn encode(cmd: u8, id: u32, payload: &[u8]) -> Vec<u8> {
     buf
 }
 
-const READ_BUF_CAP: usize = 32 * 1024;
-const READ_MIN_SPARE: usize = 16 * 1024;
+const READ_BUF_CAP: usize = 128 * 1024;
+const READ_MIN_SPARE: usize = 16 * 1024 + 8;
 
 pub(super) struct Frames<R> {
     input: R,
@@ -539,12 +539,20 @@ pub(crate) async fn packet(
     Ok(Packet { target, data })
 }
 
-pub(crate) fn datagram(target: Option<&Target>, data: &[u8]) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(data.len() + 24);
+pub(crate) fn datagram_into(target: Option<&Target>, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let len = u16::try_from(data.len())?;
+    out.clear();
+    out.reserve(data.len() + 24);
     if let Some(target) = target {
-        put_socks_target(&mut buf, target)?;
+        put_socks_target(out, target)?;
     }
-    buf.extend(u16::try_from(data.len())?.to_be_bytes());
-    buf.extend(data);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+pub(crate) fn datagram(target: Option<&Target>, data: &[u8]) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    datagram_into(target, data, &mut buf)?;
     Ok(buf)
 }

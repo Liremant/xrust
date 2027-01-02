@@ -597,7 +597,7 @@ impl ResolvesServerCert for Certificates {
 static PROVIDER: LazyLock<Arc<tls::crypto::CryptoProvider>> =
     LazyLock::new(|| Arc::new(tls::crypto::aws_lc_rs::default_provider()));
 
-fn provider() -> Arc<tls::crypto::CryptoProvider> {
+pub(crate) fn provider() -> Arc<tls::crypto::CryptoProvider> {
     Arc::clone(&PROVIDER)
 }
 
@@ -731,11 +731,8 @@ pub fn socket_with_v6only(mut address: SocketAddr, v6only: bool) -> Result<std::
     // The kernel caps these at net.core.{r,w}mem_max.
     let _ = socket.set_recv_buffer_size(8 << 20);
     let _ = socket.set_send_buffer_size(8 << 20);
-    // Probe and enable Linux UDP GSO when supported (quinn-udp manages GRO).
-    let _ = crate::udp_offload::configure_udp_socket(
-        &socket,
-        &crate::udp_offload::UdpOffloadConfig::gso_only(),
-    );
+    // quinn-udp manages per-message UDP GSO/GRO using the path MTU; do not pin
+    // socket-level UDP_SEGMENT here (which breaks PMTU discovery > 1200 B).
     socket.bind(&address.into())?;
     Ok(socket.into())
 }

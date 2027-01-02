@@ -9,10 +9,12 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, SimplexStream, WriteHalf};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
+use tokio_util::sync::{CancellationToken, PollSender};
 use uuid::Uuid;
 
 use crate::backend::{Backend, Flow, Tunnel};
@@ -159,6 +161,8 @@ fn put_response(
 pub(crate) enum Reply {
     /// An encoded frame.
     Frame(Vec<u8>),
+    /// A pre-framed zero-copy chunk (sliced from a `BytesMut` slab).
+    Bytes(Bytes),
     /// A UDP reply of sub-stream `id`, encoded by the writer straight into its batch.
     Udp(u16, Packet),
 }
@@ -167,6 +171,7 @@ impl Reply {
     fn encoded(&self) -> Option<&[u8]> {
         match self {
             Self::Frame(frame) => Some(frame),
+            Self::Bytes(frame) => Some(frame.as_ref()),
             Self::Udp(..) => None,
         }
     }
@@ -174,6 +179,7 @@ impl Reply {
     fn append(self, out: &mut Vec<u8>) {
         match self {
             Self::Frame(frame) => out.extend_from_slice(&frame),
+            Self::Bytes(frame) => out.extend_from_slice(&frame),
             Self::Udp(id, packet) => {
                 put_response(out, id, Some(&packet.target), Some(&packet.data), false)
             }
@@ -337,16 +343,24 @@ async fn tcp(
         Ok::<_, anyhow::Error>(())
     };
     let download = async {
-        let mut data = [0; 8192];
+        const SLAB_CAP: usize = 64 * 1024;
+        const CHUNK_MAX: usize = 16 * 1024;
+        const HEADER_LEN: usize = 8;
+        let id_bytes = id.to_be_bytes();
+        let mut slab = BytesMut::with_capacity(SLAB_CAP);
         loop {
-            let size = read.read(&mut data).await?;
+            if slab.capacity() < HEADER_LEN + CHUNK_MAX {
+                slab.reserve(SLAB_CAP);
+            }
+            slab.put_slice(&[0, 4, id_bytes[0], id_bytes[1], KEEP, DATA, 0, 0]);
+            let size = read.read_buf(&mut (&mut slab).limit(CHUNK_MAX)).await?;
             if size == 0 {
                 return Ok(());
             }
             progress.add(size);
-            replies
-                .send(Reply::Frame(response(id, None, Some(&data[..size]), false)))
-                .await?;
+            slab[6..8].copy_from_slice(&(size as u16).to_be_bytes());
+            let frame = slab.split_to(HEADER_LEN + size).freeze();
+            replies.send(Reply::Bytes(frame)).await?;
         }
     };
     let relay = crate::half_close::join(upload, download, progress.clone());
@@ -835,24 +849,19 @@ enum CachedSession {
     Udp(Weak<UdpSessionEntry>),
 }
 
-type ReserveFuture<T> = Pin<
-    Box<
-        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<T>, mpsc::error::SendError<()>>>
-            + Send,
-    >,
->;
-
 /// Self-contained async permit reservation helper for `AsyncWrite` over
-/// `tokio::sync::mpsc::Sender`. Uses lock-free `try_reserve` on the fast path
-/// and parks on a single `reserve_owned` future under backpressure (0% CPU spin).
+/// `tokio::sync::mpsc::Sender`, backed by `tokio_util::sync::PollSender` so
+/// backpressure reuses internal permit state without boxing `reserve_owned` on
+/// every stall.
 struct ReserveSender<T: Send + 'static> {
-    tx: mpsc::Sender<T>,
-    pending: Option<ReserveFuture<T>>,
+    inner: PollSender<T>,
 }
 
 impl<T: Send + 'static> ReserveSender<T> {
     fn new(tx: mpsc::Sender<T>) -> Self {
-        Self { tx, pending: None }
+        Self {
+            inner: PollSender::new(tx),
+        }
     }
 
     fn poll_send(
@@ -860,43 +869,27 @@ impl<T: Send + 'static> ReserveSender<T> {
         cx: &mut TaskContext<'_>,
         encode: impl FnOnce() -> T,
     ) -> Poll<std::result::Result<(), ()>> {
-        if self.pending.is_none() {
-            match self.tx.try_reserve() {
-                Ok(permit) => {
-                    permit.send(encode());
-                    return Poll::Ready(Ok(()));
-                }
-                Err(mpsc::error::TrySendError::Closed(())) => return Poll::Ready(Err(())),
-                Err(mpsc::error::TrySendError::Full(())) => {
-                    self.pending = Some(Box::pin(self.tx.clone().reserve_owned()));
-                }
-            }
-        }
-        let fut = self.pending.as_mut().expect("pending reserve future");
-        match fut.as_mut().poll(cx) {
+        match self.inner.poll_reserve(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(permit)) => {
-                self.pending = None;
-                let _ = permit.send(encode());
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(_)) => {
-                self.pending = None;
-                Poll::Ready(Err(()))
-            }
+            Poll::Ready(Ok(())) => match self.inner.send_item(encode()) {
+                Ok(()) => Poll::Ready(Ok(())),
+                Err(_) => Poll::Ready(Err(())),
+            },
+            Poll::Ready(Err(_)) => Poll::Ready(Err(())),
         }
     }
 
     fn cancel_pending(&mut self) {
-        self.pending = None;
+        self.inner.abort_send();
     }
 
     fn try_send_best_effort(&mut self, value: T) {
         self.cancel_pending();
-        if let Err(mpsc::error::TrySendError::Full(value)) = self.tx.try_send(value)
+        if let Some(tx) = self.inner.get_ref()
+            && let Err(mpsc::error::TrySendError::Full(value)) = tx.try_send(value)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let tx = self.tx.clone();
+            let tx = tx.clone();
             handle.spawn(async move {
                 let _ = tx.send(value).await;
             });
@@ -1080,6 +1073,7 @@ struct MuxWorker {
     active: Arc<AtomicUsize>,
     total: AtomicUsize,
     closed: Arc<AtomicBool>,
+    cancel: CancellationToken,
     max_concurrency: usize,
     max_connections: usize,
 }
@@ -1091,6 +1085,7 @@ impl MuxWorker {
         let sessions = Arc::new(StdMutex::new(HashMap::<u16, ClientSession>::new()));
         let active = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
 
         let worker = Arc::new(Self {
             tx,
@@ -1099,6 +1094,7 @@ impl MuxWorker {
             active: active.clone(),
             total: AtomicUsize::new(0),
             closed: closed.clone(),
+            cancel: cancel.clone(),
             max_concurrency,
             max_connections,
         });
@@ -1108,13 +1104,18 @@ impl MuxWorker {
             let sessions = sessions.clone();
             let active = active.clone();
             let closed = closed.clone();
+            let cancel = cancel.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::with_capacity(READ_BUFFER, reader);
                 let mut last_session: Option<(u16, CachedSession)> = None;
                 loop {
-                    let frame = match Frame::read(&mut reader).await {
-                        Ok(Some(f)) => f,
-                        Ok(None) | Err(_) => break,
+                    let frame = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = Frame::read(&mut reader) => match res {
+                            Ok(Some(f)) => f,
+                            Ok(None) | Err(_) => break,
+                        },
                     };
                     match frame.status {
                         HEARTBEAT => continue,
@@ -1172,7 +1173,11 @@ impl MuxWorker {
                                 }
                             }
                             let send_failed = match dispatch {
-                                Some(Dispatch::Tcp(tx)) => tx.send(data).await.is_err(),
+                                Some(Dispatch::Tcp(tx)) => tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => break,
+                                    res = tx.send(data) => res.is_err(),
+                                },
                                 Some(Dispatch::Udp(entry)) => {
                                     let target = frame
                                         .target
@@ -1201,6 +1206,7 @@ impl MuxWorker {
                 }
                 drop(last_session);
                 closed.store(true, Ordering::Release);
+                cancel.cancel();
                 let mut map = sessions.lock().unwrap();
                 map.clear();
                 active.store(0, Ordering::Relaxed);
@@ -1221,6 +1227,8 @@ impl MuxWorker {
                 let mut last = tokio::time::Instant::now();
                 loop {
                     tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
                         frame = rx.recv() => {
                             let Some(frame) = frame else {
                                 break;
@@ -1256,8 +1264,11 @@ impl MuxWorker {
                         }
                     }
                 }
-                let _ = writer.shutdown().await;
+                if !cancel.is_cancelled() {
+                    let _ = writer.shutdown().await;
+                }
                 closed.store(true, Ordering::Release);
+                cancel.cancel();
                 let mut map = sessions.lock().unwrap();
                 map.clear();
                 active.store(0, Ordering::Relaxed);
@@ -1268,7 +1279,7 @@ impl MuxWorker {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.tx.is_closed()
+        self.closed.load(Ordering::Acquire) || self.cancel.is_cancelled() || self.tx.is_closed()
     }
 
     fn is_full(&self) -> bool {
@@ -1279,6 +1290,7 @@ impl MuxWorker {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
         let mut map = self.sessions.lock().unwrap();
         map.clear();
         self.active.store(0, Ordering::Relaxed);
@@ -2513,5 +2525,24 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf, b"reused");
+    }
+
+    #[tokio::test]
+    async fn mux_worker_close_terminates_carrier_tasks_immediately() {
+        let (client_end, mut server_end) = tokio::io::duplex(4096);
+        let worker = MuxWorker::spawn(Box::new(client_end), 4, 16);
+        assert!(!worker.is_closed());
+
+        worker.close();
+        assert!(worker.is_closed());
+
+        // Both reader and writer tasks must exit promptly, dropping the client
+        // end of the duplex so the server side observes EOF immediately.
+        let mut buf = [0u8; 16];
+        let n = timeout(Duration::from_secs(1), server_end.read(&mut buf))
+            .await
+            .expect("carrier must close promptly after MuxWorker::close()")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

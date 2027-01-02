@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use bytes::BytesMut;
 use ipnet::IpNet;
 use serde::Deserialize;
 use smoltcp::iface::SocketSet;
@@ -37,9 +38,9 @@ use self::noise::{
     parse_handshake_initiation, public_from_private,
 };
 use self::stack::{
-    ChannelDevice, TcpBridge, WgTcpStream, build_interface, build_udp_packet_into, new_tcp_socket,
-    packet_dst_ip, packet_src_ip, parse_tcp_syn, parse_udp_packet_ref, smol_instant,
-    to_smol_endpoint,
+    ChannelDevice, TCP_RX_SLAB_CAP, TcpBridge, WgTcpStream, build_interface, build_udp_packet_into,
+    new_tcp_socket, packet_dst_ip, packet_src_ip, parse_tcp_syn, parse_udp_packet_ref,
+    smol_instant, to_smol_endpoint,
 };
 
 const WG_UDP_SOCKET_BUF: usize = 8 << 20; // Best-effort 8 MiB SO_RCVBUF / SO_SNDBUF.
@@ -294,8 +295,12 @@ mod udp_batch {
                     for i in offset..total {
                         send_udp_fast(socket, &self.bufs[i], self.targets[i]).await;
                     }
+                    break;
                 }
-                break;
+                // Skip only the single failing packet so remaining packets for
+                // other healthy peers in the batch are not silently dropped.
+                offset += 1;
+                continue;
             }
         }
     }
@@ -1094,6 +1099,7 @@ async fn run_outbound_actor(
     let mut tx_batch = udp_batch::UdpTxBatch::new(config.mtu);
     let mut seal_buf = Vec::with_capacity(config.mtu + 64);
     let mut udp_pkt_buf = Vec::with_capacity(config.mtu + 64);
+    let mut tcp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
     let mut next_keepalive_check = Instant::now() + Duration::from_secs(1);
     let sleep = tokio::time::sleep(Duration::from_millis(250));
     tokio::pin!(sleep);
@@ -1114,13 +1120,20 @@ async fn run_outbound_actor(
         let now = Instant::now();
         let smol_now = smol_instant(epoch, now);
 
-        // 1. Poll smoltcp and pump TCP bridges until quiescent.
-        for _ in 0..8 {
-            iface.poll(smol_now, &mut device, &mut sockets);
+        // 1. Poll smoltcp and pump TCP bridges until quiescent (at most one
+        //    `iface.poll` per iteration, re-polling only on bridge progress or pending RX).
+        for iter in 0..8 {
+            let poll_res = iface.poll(smol_now, &mut device, &mut sockets);
+            if iter > 0
+                && poll_res != smoltcp::iface::PollResult::SocketStateChanged
+                && device.rx_queue.is_empty()
+            {
+                break;
+            }
             let mut any_progressed = false;
             let mut i = 0;
             while i < tcp_bridges.len() {
-                let outcome = tcp_bridges[i].pump(&mut sockets);
+                let outcome = tcp_bridges[i].pump(&mut sockets, &mut tcp_rx_slab);
                 any_progressed |= outcome.progressed;
                 if outcome.closed {
                     let b = tcp_bridges.swap_remove(i);
@@ -1132,12 +1145,8 @@ async fn run_outbound_actor(
             if !any_progressed && device.rx_queue.is_empty() {
                 break;
             }
-            if !iface
-                .poll(smol_now, &mut device, &mut sockets)
-                .eq(&smoltcp::iface::PollResult::SocketStateChanged)
-                && device.rx_queue.is_empty()
-            {
-                break;
+            if iter == 7 {
+                iface.poll(smol_now, &mut device, &mut sockets);
             }
         }
 
@@ -1846,11 +1855,6 @@ fn bind_inbound_udp(
     let _ = sock.set_recv_buffer_size(WG_UDP_SOCKET_BUF);
     let _ = sock.set_send_buffer_size(WG_UDP_SOCKET_BUF);
     crate::address::apply_udp_socket_options(&sock, options)?;
-    // Enable Linux UDP GSO when supported (keep GRO off for plain recv_from).
-    let _ = crate::udp_offload::configure_udp_socket(
-        &sock,
-        &crate::udp_offload::UdpOffloadConfig::gso_only(),
-    );
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     Ok(UdpSocket::from_std(sock.into())?)
@@ -1909,11 +1913,11 @@ struct InboundPeer {
     email: String,
 }
 
-struct InboundUdpReply {
-    peer_idx: usize,
-    src: SocketAddr,
-    dst: SocketAddr,
-    data: Vec<u8>,
+pub(crate) struct InboundUdpReply {
+    pub(crate) peer_idx: usize,
+    pub(crate) src: SocketAddr,
+    pub(crate) dst: SocketAddr,
+    pub(crate) data: Vec<u8>,
 }
 
 struct InboundUdpSession {
@@ -1985,6 +1989,7 @@ async fn run_inbound_actor(
     let mut tx_batch = udp_batch::UdpTxBatch::new(inbound.config.mtu);
     let mut seal_buf = Vec::with_capacity(inbound.config.mtu + 64);
     let mut udp_pkt_buf = Vec::with_capacity(inbound.config.mtu + 64);
+    let mut tcp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
     let mut next_maintenance = Instant::now() + Duration::from_secs(1);
     let sleep = tokio::time::sleep(Duration::from_millis(250));
     tokio::pin!(sleep);
@@ -1993,13 +1998,20 @@ async fn run_inbound_actor(
         let now = Instant::now();
         let smol_now = smol_instant(epoch, now);
 
-        // 1. Poll smoltcp and pump all TCP bridges.
-        for _ in 0..8 {
-            iface.poll(smol_now, &mut device, &mut sockets);
+        // 1. Poll smoltcp and pump all TCP bridges until quiescent (at most one
+        //    `iface.poll` per iteration, re-polling only on bridge progress or pending RX).
+        for iter in 0..8 {
+            let poll_res = iface.poll(smol_now, &mut device, &mut sockets);
+            if iter > 0
+                && poll_res != smoltcp::iface::PollResult::SocketStateChanged
+                && device.rx_queue.is_empty()
+            {
+                break;
+            }
             let mut any_progressed = false;
             let mut i = 0;
             while i < tcp_bridges.len() {
-                let outcome = tcp_bridges[i].pump(&mut sockets);
+                let outcome = tcp_bridges[i].pump(&mut sockets, &mut tcp_rx_slab);
                 any_progressed |= outcome.progressed;
                 if outcome.closed {
                     let b = tcp_bridges.swap_remove(i);
@@ -2012,11 +2024,8 @@ async fn run_inbound_actor(
             if !any_progressed && device.rx_queue.is_empty() {
                 break;
             }
-            if iface.poll(smol_now, &mut device, &mut sockets)
-                != smoltcp::iface::PollResult::SocketStateChanged
-                && device.rx_queue.is_empty()
-            {
-                break;
+            if iter == 7 {
+                iface.poll(smol_now, &mut device, &mut sockets);
             }
         }
 
@@ -2328,11 +2337,10 @@ async fn handle_inbound_wire_packet(
                     per_peer_udp[peer_idx] += 1;
                     let email = peer.email.clone();
                     let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(64);
-                    let (rep_tx, mut rep_rx) = mpsc::channel::<Packet>(64);
                     let inbound = inbound.clone();
                     let backend = backend.clone();
                     let traffic = traffic.clone();
-                    let udp_reply_tx = udp_reply_tx.clone();
+                    let replies = udp::Replies::WireGuard(udp_reply_tx.clone(), peer_idx, src);
                     let task = tokio::spawn(async move {
                         let flow = Flow {
                             inbound: &inbound.tag,
@@ -2348,24 +2356,7 @@ async fn handle_inbound_wire_packet(
                             flow,
                             sniffing: &inbound.sniffing,
                         };
-                        let forward_replies = async move {
-                            while let Some(pkt) = rep_rx.recv().await {
-                                if let Host::Ip(reply_ip) = pkt.target.host {
-                                    let _ = udp_reply_tx
-                                        .send(InboundUdpReply {
-                                            peer_idx,
-                                            src: SocketAddr::new(reply_ip, pkt.target.port),
-                                            dst: src,
-                                            data: pkt.data,
-                                        })
-                                        .await;
-                                }
-                            }
-                        };
-                        tokio::select! {
-                            _ = udp::relay_packets(pkt_rx, rep_tx, &ctx) => {}
-                            _ = forward_replies => {}
-                        }
+                        let _ = udp::relay_packets(pkt_rx, replies, &ctx).await;
                     });
                     InboundUdpSession {
                         tx: pkt_tx,
