@@ -353,6 +353,30 @@ impl AsyncWrite for ClashTrackedTunnel {
         res
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.handle.is_cancelled() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by Clash API",
+            )));
+        }
+        let res = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(written)) = &res
+            && *written > 0
+        {
+            self.handle.record_traffic(*written as u64, 0);
+        }
+        res
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut *self.inner).poll_flush(cx)
     }
@@ -648,6 +672,13 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> VisionCascadeStream<Io> {
             self.direct_tx = true;
             // Release write scratch capacity once direct mode begins.
             self.pending_out = Vec::new();
+        } else if self.header.is_none()
+            && self.encoder.finished()
+            && self.pending_out.capacity() > 0
+        {
+            // Non-TLS / TLS 1.2 streams finish padding without switching to direct;
+            // release dead pending_out capacity once drained.
+            self.pending_out = Vec::new();
         }
         while self.pending_raw_pos < self.pending_raw_tail.len() {
             let n = ready!(
@@ -930,6 +961,27 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionCascadeStream<Io> 
         Poll::Ready(Ok(take))
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        ready!(this.poll_drain_write(cx))?;
+        if this.direct_tx || (this.header.is_none() && this.encoder.finished()) {
+            return Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        }
+        let first = bufs
+            .iter()
+            .find(|b| !b.is_empty())
+            .map_or(&[][..], |b| &**b);
+        self.poll_write(cx, first)
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
         if let Some(mut header) = this.header.take() {
@@ -967,16 +1019,32 @@ pub(crate) struct RelayTcp<S> {
     stream: S,
     state: RelayHeaderState,
     hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
+    /// Deferred VLESS request header coalesced with the first payload write.
+    header: Vec<u8>,
+    header_pos: usize,
+    /// Lazy timer armed in `poll_read` when the client has not written yet
+    /// (preserves server-speaks-first protocols such as SSH/SMTP/MySQL).
+    first_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    header_flushing: bool,
 }
 
 impl<S> RelayTcp<S> {
     pub(crate) fn new(stream: S) -> Self {
-        Self::with_hints(stream, None)
+        Self::with_hints_and_header(stream, None, Vec::new())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_hints(
         stream: S,
         hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
+    ) -> Self {
+        Self::with_hints_and_header(stream, hint_sink, Vec::new())
+    }
+
+    pub(crate) fn with_hints_and_header(
+        stream: S,
+        hint_sink: Option<(Arc<crate::hints::HintCache>, String)>,
+        header: Vec<u8>,
     ) -> Self {
         Self {
             stream,
@@ -985,7 +1053,35 @@ impl<S> RelayTcp<S> {
                 offset: 0,
             },
             hint_sink,
+            header,
+            header_pos: 0,
+            first_timer: None,
+            header_flushing: false,
         }
+    }
+
+    #[inline]
+    fn header_done(&self) -> bool {
+        self.header_pos >= self.header.len()
+    }
+}
+
+impl<S: AsyncWrite + Unpin> RelayTcp<S> {
+    fn poll_drain_header(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while self.header_pos < self.header.len() {
+            let n = ready!(
+                Pin::new(&mut self.stream).poll_write(cx, &self.header[self.header_pos..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.header_pos += n;
+        }
+        if !self.header.is_empty() {
+            self.header = Vec::new();
+            self.header_pos = 0;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -993,13 +1089,34 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::io::ReadBuf;
 
-impl<S: AsyncRead + Unpin> AsyncRead for RelayTcp<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RelayTcp<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         dst: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        use std::future::Future;
         let relay = &mut *self;
+        if !relay.header_done() && !relay.header_flushing {
+            let timer = relay
+                .first_timer
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(FIRST_PAYLOAD)));
+            if timer.as_mut().poll(cx).is_ready() {
+                relay.first_timer = None;
+                relay.header_flushing = true;
+            }
+        }
+        if relay.header_flushing {
+            match relay.poll_drain_header(cx) {
+                Poll::Ready(Ok(())) => match Pin::new(&mut relay.stream).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => relay.header_flushing = false,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => {}
+                },
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {}
+            }
+        }
         loop {
             match &mut relay.state {
                 RelayHeaderState::Prefix { buf, offset } => {
@@ -1062,13 +1179,120 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RelayTcp<S> {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, data)
+        if self.header_done() {
+            return Pin::new(&mut self.stream).poll_write(cx, data);
+        }
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        this.first_timer = None;
+        loop {
+            let rem_header = &this.header[this.header_pos..];
+            if rem_header.is_empty() {
+                this.header = Vec::new();
+                this.header_pos = 0;
+                this.header_flushing = false;
+                return Pin::new(&mut this.stream).poll_write(cx, data);
+            }
+            let header_len = rem_header.len();
+            let poll = if this.stream.is_write_vectored() {
+                let slices = [std::io::IoSlice::new(rem_header), std::io::IoSlice::new(data)];
+                Pin::new(&mut this.stream).poll_write_vectored(cx, &slices)
+            } else {
+                let mut combined = [0u8; 4096];
+                let take = data.len().min(combined.len().saturating_sub(header_len));
+                if take > 0 {
+                    combined[..header_len].copy_from_slice(rem_header);
+                    combined[header_len..header_len + take].copy_from_slice(&data[..take]);
+                    Pin::new(&mut this.stream).poll_write(cx, &combined[..header_len + take])
+                } else {
+                    Pin::new(&mut this.stream).poll_write(cx, rem_header)
+                }
+            };
+            match poll {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(0)),
+                Poll::Ready(Ok(n)) => {
+                    if n <= header_len {
+                        this.header_pos += n;
+                        continue;
+                    }
+                    this.header = Vec::new();
+                    this.header_pos = 0;
+                    this.header_flushing = false;
+                    return Poll::Ready(Ok(n - header_len));
+                }
+            }
+        }
     }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.header_done() {
+            return Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        }
+        let Some(first) = bufs.iter().find(|b| !b.is_empty()).map(|b| &**b) else {
+            return Poll::Ready(Ok(0));
+        };
+        if !self.stream.is_write_vectored() {
+            return self.poll_write(cx, first);
+        }
+        let this = &mut *self;
+        this.first_timer = None;
+        loop {
+            let rem_header = &this.header[this.header_pos..];
+            if rem_header.is_empty() {
+                this.header = Vec::new();
+                this.header_pos = 0;
+                this.header_flushing = false;
+                return Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+            }
+            let header_len = rem_header.len();
+            let mut slices = [std::io::IoSlice::new(&[]); 17];
+            slices[0] = std::io::IoSlice::new(rem_header);
+            let count = bufs.len().min(16);
+            slices[1..1 + count].copy_from_slice(&bufs[..count]);
+            match Pin::new(&mut this.stream).poll_write_vectored(cx, &slices[..1 + count]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(0)),
+                Poll::Ready(Ok(n)) => {
+                    if n <= header_len {
+                        this.header_pos += n;
+                        continue;
+                    }
+                    this.header = Vec::new();
+                    this.header_pos = 0;
+                    this.header_flushing = false;
+                    return Poll::Ready(Ok(n - header_len));
+                }
+            }
+        }
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let this = &mut *self;
+        this.first_timer = None;
+        ready!(this.poll_drain_header(cx))?;
+        this.header_flushing = false;
+        Pin::new(&mut this.stream).poll_flush(cx)
     }
+
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        let this = &mut *self;
+        this.first_timer = None;
+        ready!(this.poll_drain_header(cx))?;
+        this.header_flushing = false;
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 
@@ -1091,5 +1315,104 @@ mod relay_hint_tests {
             .await
             .expect("advisory hint is ignored");
         assert_eq!(out, b"payload");
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_coalesces_header_with_first_write_and_flushes_on_silent_read() {
+        struct RecordingWriter {
+            writes: Vec<Vec<u8>>,
+            flushes: usize,
+            read_data: Vec<u8>,
+            read_pos: usize,
+        }
+        impl AsyncRead for RecordingWriter {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.read_pos < self.read_data.len() {
+                    let rem = &self.read_data[self.read_pos..];
+                    let take = rem.len().min(buf.remaining());
+                    buf.put_slice(&rem[..take]);
+                    self.read_pos += take;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for RecordingWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.writes.push(data.to_vec());
+                Poll::Ready(Ok(data.len()))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[std::io::IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut combined = Vec::new();
+                for b in bufs {
+                    combined.extend_from_slice(b);
+                }
+                let n = combined.len();
+                self.writes.push(combined);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.flushes += 1;
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Client-speaks-first: VLESS header coalesces with first payload in one vectored write.
+        let inner = RecordingWriter {
+            writes: Vec::new(),
+            flushes: 0,
+            read_data: Vec::new(),
+            read_pos: 0,
+        };
+        let mut relay = RelayTcp::with_hints_and_header(inner, None, b"HDR".to_vec());
+        relay.write_all(b"HELLO").await.unwrap();
+        assert_eq!(relay.stream.writes, vec![b"HDRHELLO".to_vec()]);
+        // Subsequent vectored write forwards directly.
+        let bufs = [std::io::IoSlice::new(b"AB"), std::io::IoSlice::new(b"CD")];
+        let n = relay.write_vectored(&bufs).await.unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(relay.stream.writes.last().unwrap(), b"ABCD");
+
+        // 2. Server-speaks-first: lazy FIRST_PAYLOAD timer flushes deferred header on poll_read.
+        let (mut server, client) = tokio::io::duplex(64);
+        let mut relay = RelayTcp::with_hints_and_header(client, None, b"VLESSHDR".to_vec());
+        let server_task = tokio::spawn(async move {
+            let mut hdr = [0u8; 8];
+            server.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(&hdr, b"VLESSHDR");
+            server.write_all(&[0, 0]).await.unwrap();
+            server.write_all(b"SSH-2.0").await.unwrap();
+        });
+        let mut banner = [0u8; 7];
+        tokio::time::timeout(Duration::from_secs(2), relay.read_exact(&mut banner))
+            .await
+            .expect("server-speaks-first must not deadlock")
+            .unwrap();
+        assert_eq!(&banner, b"SSH-2.0");
+        server_task.await.unwrap();
     }
 }

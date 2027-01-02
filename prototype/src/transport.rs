@@ -57,6 +57,9 @@ pub struct WsSettings {
 
 pub use crate::grpc::Settings as GrpcSettings;
 
+/// Shared gRPC H2 connection state: `(generation_epoch, conn_id, sender, received)`.
+pub type GrpcSharedConn = (u64, u64, SendRequest<Bytes>, Arc<bdp::Received>);
+
 #[derive(Clone)]
 pub enum Transport {
     Raw,
@@ -70,14 +73,16 @@ pub enum Transport {
         host: String,
     },
     Grpc {
-        path: String,
+        http_uri: Uri,
+        https_uri: Uri,
         multi: bool,
-        authority: String,
-        user_agent: String,
+        user_agent: HeaderValue,
         keepalive: Option<bdp::Keepalive>,
         initial_window: Option<u32>,
         generation: Arc<AtomicU64>,
-        shared: Arc<Mutex<Option<(u64, SendRequest<Bytes>, Arc<bdp::Received>)>>>,
+        next_conn_id: Arc<AtomicU64>,
+        shared: Arc<std::sync::RwLock<Option<GrpcSharedConn>>>,
+        dial_lock: Arc<Mutex<()>>,
     },
     Xhttp {
         config: Arc<xhttp_config::Config>,
@@ -294,6 +299,10 @@ impl Pool {
         *self.0.redial.lock().unwrap() = Some(dial);
     }
 
+    pub fn cached_dial(&self) -> Option<xhttp_link::Dial> {
+        self.0.redial.lock().unwrap().clone()
+    }
+
     /// A connection that can take a request, dialled by `dial` where needed.
     pub async fn get<F>(&self, dial: impl Fn() -> F) -> Result<(xhttp_link::Link, Lease)>
     where
@@ -334,9 +343,7 @@ impl Transport {
                 shared, generation, ..
             } => {
                 generation.fetch_add(1, Relaxed);
-                if let Ok(mut guard) = shared.try_lock() {
-                    *guard = None;
-                }
+                *shared.write().unwrap() = None;
             }
             _ => {}
         }
@@ -354,9 +361,7 @@ impl Transport {
                 shared, generation, ..
             } => {
                 generation.fetch_add(1, Relaxed);
-                if let Ok(mut guard) = shared.try_lock() {
-                    *guard = None;
-                }
+                *shared.write().unwrap() = None;
             }
             _ => {}
         }
@@ -436,19 +441,30 @@ impl Transport {
                 let (single, multi) = grpc::paths(&settings.service_name);
                 let keepalive = settings.client_keepalive();
                 let initial_window = settings.initial_window_size();
+                let path = if settings.multi_mode { multi } else { single };
+                let authority = grpc::format_authority(&or_default(settings.authority));
+                let http_uri: Uri = format!("http://{authority}{path}")
+                    .parse()
+                    .context("invalid gRPC HTTP URI")?;
+                let https_uri: Uri = format!("https://{authority}{path}")
+                    .parse()
+                    .context("invalid gRPC HTTPS URI")?;
+                let user_agent = if settings.user_agent.is_empty() {
+                    HeaderValue::from_static("grpc-go/1.76.0")
+                } else {
+                    HeaderValue::from_str(&settings.user_agent).context("invalid gRPC user_agent")?
+                };
                 Self::Grpc {
-                    path: if settings.multi_mode { multi } else { single },
+                    http_uri,
+                    https_uri,
                     multi: settings.multi_mode,
-                    authority: grpc::format_authority(&or_default(settings.authority)),
-                    user_agent: if settings.user_agent.is_empty() {
-                        "grpc-go/1.76.0".into()
-                    } else {
-                        settings.user_agent
-                    },
+                    user_agent,
                     keepalive,
                     initial_window,
                     generation: Arc::new(AtomicU64::new(0)),
-                    shared: Arc::default(),
+                    next_conn_id: Arc::new(AtomicU64::new(0)),
+                    shared: Arc::new(std::sync::RwLock::new(None)),
+                    dial_lock: Arc::new(Mutex::new(())),
                 }
             }
             "xhttp" | "splithttp" => {
@@ -675,58 +691,27 @@ where
     Ok((sender, received, alive))
 }
 
-fn cached_grpc_uri(scheme: &str, authority: &str, path: &str) -> Result<Uri> {
-    use std::cell::RefCell;
-    thread_local! {
-        static URI_CACHE: RefCell<Option<(String, String, String, Uri)>> = const { RefCell::new(None) };
-    }
-    if let Some(uri) = URI_CACHE.with(|cache| {
-        let guard = cache.borrow();
-        guard
-            .as_ref()
-            .filter(|(s, a, p, _)| s == scheme && a == authority && p == path)
-            .map(|(_, _, _, uri)| uri.clone())
-    }) {
-        return Ok(uri);
-    }
-    let formatted = grpc::format_authority(authority);
-    let uri: Uri = format!("{scheme}://{formatted}{path}").parse()?;
-    URI_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((
-            scheme.to_owned(),
-            authority.to_owned(),
-            path.to_owned(),
-            uri.clone(),
-        ));
-    });
-    Ok(uri)
-}
-
-fn cached_grpc_user_agent(user_agent: &str) -> Result<HeaderValue> {
-    if user_agent == "grpc-go/1.76.0" {
-        return Ok(HeaderValue::from_static("grpc-go/1.76.0"));
-    }
-    use std::cell::RefCell;
-    thread_local! {
-        static UA_CACHE: RefCell<Option<(String, HeaderValue)>> = const { RefCell::new(None) };
-    }
-    if let Some(val) = UA_CACHE.with(|cache| {
-        let guard = cache.borrow();
-        guard
-            .as_ref()
-            .filter(|(s, _)| s == user_agent)
-            .map(|(_, v)| v.clone())
-    }) {
-        return Ok(val);
-    }
-    let val = HeaderValue::from_str(user_agent)?;
-    UA_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((user_agent.to_owned(), val.clone()));
-    });
-    Ok(val)
+/// Opens a gRPC `Tun` or `TunMulti` call directly over the HTTP/2 stream using
+/// pre-parsed [`Uri`] and [`HeaderValue`] metadata (zero per-stream parsing).
+pub async fn grpc_tunnel_prepared(
+    sender: SendRequest<Bytes>,
+    arrived: Arc<bdp::Received>,
+    uri: Uri,
+    user_agent: HeaderValue,
+    multi: bool,
+) -> Result<grpc::Stream> {
+    let mut request = Request::builder().method(Method::POST).uri(uri).body(())?;
+    let headers = request.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+    headers.insert(TE, HeaderValue::from_static("trailers"));
+    headers.insert(HTTP_USER_AGENT, user_agent);
+    let mut sender = sender.ready().await?;
+    let (response, send) = sender.send_request(request, false)?;
+    Ok(grpc::Stream::client(response, send, arrived, multi))
 }
 
 /// Opens a gRPC `Tun` or `TunMulti` call directly over the HTTP/2 stream.
+#[allow(dead_code)]
 pub async fn grpc_tunnel(
     sender: SendRequest<Bytes>,
     arrived: Arc<bdp::Received>,
@@ -736,16 +721,14 @@ pub async fn grpc_tunnel(
     user_agent: &str,
     multi: bool,
 ) -> Result<grpc::Stream> {
-    let uri = cached_grpc_uri(scheme, authority, path)?;
-    let ua = cached_grpc_user_agent(user_agent)?;
-    let mut request = Request::builder().method(Method::POST).uri(uri).body(())?;
-    let headers = request.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
-    headers.insert(TE, HeaderValue::from_static("trailers"));
-    headers.insert(HTTP_USER_AGENT, ua);
-    let mut sender = sender.ready().await?;
-    let (response, send) = sender.send_request(request, false)?;
-    Ok(grpc::Stream::client(response, send, arrived, multi))
+    let formatted = grpc::format_authority(authority);
+    let uri: Uri = format!("{scheme}://{formatted}{path}").parse()?;
+    let ua = if user_agent == "grpc-go/1.76.0" {
+        HeaderValue::from_static("grpc-go/1.76.0")
+    } else {
+        HeaderValue::from_str(user_agent)?
+    };
+    grpc_tunnel_prepared(sender, arrived, uri, ua, multi).await
 }
 
 pub fn xhttp_builder() -> h2::client::Builder {
@@ -1225,15 +1208,17 @@ mod tests {
         assert!(matches!(
             transport,
             Transport::Grpc {
-                path,
+                http_uri,
+                https_uri,
                 multi: true,
-                authority,
                 user_agent,
                 keepalive: Some(keepalive),
                 initial_window: Some(262_144),
                 ..
-            } if path == "/s/TunMulti"
-                && authority == "auth.test"
+            } if http_uri.path() == "/s/TunMulti"
+                && http_uri.authority().map(|a| a.as_str()) == Some("auth.test")
+                && https_uri.scheme_str() == Some("https")
+                && https_uri.path() == "/s/TunMulti"
                 && user_agent == "x"
                 && keepalive.idle == Duration::from_secs(60)
                 && keepalive.timeout == Duration::from_secs(20)
@@ -1389,13 +1374,13 @@ mod tests {
         });
         let (sender, received) = connect_grpc(client_io, None, None).await.unwrap();
         let gen_before = generation.load(Relaxed);
-        *shared.lock().await = Some((gen_before, sender, received));
-        assert!(shared.lock().await.is_some());
+        *shared.write().unwrap() = Some((gen_before, 1, sender, received));
+        assert!(shared.read().unwrap().is_some());
 
         grpc_transport.on_network_changed();
         assert_eq!(generation.load(Relaxed), gen_before + 1);
         assert!(
-            shared.lock().await.is_none(),
+            shared.read().unwrap().is_none(),
             "gRPC shared h2 connection must be evicted immediately"
         );
         server_task.abort();

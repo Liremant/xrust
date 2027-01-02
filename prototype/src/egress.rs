@@ -637,34 +637,39 @@ async fn connect_sockopt(host: &str, port: u16, sockopt: &OutboundSockopt) -> Re
         return sockopt.connect_tcp(&[addr]).await;
     }
     static CACHE: OnceLock<
-        tokio::sync::RwLock<HashMap<(String, u16), (tokio::time::Instant, Arc<[SocketAddr]>)>>,
+        std::sync::RwLock<HashMap<String, (tokio::time::Instant, Arc<[IpAddr]>)>>,
     > = OnceLock::new();
-    let cache = CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
     let now = tokio::time::Instant::now();
-    {
-        let guard = cache.read().await;
-        if let Some((expires, addrs)) = guard
-            .iter()
-            .find(|((h, p), _)| *p == port && h.as_str() == host)
-            .map(|(_, v)| v)
-            && now < *expires
-        {
-            let addrs = Arc::clone(addrs);
-            drop(guard);
-            return sockopt.connect_tcp(&addrs).await;
+    let cached_ips = {
+        let guard = cache.read().unwrap();
+        guard
+            .get(host)
+            .filter(|(expires, _)| now < *expires)
+            .map(|(_, ips)| Arc::clone(ips))
+    };
+    if let Some(ips) = cached_ips {
+        if ips.len() <= 8 {
+            let mut stack = [SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0); 8];
+            for (dst, &ip) in stack.iter_mut().zip(ips.iter()) {
+                *dst = SocketAddr::new(ip, port);
+            }
+            return sockopt.connect_tcp(&stack[..ips.len()]).await;
         }
+        let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
+        return sockopt.connect_tcp(&addrs).await;
     }
     let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .with_context(|| format!("resolve {host}:{port}"))?
         .collect();
     if !resolved.is_empty() {
-        let addrs: Arc<[SocketAddr]> = resolved.clone().into();
-        let mut guard = cache.write().await;
+        let ips: Arc<[IpAddr]> = resolved.iter().map(SocketAddr::ip).collect();
+        let mut guard = cache.write().unwrap();
         if guard.len() > 256 {
             guard.retain(|_, (exp, _)| *exp > now);
         }
-        guard.insert((host.to_owned(), port), (now + PROXY_DNS_TTL, addrs));
+        guard.insert(host.to_owned(), (now + PROXY_DNS_TTL, ips));
     }
     sockopt.connect_tcp(&resolved).await
 }
@@ -1639,6 +1644,34 @@ impl tokio::io::AsyncWrite for FragmentedStream {
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::pin::Pin;
+        if self.packet_index >= self.fragment.to_packet
+            && self.pending_chunks.is_empty()
+            && !self.sleep_active
+            && self.ack.is_none()
+        {
+            if self.pending_buf.capacity() > 0 {
+                self.pending_buf = Vec::new();
+                self.sleep = None;
+            }
+            return Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        }
+        let first = bufs
+            .iter()
+            .find(|b| !b.is_empty())
+            .map_or(&[][..], |b| &**b);
+        self.poll_write(cx, first)
+    }
+
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1976,6 +2009,16 @@ impl tokio::io::AsyncWrite for PrefixedTunnel {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs)
     }
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
@@ -2987,7 +3030,7 @@ impl VlessProxy {
     > {
         Box::pin(async move {
             let (stream, header) = self
-                .open_with_source(router, &crate::smux::carrier_target(), 1, source)
+                .open_raw_with_source(router, &crate::smux::carrier_target(), 1, source, true)
                 .await?;
             let socket = if self.smux.as_ref().is_some_and(|c| c.needs_socket()) {
                 let tcp = match &stream {
@@ -3011,7 +3054,7 @@ impl VlessProxy {
         source: Option<SocketAddr>,
     ) -> Result<Box<dyn Tunnel>> {
         let (stream, header) = self
-            .open_with_source(router, target, command, source)
+            .open_raw_with_source(router, target, command, source, true)
             .await?;
         Ok(self.relay_stream(router, stream, header))
     }
@@ -3024,18 +3067,24 @@ impl VlessProxy {
     ) -> Box<dyn Tunnel> {
         let hint_sink = router.hint_sink(&self.tag);
         match stream {
-            VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
+            VlessStream::Plain(s) => Box::new(crate::backend::RelayTcp::with_hints_and_header(
+                s, hint_sink, header,
+            )),
             VlessStream::Tls(s) if self.vision => Box::new(crate::backend::vision_cascade(
                 s, self.id, header, hint_sink,
             )),
             VlessStream::TlsBoxed(s) if self.vision => Box::new(crate::backend::vision_cascade(
                 s, self.id, header, hint_sink,
             )),
-            VlessStream::Tls(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
-            VlessStream::TlsBoxed(s) => {
-                Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink))
-            }
-            VlessStream::Wrapped(s) => Box::new(crate::backend::RelayTcp::with_hints(s, hint_sink)),
+            VlessStream::Tls(s) => Box::new(crate::backend::RelayTcp::with_hints_and_header(
+                s, hint_sink, header,
+            )),
+            VlessStream::TlsBoxed(s) => Box::new(crate::backend::RelayTcp::with_hints_and_header(
+                s, hint_sink, header,
+            )),
+            VlessStream::Wrapped(s) => Box::new(crate::backend::RelayTcp::with_hints_and_header(
+                s, hint_sink, header,
+            )),
         }
     }
 
@@ -3057,6 +3106,18 @@ impl VlessProxy {
         target: &Target,
         command: u8,
         source: Option<SocketAddr>,
+    ) -> Result<(VlessStream, Vec<u8>)> {
+        self.open_raw_with_source(router, target, command, source, self.vision)
+            .await
+    }
+
+    async fn open_raw_with_source(
+        &self,
+        router: &Router,
+        target: &Target,
+        command: u8,
+        source: Option<SocketAddr>,
+        defer_header: bool,
     ) -> Result<(VlessStream, Vec<u8>)> {
         ensure!(
             (command == 4) == self.reverse_tag.is_some(),
@@ -3084,7 +3145,7 @@ impl VlessProxy {
         if !matches!(command, 3 | 4) {
             put_target(&mut request, target);
         }
-        if self.vision {
+        if defer_header {
             return Ok((stream, request));
         }
         let writer: &mut dyn Tunnel = match &mut stream {
@@ -3256,7 +3317,14 @@ impl VlessProxy {
         };
         Ok(match self.http_version() {
             Version::H1 => {
-                let dial = self.dialer(router).await?;
+                let has_idle = !idle.lock().unwrap().is_empty();
+                let dial = if has_idle && let Some(cached) = pool.cached_dial() {
+                    cached
+                } else {
+                    let dial = self.dialer(router).await?;
+                    pool.redial_with(dial.clone());
+                    dial
+                };
                 let idle = idle.clone();
                 (Link::H1 { dial, idle }, None)
             }
@@ -3323,7 +3391,6 @@ impl VlessProxy {
         source: Option<SocketAddr>,
     ) -> Result<VlessStream> {
         let secure = !matches!(self.security, VlessSecurity::Plain);
-        let scheme = if secure { "https" } else { "http" };
         Ok(match &self.transport {
             Transport::Raw => {
                 if let Some(proxy_tag) = self.dialer_proxy() {
@@ -3402,52 +3469,69 @@ impl VlessProxy {
                 VlessStream::Wrapped(Box::new(stream))
             }
             Transport::Grpc {
-                path,
+                http_uri,
+                https_uri,
                 multi,
-                authority,
                 user_agent,
                 keepalive,
                 initial_window,
                 generation,
+                next_conn_id,
                 shared,
+                dial_lock,
             } => {
                 let (sender, arrived) = {
-                    // Snapshot candidate under mutex, then release before awaiting `ready()`
-                    // so healthy concurrent gRPC stream opens are never serialized.
+                    // Snapshot candidate under std::sync::RwLock so healthy concurrent
+                    // gRPC stream opens never serialize on an async Mutex.
                     let current_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
                     let candidate = {
-                        let guard = shared.lock().await;
+                        let guard = shared.read().unwrap();
                         match guard.as_ref() {
-                            Some((epoch, sender, arrived)) if *epoch == current_gen => {
-                                Some((sender.clone(), arrived.clone()))
+                            Some((epoch, conn_id, sender, arrived)) if *epoch == current_gen => {
+                                Some((*conn_id, sender.clone(), arrived.clone()))
                             }
                             _ => None,
                         }
                     };
+                    let mut failed_conn_id: Option<u64> = None;
                     let alive = match candidate {
-                        Some((sender, arrived)) => {
-                            tokio::time::timeout(GRPC_READY_TIMEOUT, sender.ready())
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .map(|sender| (sender, arrived))
+                        Some((conn_id, sender, arrived)) => {
+                            match tokio::time::timeout(GRPC_READY_TIMEOUT, sender.ready()).await {
+                                Ok(Ok(sender)) => Some((sender, arrived)),
+                                _ => {
+                                    failed_conn_id = Some(conn_id);
+                                    None
+                                }
+                            }
                         }
                         None => None,
                     };
                     match alive {
                         Some(alive) => alive,
                         None => {
-                            let mut guard = shared.lock().await;
+                            let _dial_guard = dial_lock.lock().await;
                             let dial_gen = generation.load(std::sync::atomic::Ordering::Relaxed);
-                            let retry_existing = match guard.as_ref() {
-                                Some((epoch, sender, arrived)) if *epoch == dial_gen => {
-                                    tokio::time::timeout(GRPC_READY_TIMEOUT, sender.clone().ready())
+                            let retry_candidate = {
+                                let guard = shared.read().unwrap();
+                                match guard.as_ref() {
+                                    Some((epoch, conn_id, sender, arrived))
+                                        if *epoch == dial_gen
+                                            && failed_conn_id != Some(*conn_id) =>
+                                    {
+                                        Some((sender.clone(), arrived.clone()))
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            let retry_existing = match retry_candidate {
+                                Some((sender, arrived)) => {
+                                    tokio::time::timeout(GRPC_READY_TIMEOUT, sender.ready())
                                         .await
                                         .ok()
                                         .and_then(Result::ok)
-                                        .map(|sender| (sender, arrived.clone()))
+                                        .map(|sender| (sender, arrived))
                                 }
-                                _ => None,
+                                None => None,
                             };
                             match retry_existing {
                                 Some(alive) => alive,
@@ -3459,7 +3543,15 @@ impl VlessProxy {
                                     if generation.load(std::sync::atomic::Ordering::Relaxed)
                                         == dial_gen
                                     {
-                                        *guard = Some((dial_gen, sender.clone(), arrived.clone()));
+                                        let conn_id = next_conn_id
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                            .wrapping_add(1);
+                                        *shared.write().unwrap() = Some((
+                                            dial_gen,
+                                            conn_id,
+                                            sender.clone(),
+                                            arrived.clone(),
+                                        ));
                                     }
                                     (sender, arrived)
                                 }
@@ -3467,9 +3559,14 @@ impl VlessProxy {
                         }
                     }
                 };
+                let uri = if secure { https_uri } else { http_uri }.clone();
                 VlessStream::Wrapped(Box::new(
-                    transport::grpc_tunnel(
-                        sender, arrived, scheme, authority, path, user_agent, *multi,
+                    transport::grpc_tunnel_prepared(
+                        sender,
+                        arrived,
+                        uri,
+                        user_agent.clone(),
+                        *multi,
                     )
                     .await?,
                 ))

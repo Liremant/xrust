@@ -1225,6 +1225,55 @@ impl ServerInstance {
 // AsyncRead / AsyncWrite encrypted stream
 // ============================================================================
 
+const ENC_BUF_POOL_LIMIT: usize = 8;
+const ENC_BUF_MIN_CAP: usize = 16 * 1024;
+const ENC_BUF_MAX_CAP: usize = 132 * 1024;
+const ENC_BUF_BUCKET: usize = 16 * 1024;
+
+#[inline]
+fn align_enc_cap(min_cap: usize) -> usize {
+    let clamped = min_cap.max(ENC_BUF_BUCKET);
+    (clamped + (ENC_BUF_BUCKET - 1)) & !(ENC_BUF_BUCKET - 1)
+}
+
+thread_local! {
+    static ENC_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_enc_buf(min_cap: usize) -> Vec<u8> {
+    let target = align_enc_cap(min_cap);
+    let reused = ENC_BUF_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
+            Some(pool.swap_remove(idx))
+        } else {
+            pool.pop()
+        }
+    });
+    if let Some(mut buf) = reused {
+        buf.clear();
+        if buf.capacity() < min_cap {
+            buf.reserve_exact(target);
+        }
+        return buf;
+    }
+    Vec::with_capacity(target)
+}
+
+fn release_enc_buf(buf: &mut Vec<u8>) {
+    let mut old = std::mem::take(buf);
+    if old.capacity() >= ENC_BUF_MIN_CAP && old.capacity() <= ENC_BUF_MAX_CAP {
+        old.clear();
+        let _ = ENC_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < ENC_BUF_POOL_LIMIT {
+                pool.push(old);
+            }
+        });
+    }
+}
+
 enum ReadStage {
     WaitServerRandom,
     WaitPeerPadding,
@@ -1258,6 +1307,13 @@ pub struct EncryptedStream<S> {
     pending_read_err: Option<io::Error>,
 }
 
+impl<S> Drop for EncryptedStream<S> {
+    fn drop(&mut self) {
+        release_enc_buf(&mut self.write_buf);
+        release_enc_buf(&mut self.read_buf);
+    }
+}
+
 impl<S: AsyncWrite + Unpin> EncryptedStream<S> {
     fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.write_pos < self.write_buf.len() {
@@ -1272,8 +1328,8 @@ impl<S: AsyncWrite + Unpin> EncryptedStream<S> {
             }
             self.write_pos += n;
         }
-        self.write_buf.clear();
         self.write_pos = 0;
+        release_enc_buf(&mut self.write_buf);
         Poll::Ready(Ok(()))
     }
 }
@@ -1292,10 +1348,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         let total = buf.len().min(MAX_WRITE_BATCH_PLAIN);
         let num_records = total.div_ceil(MAX_RECORD_PLAIN);
         let this = self.get_mut();
-        this.write_buf.clear();
         let pre_len = this.pre_write.as_ref().map_or(0, Vec::len);
-        this.write_buf
-            .reserve(pre_len + total + num_records * (5 + 16));
+        let needed = pre_len + total + num_records * (5 + 16);
+        if this.write_buf.capacity() < needed {
+            this.write_buf = take_enc_buf(needed);
+        } else {
+            this.write_buf.clear();
+        }
         if let Some(pre) = this.pre_write.take() {
             this.write_buf.extend_from_slice(&pre);
         }
@@ -1314,7 +1373,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
             ) {
                 Ok(t) => t,
                 Err(e) => {
-                    this.write_buf.clear();
+                    release_enc_buf(&mut this.write_buf);
                     this.write_pos = 0;
                     return Poll::Ready(Err(io::Error::other(e)));
                 }
@@ -1331,7 +1390,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
 
         if let Some(ref mut out_xor) = this.out_xor {
             if let Err(e) = out_xor.transform_out(&mut this.write_buf) {
-                this.write_buf.clear();
+                release_enc_buf(&mut this.write_buf);
                 this.write_pos = 0;
                 return Poll::Ready(Err(io::Error::other(e)));
             }
@@ -1364,10 +1423,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         let total = total_avail.min(MAX_WRITE_BATCH_PLAIN);
         let num_records = total.div_ceil(MAX_RECORD_PLAIN);
         let this = self.get_mut();
-        this.write_buf.clear();
         let pre_len = this.pre_write.as_ref().map_or(0, Vec::len);
-        this.write_buf
-            .reserve(pre_len + total + num_records * (5 + 16));
+        let needed = pre_len + total + num_records * (5 + 16);
+        if this.write_buf.capacity() < needed {
+            this.write_buf = take_enc_buf(needed);
+        } else {
+            this.write_buf.clear();
+        }
         if let Some(pre) = this.pre_write.take() {
             this.write_buf.extend_from_slice(&pre);
         }
@@ -1409,7 +1471,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
             ) {
                 Ok(t) => t,
                 Err(e) => {
-                    this.write_buf.clear();
+                    release_enc_buf(&mut this.write_buf);
                     this.write_pos = 0;
                     return Poll::Ready(Err(io::Error::other(e)));
                 }
@@ -1427,7 +1489,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
 
         if let Some(ref mut out_xor) = this.out_xor {
             if let Err(e) = out_xor.transform_out(&mut this.write_buf) {
-                this.write_buf.clear();
+                release_enc_buf(&mut this.write_buf);
                 this.write_pos = 0;
                 return Poll::Ready(Err(io::Error::other(e)));
             }
@@ -1461,7 +1523,12 @@ impl<S: AsyncRead + Unpin> EncryptedStream<S> {
         debug_assert_eq!(self.read_plain_start, self.read_plain_end);
         let min_cap = READ_AHEAD_CAP.max(need);
         if self.read_buf.capacity() < min_cap {
-            self.read_buf.reserve_exact(min_cap - self.read_buf.len());
+            if self.read_raw_start == self.read_buf.len() {
+                self.read_buf = take_enc_buf(min_cap);
+                self.read_raw_start = 0;
+            } else {
+                self.read_buf.reserve_exact(min_cap - self.read_buf.len());
+            }
         }
 
         while self.read_buf.len() - self.read_raw_start < need {
@@ -1480,22 +1547,49 @@ impl<S: AsyncRead + Unpin> EncryptedStream<S> {
 
             let spare = self.read_buf.spare_capacity_mut();
             let mut rb = ReadBuf::uninit(spare);
-            ready!(Pin::new(&mut self.inner).poll_read(cx, &mut rb))?;
-            let n = rb.filled().len();
-            if n == 0 {
-                if allow_clean_eof && self.read_raw_start == self.read_buf.len() {
-                    return Poll::Ready(Ok(false));
+            match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
+                Poll::Pending => {
+                    if self.read_raw_start == self.read_buf.len()
+                        && self.read_plain_start == self.read_plain_end
+                    {
+                        self.read_raw_start = 0;
+                        self.read_plain_start = 0;
+                        self.read_plain_end = 0;
+                        release_enc_buf(&mut self.read_buf);
+                    }
+                    return Poll::Pending;
                 }
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF in VLESS encrypted stream",
-                )));
-            }
-            let new_len = self.read_buf.len() + n;
-            // SAFETY: `ReadBuf::uninit(spare)` guarantees that `rb.filled().len() == n`
-            // contiguous bytes starting at `spare.as_mut_ptr()` were initialized by `poll_read`.
-            unsafe {
-                self.read_buf.set_len(new_len);
+                Poll::Ready(Err(err)) => {
+                    if self.read_raw_start == self.read_buf.len()
+                        && self.read_plain_start == self.read_plain_end
+                    {
+                        self.read_raw_start = 0;
+                        self.read_plain_start = 0;
+                        self.read_plain_end = 0;
+                        release_enc_buf(&mut self.read_buf);
+                    }
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        if allow_clean_eof && self.read_raw_start == self.read_buf.len() {
+                            self.read_raw_start = 0;
+                            release_enc_buf(&mut self.read_buf);
+                            return Poll::Ready(Ok(false));
+                        }
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF in VLESS encrypted stream",
+                        )));
+                    }
+                    let new_len = self.read_buf.len() + n;
+                    // SAFETY: `ReadBuf::uninit(spare)` guarantees that `rb.filled().len() == n`
+                    // contiguous bytes starting at `spare.as_mut_ptr()` were initialized by `poll_read`.
+                    unsafe {
+                        self.read_buf.set_len(new_len);
+                    }
+                }
             }
         }
         Poll::Ready(Ok(true))

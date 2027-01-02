@@ -356,13 +356,14 @@ where
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::cell::RefCell;
     use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::ptr;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
+    use tokio::io::unix::AsyncFd;
     use tokio::io::{AsyncWriteExt, Interest};
     use tokio::net::TcpStream;
 
@@ -371,7 +372,6 @@ mod imp {
     // Linux io_uring ABI constants (from <linux/io_uring.h>).
     const IORING_SETUP_SQPOLL: u32 = 1 << 1;
     const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
-    const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
     const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
     const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
 
@@ -384,6 +384,7 @@ mod imp {
 
     const IORING_OP_READ_FIXED: u8 = 4;
     const IORING_OP_WRITE_FIXED: u8 = 5;
+    const IORING_OP_ASYNC_CANCEL: u8 = 14;
     const IORING_OP_READ: u8 = 22;
     const IORING_OP_WRITE: u8 = 23;
 
@@ -610,11 +611,16 @@ mod imp {
         buffers: Vec<Box<[u8]>>,
         registered: bool,
         tainted: bool,
+        in_flight: Option<u64>,
         next_user_data: u64,
     }
 
-    const RING_POOL_LIMIT: usize = 64;
-    static RING_POOL: Mutex<Vec<Ring>> = Mutex::new(Vec::new());
+    /// Bounded per-worker-thread ring pool (no cross-core mutex contention).
+    const RING_POOL_LIMIT: usize = 8;
+
+    thread_local! {
+        static RING_POOL: RefCell<Vec<Ring>> = const { RefCell::new(Vec::new()) };
+    }
 
     struct RingLease(Option<Ring>);
 
@@ -622,8 +628,8 @@ mod imp {
         fn acquire(config: &IoUringConfig) -> io::Result<Self> {
             let cfg = config.sanitized();
             let req_registered = cfg.registered_buffers > 0;
-            let reused = {
-                let mut pool = RING_POOL.lock().unwrap();
+            let reused = RING_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
                 pool.iter()
                     .position(|r| {
                         r.req_entries == cfg.ring_entries
@@ -632,7 +638,7 @@ mod imp {
                             && r.req_registered == req_registered
                     })
                     .map(|idx| pool.swap_remove(idx))
-            };
+            });
             let ring = match reused {
                 Some(r) => r,
                 None => Ring::new(&cfg)?,
@@ -647,12 +653,17 @@ mod imp {
 
     impl Drop for RingLease {
         fn drop(&mut self) {
-            if let Some(ring) = self.0.take()
-                && !ring.tainted
-            {
-                let mut pool = RING_POOL.lock().unwrap();
-                if pool.len() < RING_POOL_LIMIT {
-                    pool.push(ring);
+            if let Some(mut ring) = self.0.take() {
+                if ring.in_flight.is_some() {
+                    ring.cancel_in_flight();
+                }
+                if !ring.tainted {
+                    let _ = RING_POOL.try_with(|pool| {
+                        let mut pool = pool.borrow_mut();
+                        if pool.len() < RING_POOL_LIMIT {
+                            pool.push(ring);
+                        }
+                    });
                 }
             }
         }
@@ -744,6 +755,7 @@ mod imp {
                 buffers,
                 registered,
                 tainted: false,
+                in_flight: None,
                 next_user_data: 1,
             })
         }
@@ -758,7 +770,7 @@ mod imp {
             &self.buffers[idx][..len]
         }
 
-        fn submit_and_wait(&mut self, sqe: IoUringSqe) -> io::Result<i32> {
+        fn submit_sqe(&mut self, sqe: IoUringSqe) -> io::Result<()> {
             if self.tainted {
                 return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
             }
@@ -782,7 +794,10 @@ mod imp {
                 ptr::write(sq_array.add(index as usize), index);
                 sq_tail.store(tail.wrapping_add(1), Ordering::Release);
 
-                let mut enter_flags = IORING_ENTER_GETEVENTS;
+                // Never pass `min_complete > 0` or `IORING_ENTER_GETEVENTS`: CQE reaping
+                // is driven asynchronously via `AsyncFd::readable()` so Tokio worker
+                // threads never block inside `io_uring_enter`.
+                let mut enter_flags = 0u32;
                 let mut to_submit = 1u32;
                 if self.sqpoll {
                     let sq_flags =
@@ -793,12 +808,21 @@ mod imp {
                         to_submit = 0;
                     }
                 }
-                if let Err(err) = sys_io_uring_enter(self.fd.as_raw_fd(), to_submit, 1, enter_flags)
-                {
-                    self.tainted = true;
-                    return Err(err);
+                if to_submit > 0 || enter_flags != 0 {
+                    if let Err(err) =
+                        sys_io_uring_enter(self.fd.as_raw_fd(), to_submit, 0, enter_flags)
+                    {
+                        self.tainted = true;
+                        return Err(err);
+                    }
                 }
+            }
+            self.in_flight = Some(sqe.user_data);
+            Ok(())
+        }
 
+        fn try_reap(&mut self, expected_user_data: u64) -> io::Result<Option<i32>> {
+            unsafe {
                 let cq_base = self.cq_base();
                 let cq_head = &*(cq_base.add(self.cq_off.head as usize) as *const AtomicU32);
                 let cq_tail = &*(cq_base.add(self.cq_off.tail as usize) as *const AtomicU32);
@@ -807,43 +831,102 @@ mod imp {
 
                 let c_head = cq_head.load(Ordering::Relaxed);
                 if c_head == cq_tail.load(Ordering::Acquire) {
-                    self.tainted = true;
-                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                    return Ok(None);
                 }
                 let cqe = ptr::read(cqes.add((c_head & cq_mask) as usize));
                 cq_head.store(c_head.wrapping_add(1), Ordering::Release);
-                if cqe.user_data != sqe.user_data {
+                if cqe.user_data != expected_user_data {
                     self.tainted = true;
                     return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
                 }
-                Ok(cqe.res)
+                self.in_flight = None;
+                Ok(Some(cqe.res))
             }
         }
 
-        fn read_once(&mut self, fd: RawFd, buf_idx: usize, max_len: usize) -> io::Result<usize> {
-            let buf = &mut self.buffers[buf_idx];
-            let len = max_len.min(buf.len());
+        fn cancel_in_flight(&mut self) {
+            let Some(target) = self.in_flight.take() else {
+                return;
+            };
+            self.tainted = true;
+            let cancel_ud = self.next_user_data;
+            self.next_user_data = self.next_user_data.wrapping_add(1);
+            let sqe = IoUringSqe {
+                opcode: IORING_OP_ASYNC_CANCEL,
+                addr: target,
+                user_data: cancel_ud,
+                ..Default::default()
+            };
+            unsafe {
+                let sq_head =
+                    &*(self.sq_ring.ptr.add(self.sq_off.head as usize) as *const AtomicU32);
+                let sq_tail =
+                    &*(self.sq_ring.ptr.add(self.sq_off.tail as usize) as *const AtomicU32);
+                let sq_mask = *(self.sq_ring.ptr.add(self.sq_off.ring_mask as usize) as *const u32);
+                let sq_array = self.sq_ring.ptr.add(self.sq_off.array as usize) as *mut u32;
+                let head = sq_head.load(Ordering::Acquire);
+                let tail = sq_tail.load(Ordering::Relaxed);
+                if tail.wrapping_sub(head) < self.sq_entries {
+                    let index = tail & sq_mask;
+                    let sqe_slot = (self.sqes.ptr as *mut IoUringSqe).add(index as usize);
+                    ptr::write(sqe_slot, sqe);
+                    ptr::write(sq_array.add(index as usize), index);
+                    sq_tail.store(tail.wrapping_add(1), Ordering::Release);
+                    let _ = sys_io_uring_enter(self.fd.as_raw_fd(), 1, 0, 0);
+                }
+            }
+        }
+
+        async fn submit_and_await(
+            &mut self,
+            async_fd: &AsyncFd<RawFd>,
+            sqe: IoUringSqe,
+        ) -> io::Result<i32> {
+            let user_data = sqe.user_data;
+            self.submit_sqe(sqe)?;
+            loop {
+                if let Some(res) = self.try_reap(user_data)? {
+                    return Ok(res);
+                }
+                let mut guard = async_fd.readable().await?;
+                if let Some(res) = self.try_reap(user_data)? {
+                    return Ok(res);
+                }
+                guard.clear_ready();
+            }
+        }
+
+        async fn read_once_async(
+            &mut self,
+            async_fd: &AsyncFd<RawFd>,
+            fd: RawFd,
+            buf_idx: usize,
+            max_len: usize,
+        ) -> io::Result<usize> {
+            let len = max_len.min(self.buffers[buf_idx].len());
             if len == 0 {
                 return Ok(0);
             }
+            let addr = self.buffers[buf_idx].as_mut_ptr() as u64;
+            let registered = self.registered;
             loop {
                 let user_data = self.next_user_data;
                 self.next_user_data = self.next_user_data.wrapping_add(1);
                 let sqe = IoUringSqe {
-                    opcode: if self.registered {
+                    opcode: if registered {
                         IORING_OP_READ_FIXED
                     } else {
                         IORING_OP_READ
                     },
                     fd,
                     off: u64::MAX, // current stream offset (-1)
-                    addr: buf.as_mut_ptr() as u64,
+                    addr,
                     len: len as u32,
                     user_data,
-                    buf_index: if self.registered { buf_idx as u16 } else { 0 },
+                    buf_index: if registered { buf_idx as u16 } else { 0 },
                     ..Default::default()
                 };
-                let res = self.submit_and_wait(sqe)?;
+                let res = self.submit_and_await(async_fd, sqe).await?;
                 if res < 0 {
                     let err = io::Error::from_raw_os_error(-res);
                     if err.kind() == ErrorKind::Interrupted {
@@ -855,36 +938,38 @@ mod imp {
             }
         }
 
-        fn write_once(
+        async fn write_once_async(
             &mut self,
+            async_fd: &AsyncFd<RawFd>,
             fd: RawFd,
             buf_idx: usize,
             offset: usize,
             len: usize,
         ) -> io::Result<usize> {
-            let buf = &self.buffers[buf_idx];
-            let clamped = len.min(buf.len().saturating_sub(offset));
+            let clamped = len.min(self.buffers[buf_idx].len().saturating_sub(offset));
             if clamped == 0 {
                 return Ok(0);
             }
+            let addr = unsafe { self.buffers[buf_idx].as_ptr().add(offset) } as u64;
+            let registered = self.registered;
             loop {
                 let user_data = self.next_user_data;
                 self.next_user_data = self.next_user_data.wrapping_add(1);
                 let sqe = IoUringSqe {
-                    opcode: if self.registered {
+                    opcode: if registered {
                         IORING_OP_WRITE_FIXED
                     } else {
                         IORING_OP_WRITE
                     },
                     fd,
                     off: u64::MAX,
-                    addr: unsafe { buf.as_ptr().add(offset) } as u64,
+                    addr,
                     len: clamped as u32,
                     user_data,
-                    buf_index: if self.registered { buf_idx as u16 } else { 0 },
+                    buf_index: if registered { buf_idx as u16 } else { 0 },
                     ..Default::default()
                 };
-                let res = self.submit_and_wait(sqe)?;
+                let res = self.submit_and_await(async_fd, sqe).await?;
                 if res < 0 {
                     let err = io::Error::from_raw_os_error(-res);
                     if err.kind() == ErrorKind::Interrupted {
@@ -899,6 +984,7 @@ mod imp {
 
     impl Drop for Ring {
         fn drop(&mut self) {
+            self.cancel_in_flight();
             if self.registered {
                 let _ = sys_io_uring_register(
                     self.fd.as_raw_fd(),
@@ -918,46 +1004,70 @@ mod imp {
         mut written: impl FnMut(usize),
     ) -> io::Result<Transfer> {
         let ring = ring_lease.as_mut();
+        // Register the ring fd with the current Tokio reactor only for the lifetime
+        // of this copy call; `async_fd` drops (deregistering from epoll) before
+        // `ring_lease` drops, keeping pooled rings runtime-agnostic.
+        let async_fd = AsyncFd::with_interest(ring.fd.as_raw_fd(), Interest::READABLE)?;
         let buf_cap = ring.buffers[0].len();
         loop {
             let chunk = shaper
                 .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
                 .map_or(buf_cap, |limit| limit.min(buf_cap).max(1));
 
-            let read_n = match input
-                .async_io(Interest::READABLE, || {
-                    ring.read_once(input.as_raw_fd(), 0, chunk)
-                })
-                .await
-            {
-                Ok(0) => return Ok(Transfer::Complete),
-                Ok(n) => n,
-                Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
-                Err(err) => return Err(err),
+            let read_n = loop {
+                match ring
+                    .read_once_async(&async_fd, input.as_raw_fd(), 0, chunk)
+                    .await
+                {
+                    Ok(0) => return Ok(Transfer::Complete),
+                    Ok(n) => break n,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        input.readable().await?;
+                    }
+                    Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
+                    Err(err) => return Err(err),
+                }
             };
 
             let mut offset = 0usize;
+            let mut burst = 0usize;
             while offset < read_n {
                 let remaining = read_n - offset;
-                let n = match output
-                    .async_io(Interest::WRITABLE, || {
-                        ring.write_once(output.as_raw_fd(), 0, offset, remaining)
-                    })
+                let n = match ring
+                    .write_once_async(&async_fd, output.as_raw_fd(), 0, offset, remaining)
                     .await
                 {
-                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                    Ok(0) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        return Err(ErrorKind::WriteZero.into());
+                    }
                     Ok(n) => n,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        output.writable().await?;
+                        continue;
+                    }
                     Err(err) if unsupported(&err) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
                         return Ok(Transfer::Buffered(
                             ring.buffer_slice(0, read_n)[offset..].to_vec(),
                         ));
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        return Err(err);
+                    }
                 };
                 offset += n;
+                burst += n;
             }
-            if read_n != 0 {
-                written(read_n);
+            if burst != 0 {
+                written(burst);
             }
 
             if let Some((meter, uplink)) = shaper {

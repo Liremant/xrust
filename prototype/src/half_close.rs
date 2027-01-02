@@ -93,6 +93,9 @@ thread_local! {
     static LARGE_COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
     /// Initialised buffers of [`RELAY_BUFFER_LEN`], kept so as not to zero them per read.
     static PLAIN_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    /// Empty scratch buffers with capacity `RELAY_BUFFER_LEN..=2 * RELAY_BUFFER_LEN`,
+    /// reused without zero-filling on idle pauses.
+    static SCRATCH_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn take_copy_buf(cap: usize) -> BytesMut {
@@ -150,6 +153,33 @@ pub fn take_buffer() -> Vec<u8> {
 pub fn give_buffer(buffer: Vec<u8>) {
     if buffer.len() == RELAY_BUFFER_LEN {
         let _ = PLAIN_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < LARGE_COPY_POOL_LIMIT {
+                pool.push(buffer);
+            }
+        });
+    }
+}
+
+/// An empty scratch buffer with at least [`RELAY_BUFFER_LEN`] capacity for a
+/// caller that appends encoded bytes; return it with [`give_scratch_buf`]
+/// whenever it would sit idle.
+pub fn take_scratch_buf() -> Vec<u8> {
+    SCRATCH_BUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .map(|mut buf| {
+            buf.clear();
+            buf
+        })
+        .unwrap_or_else(|| Vec::with_capacity(RELAY_BUFFER_LEN))
+}
+
+/// Returns a scratch buffer from [`take_scratch_buf`] to its pool without zeroing it.
+pub fn give_scratch_buf(mut buffer: Vec<u8>) {
+    let cap = buffer.capacity();
+    if (RELAY_BUFFER_LEN..=RELAY_BUFFER_LEN * 2).contains(&cap) {
+        buffer.clear();
+        let _ = SCRATCH_BUF_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < LARGE_COPY_POOL_LIMIT {
                 pool.push(buffer);
@@ -752,5 +782,19 @@ mod tests {
         join::<io::Error, _, _>(async { Ok(()) }, async { Ok(()) }, Progress::default())
             .await
             .expect("both halves completed");
+    }
+
+    #[test]
+    fn scratch_buf_pool_reuses_empty_capacity_without_zeroing() {
+        let mut buf = take_scratch_buf();
+        assert_eq!(buf.len(), 0);
+        assert!(buf.capacity() >= RELAY_BUFFER_LEN);
+        buf.extend_from_slice(b"hello");
+        let ptr = buf.as_ptr() as usize;
+        give_scratch_buf(buf);
+        let reused = take_scratch_buf();
+        assert_eq!(reused.len(), 0);
+        assert_eq!(reused.as_ptr() as usize, ptr);
+        give_scratch_buf(reused);
     }
 }
