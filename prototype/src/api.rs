@@ -162,6 +162,7 @@ impl Api {
                     if let Some(client) = users.remove(&id) {
                         client.user.cancel();
                     }
+                    drop(users);
                     self.state.stats.remove_user(&stored);
                 }
             }
@@ -415,6 +416,7 @@ impl Api {
                 client.user.cancel();
             }
         }
+        self.state.removed_users.write().unwrap().remove(&tag);
         if !is_dynamic {
             // A configured inbound is still in the file, so a later reload
             // starts it again; until then ListInbounds must hide it.
@@ -2707,7 +2709,7 @@ impl HandlerService for Api {
                 }
                 let id = uuid::Uuid::parse_str(&account.id)
                     .map_err(|_| Status::invalid_argument("invalid UUID"))?;
-                let client = Client::new(user.email.clone(), &account.flow)
+                let mut client = Client::new(user.email.clone(), &account.flow)
                     .map_err(|_| Status::invalid_argument("invalid account"))?
                     .with_id(id)
                     .with_reverse_tag(reverse_tag)
@@ -2744,16 +2746,20 @@ impl HandlerService for Api {
                         Status::already_exists("reverse tag conflicts with outbound")
                     })?;
                 }
-                users.write().unwrap().insert(key, client);
-                if let Some(removed) = self
-                    .state
-                    .removed_users
-                    .write()
-                    .unwrap()
-                    .get_mut(&request.tag)
-                {
-                    removed.remove(&key);
+                let was_removed_from_config = {
+                    let mut removed_map = self.state.removed_users.write().unwrap();
+                    let removed = removed_map
+                        .get_mut(&request.tag)
+                        .is_some_and(|set| set.remove(&key));
+                    if removed && removed_map.get(&request.tag).is_some_and(HashSet::is_empty) {
+                        removed_map.remove(&request.tag);
+                    }
+                    removed
+                };
+                if was_removed_from_config {
+                    client = client.with_from_config(true);
                 }
+                users.write().unwrap().insert(key, client);
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&op.value)?.email;
@@ -2775,14 +2781,16 @@ impl HandlerService for Api {
                         {
                             router.prune_vless_portals(&self.state);
                         }
+                        if user.is_from_config() {
+                            self.state
+                                .removed_users
+                                .write()
+                                .unwrap()
+                                .entry(request.tag.clone())
+                                .or_default()
+                                .insert(id);
+                        }
                     }
-                    self.state
-                        .removed_users
-                        .write()
-                        .unwrap()
-                        .entry(request.tag.clone())
-                        .or_default()
-                        .insert(id);
                     self.state.stats.remove_user(&email);
                 }
             }
@@ -2801,26 +2809,27 @@ impl HandlerService for Api {
             if let Some(error) = shadowsocks_user_listing_error(&users, modern) {
                 return Err(error);
             }
-            let users = users
-                .read()
-                .unwrap()
-                .values()
-                .filter(|client| {
-                    request.email.is_empty()
-                        || client.user.email.eq_ignore_ascii_case(&request.email)
-                })
-                .map(|client| User {
-                    level: 0,
-                    email: client.user.email.clone(),
-                    account: Some({
-                        let (kind, value) = client.typed_account();
-                        TypedMessage {
-                            r#type: kind.into(),
-                            value,
-                        }
-                    }),
-                })
-                .collect();
+            let to_proto = |client: &crate::shadowsocks::Client| User {
+                level: 0,
+                email: client.user.email.clone(),
+                account: Some({
+                    let (kind, value) = client.typed_account();
+                    TypedMessage {
+                        r#type: kind.into(),
+                        value,
+                    }
+                }),
+            };
+            let users = users.read().unwrap();
+            let users = if request.email.is_empty() {
+                users.values().map(to_proto).collect()
+            } else {
+                users
+                    .keys_with_email(&request.email, true)
+                    .filter_map(|key| users.get(key))
+                    .map(to_proto)
+                    .collect()
+            };
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
         if !self.is_removed(&request.tag)
@@ -2832,59 +2841,63 @@ impl HandlerService for Api {
                 .get(&request.tag)
                 .cloned()
         {
-            let users = users
-                .read()
-                .unwrap()
-                .values()
-                .filter(|client| {
-                    request.email.is_empty()
-                        || client.user.email.eq_ignore_ascii_case(&request.email)
-                })
-                .map(|client| User {
-                    level: 0,
-                    email: client.user.email.clone(),
-                    account: Some(TypedMessage {
-                        r#type: crate::hysteria::ACCOUNT_TYPE.into(),
-                        value: crate::hysteria::Account {
-                            auth: client.auth.clone(),
-                        }
-                        .encode_to_vec(),
-                    }),
-                })
-                .collect();
+            let to_proto = |client: &crate::hysteria::Client| User {
+                level: 0,
+                email: client.user.email.clone(),
+                account: Some(TypedMessage {
+                    r#type: crate::hysteria::ACCOUNT_TYPE.into(),
+                    value: crate::hysteria::Account {
+                        auth: client.auth.clone(),
+                    }
+                    .encode_to_vec(),
+                }),
+            };
+            let users = users.read().unwrap();
+            let users = if request.email.is_empty() {
+                users.values().map(to_proto).collect()
+            } else {
+                users
+                    .keys_with_email(&request.email, true)
+                    .filter_map(|key| users.get(key))
+                    .map(to_proto)
+                    .collect()
+            };
             return Ok(Response::new(GetInboundUserResponse { users }));
         }
         let inbound_arc = self.inbound(&request.tag)?;
         let inbound = inbound_arc.read().unwrap();
-        let users = inbound
-            .iter()
-            .filter(|(_, user)| {
-                request.email.is_empty() || user.email.eq_ignore_ascii_case(&request.email)
-            })
-            .map(|(_, user)| {
-                let account = Account {
-                    id: user.id.to_string(),
-                    reverse: user.reverse_tag.clone().map(|tag| handler::Reverse {
-                        tag,
-                        ..Default::default()
-                    }),
-                    flow: if user.vision {
-                        VISION.into()
-                    } else {
-                        String::new()
-                    },
+        let to_proto = |user: &Client| {
+            let account = Account {
+                id: user.id.to_string(),
+                reverse: user.reverse_tag.clone().map(|tag| handler::Reverse {
+                    tag,
                     ..Default::default()
-                };
-                User {
-                    level: 0,
-                    email: user.email.clone(),
-                    account: Some(TypedMessage {
-                        r#type: "xray.proxy.vless.Account".into(),
-                        value: account.encode_to_vec(),
-                    }),
-                }
-            })
-            .collect();
+                }),
+                flow: if user.vision {
+                    VISION.into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            };
+            User {
+                level: 0,
+                email: user.email.clone(),
+                account: Some(TypedMessage {
+                    r#type: "xray.proxy.vless.Account".into(),
+                    value: account.encode_to_vec(),
+                }),
+            }
+        };
+        let users = if request.email.is_empty() {
+            inbound.values().map(to_proto).collect()
+        } else {
+            inbound
+                .keys_with_email(&request.email, true)
+                .filter_map(|key| inbound.get(key))
+                .map(to_proto)
+                .collect()
+        };
         Ok(Response::new(GetInboundUserResponse { users }))
     }
 
@@ -3287,7 +3300,11 @@ impl StatsService for Api {
         request: Request<GetStatsRequest>,
     ) -> Result<Response<GetStatsResponse>, Status> {
         let name = request.into_inner().name;
-        let count = self.online_of(&name)?.len();
+        let count = self
+            .state
+            .stats
+            .online_ip_count(online_user(&name)?)
+            .ok_or_else(|| Status::not_found(format!("{name} not found.")))?;
         Ok(make_stat(name, count as i64))
     }
 
@@ -3321,35 +3338,25 @@ impl StatsService for Api {
         request: Request<GetUsersStatsRequest>,
     ) -> Result<Response<GetUsersStatsResponse>, Status> {
         let request = request.into_inner();
-        let mut users = std::collections::HashMap::new();
-        for (email, ips) in self.state.stats.online() {
-            let ips = ips
-                .into_iter()
-                .map(|(ip, last_seen)| OnlineIpEntry { ip, last_seen })
-                .collect();
-            users.insert(
-                email.clone(),
-                UserStat {
-                    email,
-                    ips,
-                    traffic: request.include_traffic.then(Default::default),
-                },
-            );
-        }
-        if request.include_traffic {
-            let counters = &self.state.stats.counters;
-            for (email, user) in &mut users {
-                let traffic = user.traffic.get_or_insert_default();
-                let read =
-                    |direction| counters.read_traffic("user", email, direction, request.reset);
-                traffic.uplink = read("uplink").unwrap_or_default();
-                traffic.downlink = read("downlink").unwrap_or_default();
-            }
-            // Also include offline users who still have unread traffic so short-lived
-            // sessions are not lost between panel polls.
-            let mut offline_traffic: std::collections::HashMap<String, (i64, i64)> =
-                std::collections::HashMap::new();
-            counters.for_each(|name, counter| {
+        let include_traffic = request.include_traffic;
+        let mut users: HashMap<Arc<str>, UserStat> = HashMap::new();
+        self.state.stats.for_each_online(|email, ip, last_seen| {
+            let user = users.entry(email.clone()).or_insert_with(|| UserStat {
+                email: email.as_ref().to_owned(),
+                ips: Vec::with_capacity(1),
+                traffic: include_traffic.then(Default::default),
+            });
+            user.ips.push(OnlineIpEntry {
+                ip: crate::state::online_address(&ip),
+                last_seen,
+            });
+        });
+        let out = if include_traffic {
+            // Single 16-shard pass populates both online users and offline users
+            // who still have unread traffic so short-lived sessions are not lost
+            // between panel polls.
+            let mut offline_traffic: HashMap<String, (i64, i64)> = HashMap::new();
+            self.state.stats.counters.for_each(|name, counter| {
                 let Some(rest) = name.strip_prefix("user>>>") else {
                     return;
                 };
@@ -3361,33 +3368,49 @@ impl StatsService for Api {
                     } else {
                         return;
                     };
-                if email.is_empty() || users.contains_key(email) {
+                if email.is_empty() {
+                    return;
+                }
+                if let Some(user) = users.get_mut(email) {
+                    let value = read_counter(counter, request.reset);
+                    let traffic = user.traffic.get_or_insert_default();
+                    if is_uplink {
+                        traffic.uplink = value;
+                    } else {
+                        traffic.downlink = value;
+                    }
                     return;
                 }
                 let value = read_counter(counter, request.reset);
                 if value != 0 {
-                    let entry = offline_traffic.entry(email.to_owned()).or_default();
-                    if is_uplink {
-                        entry.0 = value;
+                    if let Some(entry) = offline_traffic.get_mut(email) {
+                        if is_uplink {
+                            entry.0 = value;
+                        } else {
+                            entry.1 = value;
+                        }
                     } else {
-                        entry.1 = value;
+                        let entry = if is_uplink { (value, 0) } else { (0, value) };
+                        offline_traffic.insert(email.to_owned(), entry);
                     }
                 }
             });
-            for (email, (uplink, downlink)) in offline_traffic {
-                users.insert(
-                    email.clone(),
-                    UserStat {
+            let mut out = Vec::with_capacity(users.len() + offline_traffic.len());
+            out.extend(users.into_values());
+            out.extend(
+                offline_traffic
+                    .into_iter()
+                    .map(|(email, (uplink, downlink))| UserStat {
                         email,
                         ips: Vec::new(),
                         traffic: Some(stats::TrafficUserStat { uplink, downlink }),
-                    },
-                );
-            }
-        }
-        Ok(Response::new(GetUsersStatsResponse {
-            users: users.into_values().collect(),
-        }))
+                    }),
+            );
+            out
+        } else {
+            users.into_values().collect()
+        };
+        Ok(Response::new(GetUsersStatsResponse { users: out }))
     }
 }
 
@@ -3446,11 +3469,29 @@ fn parse_proc_status(status: &str) -> (u64, u64, u32) {
 fn process_sys_stats() -> (u64, u64, u32) {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            return parse_proc_status(&status);
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        const SYS_STATS_CACHE_TTL: Duration = Duration::from_millis(500);
+        static CACHE: Mutex<Option<(Instant, (u64, u64, u32))>> = Mutex::new(None);
+
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some((captured_at, stats)) = *guard
+            && now.saturating_duration_since(captured_at) < SYS_STATS_CACHE_TTL
+        {
+            return stats;
         }
+        let stats = std::fs::read_to_string("/proc/self/status")
+            .map(|status| parse_proc_status(&status))
+            .unwrap_or((0, 0, 0));
+        *guard = Some((now, stats));
+        stats
     }
-    (0, 0, 0)
+    #[cfg(not(target_os = "linux"))]
+    {
+        (0, 0, 0)
+    }
 }
 
 #[cfg(test)]
@@ -6373,5 +6414,127 @@ Threads:\t16
         .unwrap()
         .into_inner();
         assert!(resp2.users.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_inbound_users_indexed_email_lookup_matches_case_insensitively() {
+        let mut users = HashMap::new();
+        let alice_id = uuid::Uuid::new_v4();
+        let bob_id = uuid::Uuid::new_v4();
+        users.insert(
+            user_key(alice_id),
+            Client::new("Alice@Example.com".into(), VISION)
+                .unwrap()
+                .with_id(alice_id),
+        );
+        users.insert(
+            user_key(bob_id),
+            Client::new("bob@example.com".into(), "")
+                .unwrap()
+                .with_id(bob_id),
+        );
+        let service = test_api(users);
+
+        // Case-insensitive indexed lookup hits only Alice.
+        let matched = HandlerService::get_inbound_users(
+            &service,
+            Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(matched.users.len(), 1);
+        assert_eq!(matched.users[0].email, "Alice@Example.com");
+
+        // Unknown email returns empty.
+        let missed = HandlerService::get_inbound_users(
+            &service,
+            Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: "nobody@example.com".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(missed.users.is_empty());
+
+        // Empty email returns all users.
+        let all = HandlerService::get_inbound_users(
+            &service,
+            Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: String::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(all.users.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn removed_users_avoids_dynamic_leak_and_tracks_config_readd_remove() {
+        let cfg_id = uuid::Uuid::new_v4();
+        let cfg_key = user_key(cfg_id);
+        let dyn_id = uuid::Uuid::new_v4();
+        let mut initial = HashMap::new();
+        initial.insert(
+            cfg_key,
+            Client::new("cfg@test".into(), "").unwrap().with_id(cfg_id),
+        );
+        let api = test_api(initial);
+
+        // Add and remove a purely dynamic user -> must NOT leak into removed_users.
+        api.alter_inbound(Request::new(add_vless_req(
+            "vless-in", "dyn@test", dyn_id, "",
+        )))
+        .await
+        .unwrap();
+        api.alter_inbound(Request::new(remove_user_req("vless-in", "dyn@test")))
+            .await
+            .unwrap();
+        assert!(api.state.removed_users.read().unwrap().is_empty());
+
+        // Remove config user -> recorded in removed_users.
+        api.alter_inbound(Request::new(remove_user_req("vless-in", "cfg@test")))
+            .await
+            .unwrap();
+        assert_eq!(
+            api.state.removed_users.read().unwrap().get("vless-in"),
+            Some(&HashSet::from([cfg_key]))
+        );
+
+        // Re-adding config user clears removed_users (including empty outer entry)
+        // and preserves from_config = true on the newly added dynamic user.
+        api.alter_inbound(Request::new(add_vless_req(
+            "vless-in", "cfg@test", cfg_id, "",
+        )))
+        .await
+        .unwrap();
+        assert!(api.state.removed_users.read().unwrap().is_empty());
+        {
+            let inbound = api.inbound("vless-in").unwrap();
+            let guard = inbound.read().unwrap();
+            let stored = guard.get(&cfg_key).unwrap();
+            assert!(stored.is_dynamic());
+            assert!(stored.is_from_config());
+        }
+
+        // Removing the re-added config user again still records it in removed_users.
+        api.alter_inbound(Request::new(remove_user_req("vless-in", "cfg@test")))
+            .await
+            .unwrap();
+        assert_eq!(
+            api.state.removed_users.read().unwrap().get("vless-in"),
+            Some(&HashSet::from([cfg_key]))
+        );
+
+        // Removing the listener clears its removed_users entry.
+        api.remove_listener("vless-in".into()).await.unwrap();
+        assert!(api.state.removed_users.read().unwrap().is_empty());
     }
 }

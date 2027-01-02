@@ -30,7 +30,7 @@ pub const DEFAULT_BUF_SIZE: usize = 64 * 1024;
 /// Maximum number of fixed registered buffers per ring.
 pub const MAX_REGISTERED_BUFFERS: usize = 64;
 /// Default number of fixed registered buffers per ring.
-pub const DEFAULT_REGISTERED_BUFFERS: usize = 2;
+pub const DEFAULT_REGISTERED_BUFFERS: usize = 1;
 
 /// Configuration for the experimental `io_uring` relay path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,9 +261,20 @@ pub async fn copy_shaped(
 }
 
 /// Bidirectional TCP relay using the process-wide `IoUringConfig`, automatically
-/// falling back to `crate::splice::copy_tcp` or `crate::half_close::copy`.
+/// falling back to `crate::splice::copy_tcp_splice_only` or `crate::half_close::copy`.
 pub async fn copy_tcp(a: &mut TcpStream, b: &mut TcpStream, idle: Duration) -> io::Result<Backend> {
-    copy_tcp_with_config(a, b, idle, global_config()).await
+    copy_tcp_with_half_close(a, b, idle, crate::half_close::IDLE_AFTER_FIN).await
+}
+
+/// Bidirectional TCP relay using the process-wide `IoUringConfig` and explicit
+/// half-close timeout.
+pub async fn copy_tcp_with_half_close(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    idle: Duration,
+    half_close_timeout: Duration,
+) -> io::Result<Backend> {
+    copy_tcp_with_config_and_half_close(a, b, idle, half_close_timeout, global_config()).await
 }
 
 /// Bidirectional TCP relay with an explicit [`IoUringConfig`].
@@ -273,40 +284,60 @@ pub async fn copy_tcp_with_config(
     idle: Duration,
     config: &IoUringConfig,
 ) -> io::Result<Backend> {
+    copy_tcp_with_config_and_half_close(a, b, idle, crate::half_close::IDLE_AFTER_FIN, config).await
+}
+
+/// Bidirectional TCP relay with explicit [`IoUringConfig`] and half-close timeout.
+pub async fn copy_tcp_with_config_and_half_close(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    idle: Duration,
+    half_close_timeout: Duration,
+    config: &IoUringConfig,
+) -> io::Result<Backend> {
     if config.enabled && kernel_supported() {
         let cfg = config.sanitized();
-        if imp::try_copy_tcp(a, b, idle, &cfg).await? {
+        if imp::try_copy_tcp(a, b, idle, half_close_timeout, &cfg).await? {
             return Ok(Backend::IoUring);
         }
     }
     if crate::splice::enabled() {
-        crate::splice::copy_tcp(a, b, idle).await?;
+        crate::splice::copy_tcp_splice_only(a, b, idle, half_close_timeout).await?;
         return Ok(Backend::Splice);
     }
-    copy_tcp_tokio(a, b, idle).await?;
+    copy_tcp_tokio(a, b, idle, half_close_timeout).await?;
     Ok(Backend::TokioCopy)
 }
 
-async fn copy_tcp_tokio(a: &mut TcpStream, b: &mut TcpStream, idle: Duration) -> io::Result<()> {
+async fn copy_tcp_tokio(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    idle: Duration,
+    half_close_timeout: Duration,
+) -> io::Result<()> {
     let (mut a_read, mut a_write) = a.split();
     let (mut b_read, mut b_write) = b.split();
     let progress = crate::half_close::Progress::default();
     let up_progress = progress.clone();
     let up = async {
-        let mut reader = up_progress.reader(&mut a_read);
-        crate::half_close::copy(&mut reader, &mut b_write).await?;
+        crate::half_close::copy_progress(&mut a_read, &mut b_write, up_progress).await?;
         let _ = b_write.shutdown().await;
         Ok::<_, io::Error>(())
     };
     let down_progress = progress.clone();
     let down = async {
-        let mut reader = down_progress.reader(&mut b_read);
-        crate::half_close::copy(&mut reader, &mut a_write).await?;
+        crate::half_close::copy_progress(&mut b_read, &mut a_write, down_progress).await?;
         let _ = a_write.shutdown().await;
         Ok::<_, io::Error>(())
     };
     crate::half_close::until_idle(
-        crate::half_close::join(up, down, progress.clone()),
+        crate::half_close::join_with_timeouts(
+            up,
+            down,
+            progress.clone(),
+            half_close_timeout,
+            half_close_timeout,
+        ),
         progress,
         idle,
     )
@@ -325,12 +356,14 @@ where
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::cell::RefCell;
     use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
+    use tokio::io::unix::AsyncFd;
     use tokio::io::{AsyncWriteExt, Interest};
     use tokio::net::TcpStream;
 
@@ -339,7 +372,6 @@ mod imp {
     // Linux io_uring ABI constants (from <linux/io_uring.h>).
     const IORING_SETUP_SQPOLL: u32 = 1 << 1;
     const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
-    const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
     const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
     const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
 
@@ -352,6 +384,7 @@ mod imp {
 
     const IORING_OP_READ_FIXED: u8 = 4;
     const IORING_OP_WRITE_FIXED: u8 = 5;
+    const IORING_OP_ASYNC_CANCEL: u8 = 14;
     const IORING_OP_READ: u8 = 22;
     const IORING_OP_WRITE: u8 = 23;
 
@@ -557,6 +590,11 @@ mod imp {
 
     /// Minimal, zero-dependency Linux `io_uring` instance with optional fixed
     /// buffer registration.
+    ///
+    /// **Drop order invariant**: `Drop::drop` runs `IORING_UNREGISTER_BUFFERS`
+    /// while `fd` and `buffers` are still alive, then fields drop in
+    /// declaration order (`fd` closed -> mmap regions unmapped -> `buffers`
+    /// freed), ensuring the kernel never accesses freed user memory.
     struct Ring {
         fd: OwnedFd,
         sq_ring: MmapRegion,
@@ -564,10 +602,71 @@ mod imp {
         sqes: MmapRegion,
         sq_off: IoSqringOffsets,
         cq_off: IoCqringOffsets,
+        sq_entries: u32,
         sqpoll: bool,
-        buffers: Vec<Vec<u8>>,
+        req_entries: u32,
+        req_sqpoll: bool,
+        req_buf_size: usize,
+        req_registered: bool,
+        buffers: Vec<Box<[u8]>>,
         registered: bool,
+        tainted: bool,
+        in_flight: Option<u64>,
         next_user_data: u64,
+    }
+
+    /// Bounded per-worker-thread ring pool (no cross-core mutex contention).
+    const RING_POOL_LIMIT: usize = 8;
+
+    thread_local! {
+        static RING_POOL: RefCell<Vec<Ring>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct RingLease(Option<Ring>);
+
+    impl RingLease {
+        fn acquire(config: &IoUringConfig) -> io::Result<Self> {
+            let cfg = config.sanitized();
+            let req_registered = cfg.registered_buffers > 0;
+            let reused = RING_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                pool.iter()
+                    .position(|r| {
+                        r.req_entries == cfg.ring_entries
+                            && r.req_sqpoll == cfg.sqpoll
+                            && r.req_buf_size == cfg.buf_size
+                            && r.req_registered == req_registered
+                    })
+                    .map(|idx| pool.swap_remove(idx))
+            });
+            let ring = match reused {
+                Some(r) => r,
+                None => Ring::new(&cfg)?,
+            };
+            Ok(Self(Some(ring)))
+        }
+
+        fn as_mut(&mut self) -> &mut Ring {
+            self.0.as_mut().expect("active io_uring lease")
+        }
+    }
+
+    impl Drop for RingLease {
+        fn drop(&mut self) {
+            if let Some(mut ring) = self.0.take() {
+                if ring.in_flight.is_some() {
+                    ring.cancel_in_flight();
+                }
+                if !ring.tainted {
+                    let _ = RING_POOL.try_with(|pool| {
+                        let mut pool = pool.borrow_mut();
+                        if pool.len() < RING_POOL_LIMIT {
+                            pool.push(ring);
+                        }
+                    });
+                }
+            }
+        }
     }
 
     impl Ring {
@@ -614,9 +713,11 @@ mod imp {
             let sqes_len = (params.sq_entries as usize) * size_of::<IoUringSqe>();
             let sqes = MmapRegion::map(fd.as_raw_fd(), sqes_len, IORING_OFF_SQES)?;
 
-            let buf_count = cfg.registered_buffers.max(1);
-            let mut buffers: Vec<Vec<u8>> =
-                (0..buf_count).map(|_| vec![0u8; cfg.buf_size]).collect();
+            // Each ring only uses buffer index 0 in copy_shaped; avoid pinning unused fixed buffers.
+            let buf_count = 1usize;
+            let mut buffers: Vec<Box<[u8]>> = (0..buf_count)
+                .map(|_| vec![0u8; cfg.buf_size].into_boxed_slice())
+                .collect();
             let mut registered = false;
             if cfg.registered_buffers > 0 {
                 let iovecs: Vec<libc::iovec> = buffers
@@ -645,9 +746,16 @@ mod imp {
                 sqes,
                 sq_off: params.sq_off,
                 cq_off: params.cq_off,
+                sq_entries: params.sq_entries,
                 sqpoll,
+                req_entries: cfg.ring_entries,
+                req_sqpoll: cfg.sqpoll,
+                req_buf_size: cfg.buf_size,
+                req_registered: cfg.registered_buffers > 0,
                 buffers,
                 registered,
+                tainted: false,
+                in_flight: None,
                 next_user_data: 1,
             })
         }
@@ -662,21 +770,34 @@ mod imp {
             &self.buffers[idx][..len]
         }
 
-        fn submit_and_wait(&mut self, sqe: IoUringSqe) -> io::Result<i32> {
+        fn submit_sqe(&mut self, sqe: IoUringSqe) -> io::Result<()> {
+            if self.tainted {
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
             unsafe {
+                let sq_head =
+                    &*(self.sq_ring.ptr.add(self.sq_off.head as usize) as *const AtomicU32);
                 let sq_tail =
                     &*(self.sq_ring.ptr.add(self.sq_off.tail as usize) as *const AtomicU32);
                 let sq_mask = *(self.sq_ring.ptr.add(self.sq_off.ring_mask as usize) as *const u32);
                 let sq_array = self.sq_ring.ptr.add(self.sq_off.array as usize) as *mut u32;
 
+                let head = sq_head.load(Ordering::Acquire);
                 let tail = sq_tail.load(Ordering::Relaxed);
+                if tail.wrapping_sub(head) >= self.sq_entries {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+
                 let index = tail & sq_mask;
                 let sqe_slot = (self.sqes.ptr as *mut IoUringSqe).add(index as usize);
                 ptr::write(sqe_slot, sqe);
                 ptr::write(sq_array.add(index as usize), index);
                 sq_tail.store(tail.wrapping_add(1), Ordering::Release);
 
-                let mut enter_flags = IORING_ENTER_GETEVENTS;
+                // Never pass `min_complete > 0` or `IORING_ENTER_GETEVENTS`: CQE reaping
+                // is driven asynchronously via `AsyncFd::readable()` so Tokio worker
+                // threads never block inside `io_uring_enter`.
+                let mut enter_flags = 0u32;
                 let mut to_submit = 1u32;
                 if self.sqpoll {
                     let sq_flags =
@@ -687,84 +808,183 @@ mod imp {
                         to_submit = 0;
                     }
                 }
-                sys_io_uring_enter(self.fd.as_raw_fd(), to_submit, 1, enter_flags)?;
+                if to_submit > 0 || enter_flags != 0 {
+                    if let Err(err) =
+                        sys_io_uring_enter(self.fd.as_raw_fd(), to_submit, 0, enter_flags)
+                    {
+                        self.tainted = true;
+                        return Err(err);
+                    }
+                }
+            }
+            self.in_flight = Some(sqe.user_data);
+            Ok(())
+        }
 
+        fn try_reap(&mut self, expected_user_data: u64) -> io::Result<Option<i32>> {
+            unsafe {
                 let cq_base = self.cq_base();
                 let cq_head = &*(cq_base.add(self.cq_off.head as usize) as *const AtomicU32);
                 let cq_tail = &*(cq_base.add(self.cq_off.tail as usize) as *const AtomicU32);
                 let cq_mask = *(cq_base.add(self.cq_off.ring_mask as usize) as *const u32);
                 let cqes = cq_base.add(self.cq_off.cqes as usize) as *const IoUringCqe;
 
-                let head = cq_head.load(Ordering::Relaxed);
-                if head == cq_tail.load(Ordering::Acquire) {
-                    return Err(ErrorKind::WouldBlock.into());
+                let c_head = cq_head.load(Ordering::Relaxed);
+                if c_head == cq_tail.load(Ordering::Acquire) {
+                    return Ok(None);
                 }
-                let cqe = ptr::read(cqes.add((head & cq_mask) as usize));
-                cq_head.store(head.wrapping_add(1), Ordering::Release);
-                Ok(cqe.res)
+                let cqe = ptr::read(cqes.add((c_head & cq_mask) as usize));
+                cq_head.store(c_head.wrapping_add(1), Ordering::Release);
+                if cqe.user_data != expected_user_data {
+                    self.tainted = true;
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+                self.in_flight = None;
+                Ok(Some(cqe.res))
             }
         }
 
-        fn read_once(&mut self, fd: RawFd, buf_idx: usize, max_len: usize) -> io::Result<usize> {
-            let buf = &mut self.buffers[buf_idx];
-            let len = max_len.min(buf.len()) as u32;
-            let user_data = self.next_user_data;
+        fn cancel_in_flight(&mut self) {
+            let Some(target) = self.in_flight.take() else {
+                return;
+            };
+            self.tainted = true;
+            let cancel_ud = self.next_user_data;
             self.next_user_data = self.next_user_data.wrapping_add(1);
             let sqe = IoUringSqe {
-                opcode: if self.registered {
-                    IORING_OP_READ_FIXED
-                } else {
-                    IORING_OP_READ
-                },
-                fd,
-                off: u64::MAX, // current stream offset (-1)
-                addr: buf.as_mut_ptr() as u64,
-                len,
-                user_data,
-                buf_index: if self.registered { buf_idx as u16 } else { 0 },
+                opcode: IORING_OP_ASYNC_CANCEL,
+                addr: target,
+                user_data: cancel_ud,
                 ..Default::default()
             };
-            let res = self.submit_and_wait(sqe)?;
-            if res < 0 {
-                return Err(io::Error::from_raw_os_error(-res));
+            unsafe {
+                let sq_head =
+                    &*(self.sq_ring.ptr.add(self.sq_off.head as usize) as *const AtomicU32);
+                let sq_tail =
+                    &*(self.sq_ring.ptr.add(self.sq_off.tail as usize) as *const AtomicU32);
+                let sq_mask = *(self.sq_ring.ptr.add(self.sq_off.ring_mask as usize) as *const u32);
+                let sq_array = self.sq_ring.ptr.add(self.sq_off.array as usize) as *mut u32;
+                let head = sq_head.load(Ordering::Acquire);
+                let tail = sq_tail.load(Ordering::Relaxed);
+                if tail.wrapping_sub(head) < self.sq_entries {
+                    let index = tail & sq_mask;
+                    let sqe_slot = (self.sqes.ptr as *mut IoUringSqe).add(index as usize);
+                    ptr::write(sqe_slot, sqe);
+                    ptr::write(sq_array.add(index as usize), index);
+                    sq_tail.store(tail.wrapping_add(1), Ordering::Release);
+                    let _ = sys_io_uring_enter(self.fd.as_raw_fd(), 1, 0, 0);
+                }
             }
-            Ok(res as usize)
         }
 
-        fn write_once(
+        async fn submit_and_await(
             &mut self,
+            async_fd: &AsyncFd<RawFd>,
+            sqe: IoUringSqe,
+        ) -> io::Result<i32> {
+            let user_data = sqe.user_data;
+            self.submit_sqe(sqe)?;
+            loop {
+                if let Some(res) = self.try_reap(user_data)? {
+                    return Ok(res);
+                }
+                let mut guard = async_fd.readable().await?;
+                if let Some(res) = self.try_reap(user_data)? {
+                    return Ok(res);
+                }
+                guard.clear_ready();
+            }
+        }
+
+        async fn read_once_async(
+            &mut self,
+            async_fd: &AsyncFd<RawFd>,
+            fd: RawFd,
+            buf_idx: usize,
+            max_len: usize,
+        ) -> io::Result<usize> {
+            let len = max_len.min(self.buffers[buf_idx].len());
+            if len == 0 {
+                return Ok(0);
+            }
+            let addr = self.buffers[buf_idx].as_mut_ptr() as u64;
+            let registered = self.registered;
+            loop {
+                let user_data = self.next_user_data;
+                self.next_user_data = self.next_user_data.wrapping_add(1);
+                let sqe = IoUringSqe {
+                    opcode: if registered {
+                        IORING_OP_READ_FIXED
+                    } else {
+                        IORING_OP_READ
+                    },
+                    fd,
+                    off: u64::MAX, // current stream offset (-1)
+                    addr,
+                    len: len as u32,
+                    user_data,
+                    buf_index: if registered { buf_idx as u16 } else { 0 },
+                    ..Default::default()
+                };
+                let res = self.submit_and_await(async_fd, sqe).await?;
+                if res < 0 {
+                    let err = io::Error::from_raw_os_error(-res);
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(res as usize);
+            }
+        }
+
+        async fn write_once_async(
+            &mut self,
+            async_fd: &AsyncFd<RawFd>,
             fd: RawFd,
             buf_idx: usize,
             offset: usize,
             len: usize,
         ) -> io::Result<usize> {
-            let buf = &self.buffers[buf_idx];
-            let user_data = self.next_user_data;
-            self.next_user_data = self.next_user_data.wrapping_add(1);
-            let sqe = IoUringSqe {
-                opcode: if self.registered {
-                    IORING_OP_WRITE_FIXED
-                } else {
-                    IORING_OP_WRITE
-                },
-                fd,
-                off: u64::MAX,
-                addr: unsafe { buf.as_ptr().add(offset) } as u64,
-                len: len as u32,
-                user_data,
-                buf_index: if self.registered { buf_idx as u16 } else { 0 },
-                ..Default::default()
-            };
-            let res = self.submit_and_wait(sqe)?;
-            if res < 0 {
-                return Err(io::Error::from_raw_os_error(-res));
+            let clamped = len.min(self.buffers[buf_idx].len().saturating_sub(offset));
+            if clamped == 0 {
+                return Ok(0);
             }
-            Ok(res as usize)
+            let addr = unsafe { self.buffers[buf_idx].as_ptr().add(offset) } as u64;
+            let registered = self.registered;
+            loop {
+                let user_data = self.next_user_data;
+                self.next_user_data = self.next_user_data.wrapping_add(1);
+                let sqe = IoUringSqe {
+                    opcode: if registered {
+                        IORING_OP_WRITE_FIXED
+                    } else {
+                        IORING_OP_WRITE
+                    },
+                    fd,
+                    off: u64::MAX,
+                    addr,
+                    len: clamped as u32,
+                    user_data,
+                    buf_index: if registered { buf_idx as u16 } else { 0 },
+                    ..Default::default()
+                };
+                let res = self.submit_and_await(async_fd, sqe).await?;
+                if res < 0 {
+                    let err = io::Error::from_raw_os_error(-res);
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(res as usize);
+            }
         }
     }
 
     impl Drop for Ring {
         fn drop(&mut self) {
+            self.cancel_in_flight();
             if self.registered {
                 let _ = sys_io_uring_register(
                     self.fd.as_raw_fd(),
@@ -776,56 +996,78 @@ mod imp {
         }
     }
 
-    pub async fn copy_shaped(
+    async fn copy_shaped_with_ring(
         input: &TcpStream,
         output: &TcpStream,
-        config: &IoUringConfig,
+        mut ring_lease: RingLease,
         shaper: Option<(&crate::state::Meter, bool)>,
         mut written: impl FnMut(usize),
     ) -> io::Result<Transfer> {
-        let mut ring = match Ring::new(config) {
-            Ok(ring) => ring,
-            Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
-            Err(err) => return Err(err),
-        };
+        let ring = ring_lease.as_mut();
+        // Register the ring fd with the current Tokio reactor only for the lifetime
+        // of this copy call; `async_fd` drops (deregistering from epoll) before
+        // `ring_lease` drops, keeping pooled rings runtime-agnostic.
+        let async_fd = AsyncFd::with_interest(ring.fd.as_raw_fd(), Interest::READABLE)?;
         let buf_cap = ring.buffers[0].len();
         loop {
             let chunk = shaper
                 .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
                 .map_or(buf_cap, |limit| limit.min(buf_cap).max(1));
 
-            let read_n = match input
-                .async_io(Interest::READABLE, || {
-                    ring.read_once(input.as_raw_fd(), 0, chunk)
-                })
-                .await
-            {
-                Ok(0) => return Ok(Transfer::Complete),
-                Ok(n) => n,
-                Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
-                Err(err) => return Err(err),
+            let read_n = loop {
+                match ring
+                    .read_once_async(&async_fd, input.as_raw_fd(), 0, chunk)
+                    .await
+                {
+                    Ok(0) => return Ok(Transfer::Complete),
+                    Ok(n) => break n,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        input.readable().await?;
+                    }
+                    Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
+                    Err(err) => return Err(err),
+                }
             };
 
             let mut offset = 0usize;
+            let mut burst = 0usize;
             while offset < read_n {
                 let remaining = read_n - offset;
-                let n = match output
-                    .async_io(Interest::WRITABLE, || {
-                        ring.write_once(output.as_raw_fd(), 0, offset, remaining)
-                    })
+                let n = match ring
+                    .write_once_async(&async_fd, output.as_raw_fd(), 0, offset, remaining)
                     .await
                 {
-                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                    Ok(0) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        return Err(ErrorKind::WriteZero.into());
+                    }
                     Ok(n) => n,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        output.writable().await?;
+                        continue;
+                    }
                     Err(err) if unsupported(&err) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
                         return Ok(Transfer::Buffered(
                             ring.buffer_slice(0, read_n)[offset..].to_vec(),
                         ));
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        return Err(err);
+                    }
                 };
                 offset += n;
-                written(n);
+                burst += n;
+            }
+            if burst != 0 {
+                written(burst);
             }
 
             if let Some((meter, uplink)) = shaper {
@@ -837,30 +1079,50 @@ mod imp {
         }
     }
 
+    pub async fn copy_shaped(
+        input: &TcpStream,
+        output: &TcpStream,
+        config: &IoUringConfig,
+        shaper: Option<(&crate::state::Meter, bool)>,
+        written: impl FnMut(usize),
+    ) -> io::Result<Transfer> {
+        let ring = match RingLease::acquire(config) {
+            Ok(ring) => ring,
+            Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
+            Err(err) => return Err(err),
+        };
+        copy_shaped_with_ring(input, output, ring, shaper, written).await
+    }
+
     pub async fn try_copy_tcp(
         a: &mut TcpStream,
         b: &mut TcpStream,
         idle: Duration,
+        half_close_timeout: Duration,
         config: &IoUringConfig,
     ) -> io::Result<bool> {
         use tokio::net::tcp::{ReadHalf, WriteHalf};
 
-        // Verify a ring can be created before committing to the io_uring path.
-        if let Err(err) = Ring::new(config) {
-            if unsupported(&err) {
-                return Ok(false);
-            }
-            return Err(err);
-        }
+        // Acquire the two pooled rings directly without an extra probe Ring::new.
+        let up_ring = match RingLease::acquire(config) {
+            Ok(ring) => ring,
+            Err(err) if unsupported(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let down_ring = match RingLease::acquire(config) {
+            Ok(ring) => ring,
+            Err(err) if unsupported(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
 
         let progress = crate::half_close::Progress::default();
         async fn relay(
             mut read: ReadHalf<'_>,
             mut write: WriteHalf<'_>,
-            config: &IoUringConfig,
+            ring: RingLease,
             progress: crate::half_close::Progress,
         ) -> io::Result<()> {
-            match copy_shaped(read.as_ref(), write.as_ref(), config, None, |n| {
+            match copy_shaped_with_ring(read.as_ref(), write.as_ref(), ring, None, |n| {
                 progress.add(n)
             })
             .await?
@@ -868,12 +1130,10 @@ mod imp {
                 Transfer::Complete => {}
                 Transfer::Buffered(tail) => {
                     write.write_all(&tail).await?;
-                    let mut reader = progress.reader(&mut read);
-                    crate::half_close::copy(&mut reader, &mut write).await?;
+                    crate::half_close::copy_progress(&mut read, &mut write, progress).await?;
                 }
                 Transfer::Fallback => {
-                    let mut reader = progress.reader(&mut read);
-                    crate::half_close::copy(&mut reader, &mut write).await?;
+                    crate::half_close::copy_progress(&mut read, &mut write, progress).await?;
                 }
             }
             write.shutdown().await
@@ -881,13 +1141,16 @@ mod imp {
 
         let (a_read, a_write) = a.split();
         let (b_read, b_write) = b.split();
-        let up = relay(a_read, b_write, config, progress.clone());
-        let down = relay(b_read, a_write, config, progress.clone());
+        let up = relay(a_read, b_write, up_ring, progress.clone());
+        let down = relay(b_read, a_write, down_ring, progress.clone());
         crate::half_close::until_idle(
-            async move {
-                tokio::try_join!(up, down)?;
-                Ok::<(), io::Error>(())
-            },
+            crate::half_close::join_with_timeouts(
+                up,
+                down,
+                progress.clone(),
+                half_close_timeout,
+                half_close_timeout,
+            ),
             progress,
             idle,
         )
@@ -928,6 +1191,7 @@ mod imp {
         _a: &mut TcpStream,
         _b: &mut TcpStream,
         _idle: Duration,
+        _half_close_timeout: Duration,
         _config: &IoUringConfig,
     ) -> io::Result<bool> {
         Ok(false)
@@ -1071,8 +1335,8 @@ mod tests {
 
     #[tokio::test]
     async fn fallback_relay_over_duplex_streams() -> io::Result<()> {
-        let (mut client_a, mut relay_a) = tokio::io::duplex(8 * 1024);
-        let (mut relay_b, mut client_b) = tokio::io::duplex(8 * 1024);
+        let (client_a, mut relay_a) = tokio::io::duplex(8 * 1024);
+        let (mut relay_b, client_b) = tokio::io::duplex(8 * 1024);
 
         let up_payload: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
         let down_payload: Vec<u8> = (0..49_152).map(|i| ((i * 7) % 241) as u8).collect();
@@ -1167,6 +1431,30 @@ mod tests {
         c_task.await.unwrap()?;
         o_task.await.unwrap()?;
         assert_ne!(backend, Backend::IoUring);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_is_cancellation_safe_when_dropped_mid_flight() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let (_client, (mut relay_a, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+        let (mut relay_b, (_origin, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+
+        let cfg = IoUringConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let handle = tokio::spawn(async move {
+            copy_tcp_with_config(&mut relay_a, &mut relay_b, Duration::from_secs(30), &cfg).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle.abort();
+        let res = handle.await;
+        assert!(res.is_err() && res.unwrap_err().is_cancelled());
         Ok(())
     }
 }

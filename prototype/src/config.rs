@@ -35,7 +35,7 @@ pub struct Inbound {
     pub addresses: Vec<SocketAddr>,
     pub unix: Option<UnixListen>,
     pub fallbacks: Vec<Fallback>,
-    pub fragment: Option<crate::finalmask::Fragment>,
+    pub fragment: Option<Arc<crate::finalmask::Fragment>>,
     pub transport: Transport,
     pub users: Arc<Users>,
     pub socket_options: SocketOptions,
@@ -116,7 +116,7 @@ pub(crate) fn warn_unknown_fields(value: Option<&serde_json::Value>, known: &[&s
     for name in object.keys().filter(|name| !known.contains(&name.as_str())) {
         crate::log::warn(
             "infra/conf",
-            &format!("{what}: ignoring unknown field {name:?}"),
+            &crate::i18n::ignoring_unknown_field(what, name),
         );
     }
 }
@@ -325,6 +325,7 @@ pub struct Config {
     pub naive: Vec<crate::naive::NaiveInboundConfig>,
     pub mieru: Vec<crate::mieru::MieruInboundConfig>,
     pub shadowquic: Vec<crate::shadowquic::ShadowQuicInbound>,
+    pub masque: Vec<crate::masque::MasqueInbound>,
     /// Client side: local proxies for applications on this host.
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
@@ -611,6 +612,7 @@ fn no_outbounds() -> serde_json::Value {
 pub(crate) mod strict;
 
 const PROFILE_FIELDS: &[&str] = &[
+    "language",
     "version",
     "log",
     "api",
@@ -635,6 +637,8 @@ const PROFILE_FIELDS: &[&str] = &[
 
 #[derive(Deserialize)]
 struct Profile {
+    #[serde(default)]
+    language: Option<crate::i18n::Language>,
     #[serde(default)]
     version: Option<VersionConfig>,
     #[serde(default)]
@@ -957,7 +961,10 @@ const TLS_SETTINGS_FIELDS: &[&str] = &[
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InboundTlsSettings {
+    #[serde(default)]
     certificates: Vec<InboundTlsCertificate>,
+    #[serde(default)]
+    pub(crate) acme: Option<crate::acme::AcmeConfig>,
     // Xray accepts serverName on inbound TLS. With a single certificate it
     // does not affect certificate selection; retain strict parsing elsewhere.
     #[serde(default)]
@@ -972,6 +979,9 @@ pub(crate) struct InboundTlsSettings {
     pub(crate) reject_unknown_sni: bool,
     #[serde(default)]
     pub(crate) enable_session_resumption: bool,
+    /// Opt-in Linux Kernel TLS (kTLS) offload (safe default: `false`).
+    #[serde(default)]
+    pub(crate) ktls: bool,
     #[serde(default, rename = "useSystemCA")]
     pub(crate) _use_system_ca: bool,
     #[serde(default)]
@@ -1096,6 +1106,42 @@ impl InboundTlsSettings {
         }
         let provider = tls_provider(&self.min_version, &self.max_version)?;
         self.keep_server_certificates();
+
+        let acme_cfg = self.acme.take().filter(|a| a.enabled);
+        let acme_paths = if let Some(ref acme) = acme_cfg {
+            let existing_paths =
+                self.certificates
+                    .iter()
+                    .find_map(|c| match (&c.certificate_file, &c.key_file) {
+                        (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
+                        _ => None,
+                    });
+            let (cert_path, key_path) = existing_paths.unwrap_or_else(|| {
+                let (c, k) = acme.default_cert_paths();
+                if self.certificates.is_empty() {
+                    self.certificates.push(InboundTlsCertificate {
+                        certificate: None,
+                        certificate_file: Some(c.clone()),
+                        key: None,
+                        key_file: Some(k.clone()),
+                        ocsp_stapling: 0,
+                        one_time_loading: false,
+                        _usage: String::new(),
+                        _build_chain: false,
+                    });
+                }
+                (c, k)
+            });
+            Some((cert_path, key_path))
+        } else {
+            None
+        };
+
+        let enable_ktls = self.ktls;
+        if enable_ktls {
+            crate::ktls::warn_if_kernel_unsupported("inbound TLS");
+        }
+
         ensure!(
             !self.certificates.is_empty(),
             "expected at least one inbound TLS certificate"
@@ -1118,6 +1164,8 @@ impl InboundTlsSettings {
                 reload_paths.push(key.clone());
             }
         }
+        let fallback_provider = provider.clone();
+        let fallback_alpn = alpn.clone();
         let source = CertificateSource {
             certificates,
             provider,
@@ -1128,17 +1176,32 @@ impl InboundTlsSettings {
                 &alpn,
                 reject_unknown_sni,
                 enable_session_resumption,
+                enable_ktls,
             )
         };
         let acceptor = if reload_paths.is_empty() {
             crate::cert_reload::ReloadableTlsAcceptor::static_config(build()?)
+        } else if let Some(ref acme) = acme_cfg {
+            let fallback = crate::acme::build_fallback_self_signed_config(
+                &fallback_provider,
+                &acme.domains,
+                &fallback_alpn,
+            )?;
+            crate::cert_reload::ReloadableTlsAcceptor::from_file_paths_or_fallback(
+                reload_paths,
+                build,
+                fallback,
+            )
         } else {
             crate::cert_reload::ReloadableTlsAcceptor::from_file_paths(reload_paths, build)?
         };
-        Ok(ResolvedInboundTls {
-            acceptor: Arc::new(acceptor),
-            ech,
-        })
+        let acceptor = Arc::new(acceptor);
+        if let (Some(acme), Some((cert_path, key_path))) = (acme_cfg, acme_paths)
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            crate::acme::spawn_renewal_task(acme, cert_path, key_path, Arc::downgrade(&acceptor));
+        }
+        Ok(ResolvedInboundTls { acceptor, ech })
     }
 
     pub(crate) fn parse_ech_server_config(
@@ -1174,6 +1237,7 @@ fn build_inbound_tls_config(
     alpn: &[Vec<u8>],
     reject_unknown_sni: bool,
     enable_session_resumption: bool,
+    enable_ktls: bool,
 ) -> Result<Arc<ServerConfig>> {
     let loaded = source.load()?;
     let resolver = StaticCertificate {
@@ -1185,6 +1249,9 @@ fn build_inbound_tls_config(
         .with_server_credential_resolver(Arc::new(resolver))
         .context("invalid inbound TLS credentials")?;
     tls.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
+    if enable_ktls {
+        tls.enable_secret_extraction = true;
+    }
     if enable_session_resumption {
         // Emit 2 TLS 1.3 session tickets like nginx when session resumption is enabled.
         tls.send_tls13_tickets = Tls13Tickets { default: 2, max: 2 };
@@ -1618,6 +1685,9 @@ pub struct SocketOptions {
     pub interface: String,
     #[serde(default)]
     pub tcp_mptcp: bool,
+    /// Opt-in Linux Kernel TLS (kTLS) offload (safe default: `false`).
+    #[serde(default)]
+    pub ktls: bool,
     #[serde(default)]
     pub custom_sockopt: Vec<CustomSockoptConfig>,
     #[serde(default, deserialize_with = "de_address_port_strategy")]
@@ -2703,6 +2773,7 @@ pub(crate) struct ReloadConfig {
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
     pub tun: Vec<crate::tun::Inbound>,
+    pub masque: Vec<crate::masque::MasqueInbound>,
     pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub reverse_portals: Vec<Arc<crate::reverse::Portal>>,
     /// Handlers as written in the profile, for `HandlerService.ListInbounds`.
@@ -2912,9 +2983,19 @@ pub(crate) fn parse_reload_parts_allowing(
     strip_nulls(&mut value);
     reject_env(&value)?;
     refuse_retired(&value)?;
+    if let Some(lang) = value
+        .get("language")
+        .and_then(|v| v.as_str())
+        .and_then(|s| crate::i18n::Language::parse(s).ok())
+    {
+        crate::i18n::set_config_language(lang);
+    }
     warn_unknown_fields(Some(&value), PROFILE_FIELDS, "profile");
     warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value).context("decode Xray profile")?;
+    if let Some(lang) = profile.language {
+        crate::i18n::set_config_language(lang);
+    }
     if let Some(version) = &profile.version {
         version.check(env!("CARGO_PKG_VERSION"))?;
     }
@@ -2928,6 +3009,7 @@ pub(crate) fn parse_reload_parts_allowing(
     let mut naive = Vec::new();
     let mut mieru = Vec::new();
     let mut shadowquic = Vec::new();
+    let mut masque = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
@@ -2993,6 +3075,9 @@ pub(crate) fn parse_reload_parts_allowing(
             Some("shadowquic") => {
                 shadowquic.push(parse_shadowquic_inbound(value)?);
             }
+            Some("masque") => {
+                masque.push(parse_masque_inbound(value)?);
+            }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -3031,7 +3116,8 @@ pub(crate) fn parse_reload_parts_allowing(
             .chain(dokodemo.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
-            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(masque.iter_mut().map(|inbound| &mut inbound.config.tag)),
         allowed_internal,
     )?;
     for bridge in &reverse_bridges {
@@ -3076,6 +3162,7 @@ pub(crate) fn parse_reload_parts_allowing(
         local,
         dokodemo,
         tun,
+        masque,
         reverse_bridges,
         reverse_portals,
         inbound_views,
@@ -3303,14 +3390,15 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
         .take()
         .map(crate::finalmask::FinalMask::compile)
         .transpose()?
-        .flatten();
+        .flatten()
+        .map(Arc::new);
     ensure!(
-        fragment.as_ref().is_none_or(|f| !f.requires_tls())
+        fragment.as_deref().is_none_or(|f| !f.requires_tls())
             || matches!(transport, Transport::Reality { .. } | Transport::Tls { .. }),
         "finalmask tlshello fragmentation requires a TLS or REALITY inbound"
     );
     if fragment
-        .as_ref()
+        .as_deref()
         .is_some_and(crate::finalmask::Fragment::has_proxy_protocol)
     {
         ensure!(
@@ -3388,9 +3476,19 @@ fn register_vless_reverse(
 
 async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let companion_path = std::env::var_os("XRUST_ROUTE_CORE").map(PathBuf::from);
+    if let Some(lang) = value
+        .get("language")
+        .and_then(|v| v.as_str())
+        .and_then(|s| crate::i18n::Language::parse(s).ok())
+    {
+        crate::i18n::set_config_language(lang);
+    }
     warn_unknown_fields(Some(&value), PROFILE_FIELDS, "profile");
     warn_policy_fields(value.get("policy"));
     let profile: Profile = serde_json::from_value(value.clone()).context("decode Xray profile")?;
+    if let Some(lang) = profile.language {
+        crate::i18n::set_config_language(lang);
+    }
     if let Some(version) = &profile.version {
         version.check(env!("CARGO_PKG_VERSION"))?;
     }
@@ -3409,6 +3507,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut naive = Vec::new();
     let mut mieru = Vec::new();
     let mut shadowquic = Vec::new();
+    let mut masque = Vec::new();
     let mut local = Vec::new();
     let mut dokodemo = Vec::new();
     let mut tun = Vec::new();
@@ -3518,6 +3617,9 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             Some("shadowquic") => {
                 shadowquic.push(parse_shadowquic_inbound(value)?);
             }
+            Some("masque") => {
+                masque.push(parse_masque_inbound(value)?);
+            }
             Some(other) => match crate::retired::named(other) {
                 Some(name) => bail!("{}", crate::retired::message(name)),
                 None => bail!("unsupported inbound protocol {other}"),
@@ -3556,7 +3658,8 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .chain(dokodemo.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
-            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag)),
+            .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(masque.iter_mut().map(|inbound| &mut inbound.config.tag)),
         &std::collections::HashSet::new(),
     )?;
     for bridge in &reverse_bridges {
@@ -3678,6 +3781,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         config.naive = naive;
         config.mieru = mieru;
         config.shadowquic = shadowquic;
+        config.masque = masque;
         config.metrics_listen = metrics_listen;
         if let Some(state) = Arc::get_mut(&mut config.state)
             && let Some(stats) = Arc::get_mut(&mut state.stats)
@@ -3848,7 +3952,10 @@ impl StreamSettings {
                             || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                         "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                     );
-                    let tls = self.take_tls_settings()?.compile()?;
+                    let mut tls_settings = self.take_tls_settings()?;
+                    tls_settings.ktls |= self.sockopt.ktls;
+                    self.sockopt.ktls |= tls_settings.ktls;
+                    let tls = tls_settings.compile()?;
                     Ok(Transport::HttpUpgradeTls { tls, settings })
                 }
                 _ => bail!("unsupported HTTPUpgrade security"),
@@ -3898,7 +4005,10 @@ impl StreamSettings {
                         || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
                     "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
                 );
-                let tls = self.take_tls_settings()?.compile()?;
+                let mut tls_settings = self.take_tls_settings()?;
+                tls_settings.ktls |= self.sockopt.ktls;
+                self.sockopt.ktls |= tls_settings.ktls;
+                let tls = tls_settings.compile()?;
                 Ok(Transport::WebSocketTls { tls, settings })
             }
             ("grpc", "" | "none") => {
@@ -3998,7 +4108,7 @@ impl StreamSettings {
                     "unexpected transport settings or PROXY protocol on TLS inbound"
                 );
                 let (xhttp, grpc) = self.carrier(network)?;
-                let tls = self.take_tls_settings()?;
+                let mut tls = self.take_tls_settings()?;
                 if let Some(xhttp) = &xhttp
                     && tls.alpn == ["h3"]
                 {
@@ -4011,6 +4121,8 @@ impl StreamSettings {
                         xhttp: xhttp.clone(),
                     });
                 }
+                tls.ktls |= self.sockopt.ktls;
+                self.sockopt.ktls |= tls.ktls;
                 Ok(Transport::Tls {
                     tls: tls.compile()?,
                     xhttp,
@@ -4509,6 +4621,21 @@ fn parse_shadowquic_inbound(
     crate::shadowquic::ShadowQuicInbound::new(cfg)
 }
 
+fn parse_masque_inbound(value: serde_json::Value) -> Result<crate::masque::MasqueInbound> {
+    let mut cfg: crate::masque::MasqueInboundConfig = if let Some(settings) = value.get("settings")
+    {
+        serde_json::from_value(settings.clone()).context("invalid masque inbound settings")?
+    } else {
+        serde_json::from_value(value.clone()).context("invalid masque inbound configuration")?
+    };
+    if cfg.tag.is_empty()
+        && let Some(tag) = value.get("tag").and_then(|v| v.as_str())
+    {
+        cfg.tag = tag.to_owned();
+    }
+    crate::masque::MasqueInbound::new(cfg)
+}
+
 fn assemble(
     inbounds: Vec<Inbound>,
     shadowsocks: Vec<crate::shadowsocks::Inbound>,
@@ -4572,6 +4699,7 @@ fn assemble(
         naive: Vec::new(),
         mieru: Vec::new(),
         shadowquic: Vec::new(),
+        masque: Vec::new(),
         local: Vec::new(),
         dokodemo: Vec::new(),
         tun: Vec::new(),
@@ -5448,7 +5576,7 @@ mod finalmask_proxy_tests {
         assert!(
             trusted.inbounds[0]
                 .fragment
-                .as_ref()
+                .as_deref()
                 .is_some_and(crate::finalmask::Fragment::has_proxy_protocol)
         );
 
@@ -5504,13 +5632,15 @@ mod sockopt_null_tests {
         };
         let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        let enabled = build_inbound_tls_config(&source, &alpn, false, true).unwrap();
+        let enabled = build_inbound_tls_config(&source, &alpn, false, true, false).unwrap();
         assert_eq!(enabled.send_tls13_tickets.default, 2);
         assert_eq!(enabled.send_tls13_tickets.max, 2);
+        assert!(!enabled.enable_secret_extraction);
 
-        let disabled = build_inbound_tls_config(&source, &alpn, true, false).unwrap();
+        let disabled = build_inbound_tls_config(&source, &alpn, true, false, true).unwrap();
         assert_eq!(disabled.send_tls13_tickets.default, 0);
         assert_eq!(disabled.send_tls13_tickets.max, 0);
+        assert!(disabled.enable_secret_extraction);
     }
 
     #[test]

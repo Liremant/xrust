@@ -4,8 +4,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{
+    AtomicU32, AtomicU64,
+    Ordering::{self, Relaxed},
+};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, ready};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -16,8 +19,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::hysteria::{
-    Datagram, Defragmenter, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, STATUS_AUTH_OK,
-    encode_whole, padding, put_varint,
+    Datagram, Defragmenter, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, RawDatagram,
+    STATUS_AUTH_OK, encode_whole, padding, put_padding, put_varint,
 };
 use crate::quic::{self, Congestion, Params};
 use crate::routing::{Router, Target};
@@ -45,11 +48,12 @@ pub struct Outbound(Arc<Shared>);
 
 struct Shared {
     settings: Settings,
-    connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
+    connection: RwLock<Option<Arc<Connection>>>,
+    dial_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
 }
 
-type Reply = (String, Vec<u8>);
+type Reply = Bytes;
 
 /// What a UDP session has been sent so far, and where its packets go.
 struct Inbox {
@@ -76,7 +80,8 @@ impl Outbound {
         transport(&settings.params, Arc::default(), settings.fingerprint)?;
         Ok(Self(Arc::new(Shared {
             settings,
-            connection: tokio::sync::Mutex::default(),
+            connection: RwLock::new(None),
+            dial_lock: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
         })))
     }
@@ -86,29 +91,39 @@ impl Outbound {
     /// connection on failure so the next stream/UDP reconnects without waiting
     /// for idle timeouts.
     pub fn on_network_changed(&self) {
-        if let Ok(mut current) = self.0.connection.try_lock() {
-            if let Some(conn) = current.as_ref() {
-                if conn.quic.close_reason().is_none() && conn.endpoint.rebind().is_ok() {
-                    return;
-                }
-                conn.quic.close(0u32.into(), b"network changed");
+        let evicted = {
+            let mut current = self
+                .0
+                .connection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(conn) = current.as_ref()
+                && conn.quic.close_reason().is_none()
+                && conn.endpoint.rebind().is_ok()
+            {
+                return;
             }
-            *current = None;
-            self.0.generation.fetch_add(1, Relaxed);
-        } else {
-            // A dial is currently in progress on the old network; bump generation
-            // so its result will not be reused once it finishes.
-            self.0.generation.fetch_add(1, Relaxed);
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
+            current.take()
+        };
+        if let Some(conn) = evicted {
+            conn.quic.close(0u32.into(), b"network changed");
         }
     }
 
     /// Forcefully closes and evicts the pooled QUIC connection.
     pub fn reset_connections(&self) {
-        self.0.generation.fetch_add(1, Relaxed);
-        if let Ok(mut current) = self.0.connection.try_lock() {
-            if let Some(conn) = current.take() {
-                conn.quic.close(0u32.into(), b"reset");
-            }
+        let evicted = {
+            let mut current = self
+                .0
+                .connection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
+            current.take()
+        };
+        if let Some(conn) = evicted {
+            conn.quic.close(0u32.into(), b"reset");
         }
     }
 
@@ -116,7 +131,7 @@ impl Outbound {
     pub(crate) fn current_local_addr(&self) -> Option<std::net::SocketAddr> {
         self.0
             .connection
-            .try_lock()
+            .read()
             .ok()?
             .as_ref()
             .and_then(|c| c.endpoint.local_addr().ok())
@@ -124,26 +139,59 @@ impl Outbound {
 
     /// The connection in use, or a new one.
     async fn connection(&self, router: &Router) -> Result<Arc<Connection>> {
-        // Held while dialling, so that a burst of tunnels dials once.
-        let mut current = self.0.connection.lock().await;
-        let current_gen = self.0.generation.load(Relaxed);
-        if let Some(connection) = &*current
-            && connection.generation == current_gen
-            && connection.quic.close_reason().is_none()
+        // Fast path: non-blocking read lock for healthy pooled connections.
+        let current_gen = self.0.generation.load(Ordering::Acquire);
         {
-            return Ok(connection.clone());
+            let guard = self
+                .0
+                .connection
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(connection) = guard.as_ref()
+                && connection.generation == current_gen
+                && connection.quic.close_reason().is_none()
+            {
+                return Ok(Arc::clone(connection));
+            }
         }
-        if let Some(stale) = current.take() {
+
+        // Slow path: serialize reconnects so a burst of tunnels dials once.
+        let _dialing = self.0.dial_lock.lock().await;
+        let stale = {
+            let mut guard = self
+                .0
+                .connection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current_gen = self.0.generation.load(Ordering::Acquire);
+            if let Some(connection) = guard.as_ref()
+                && connection.generation == current_gen
+                && connection.quic.close_reason().is_none()
+            {
+                return Ok(Arc::clone(connection));
+            }
+            guard.take()
+        };
+        if let Some(stale) = stale {
             stale.quic.close(0u32.into(), b"stale");
         }
-        let dial_gen = self.0.generation.load(Relaxed);
+        let dial_gen = self.0.generation.load(Ordering::Acquire);
         let connection = timeout(
             crate::CONNECT_TIMEOUT,
             dial(&self.0.settings, router, dial_gen),
         )
         .await
         .context("Hysteria server did not answer")??;
-        *current = Some(connection.clone());
+        {
+            let mut guard = self
+                .0
+                .connection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.0.generation.load(Ordering::Acquire) == dial_gen {
+                *guard = Some(Arc::clone(&connection));
+            }
+        }
         Ok(connection)
     }
 
@@ -151,13 +199,11 @@ impl Outbound {
         let connection = self.connection(router).await?;
         let (mut send, receive) = connection.quic.open_bi().await?;
         let address = target.authority();
-        let filler = padding(64, 512);
-        let mut request = BytesMut::with_capacity(6 + address.len() + filler.len());
+        let mut request = BytesMut::with_capacity(6 + address.len() + 512);
         put_varint(&mut request, FRAME_TCP_REQUEST);
         put_varint(&mut request, address.len() as u64);
         request.put_slice(address.as_bytes());
-        put_varint(&mut request, filler.len() as u64);
-        request.put_slice(filler.as_bytes());
+        put_padding(&mut request, 64, 512);
         send.write_all(&request).await?;
         Ok(Stream {
             send,
@@ -185,6 +231,7 @@ impl Outbound {
             connection,
             id,
             next_packet: 0,
+            last_target: None,
         };
         Ok((session, replies))
     }
@@ -322,17 +369,25 @@ async fn receive_datagrams(quic: quinn::Connection, owner: std::sync::Weak<Conne
     // ends still sees its queue close.
     let mut last: Option<(u32, mpsc::WeakSender<Reply>)> = None;
     while let Ok(data) = quic.read_datagram().await {
-        let Some(datagram) = Datagram::parse(data) else {
+        let Some(RawDatagram {
+            session,
+            packet,
+            fragment,
+            count,
+            address,
+            data,
+        }) = RawDatagram::parse(data)
+        else {
             continue;
         };
-        if datagram.count <= 1
+        drop(address);
+        if count <= 1
             && let Some((id, packets)) = &last
-            && *id == datagram.session
+            && *id == session
         {
             if let Some(packets) = packets.upgrade() {
-                let data = datagram.data.into();
                 // A full queue drops, as a socket buffer would.
-                let _ = packets.try_send((datagram.address, data));
+                let _ = packets.try_send(data);
                 continue;
             }
             last = None;
@@ -341,17 +396,16 @@ async fn receive_datagrams(quic: quinn::Connection, owner: std::sync::Weak<Conne
             break;
         };
         let mut sessions = connection.sessions.lock().unwrap();
-        let Some(inbox) = sessions.get_mut(&datagram.session) else {
+        let Some(inbox) = sessions.get_mut(&session) else {
             continue;
         };
-        if datagram.count <= 1 {
-            last = Some((datagram.session, inbox.packets.downgrade()));
+        if count <= 1 {
+            last = Some((session, inbox.packets.downgrade()));
         }
-        if let Some(data) = inbox.fragments.push(&datagram) {
-            drop(datagram.data);
-            // A full queue drops, as a socket buffer would. The datagram's own
-            // buffer becomes the packet when nothing else holds it.
-            let _ = inbox.packets.try_send((datagram.address, data.into()));
+        if let Some(data) = inbox.fragments.push_part(packet, fragment, count, data) {
+            // A full queue drops, as a socket buffer would. The datagram slice
+            // or defragmented buffer passes through zero-copy as `Bytes`.
+            let _ = inbox.packets.try_send(data);
         }
     }
     // The senders go with the connection, which ends the sessions.
@@ -364,6 +418,9 @@ pub struct Session {
     connection: Arc<Connection>,
     id: u32,
     next_packet: u16,
+    /// Cached formatted authority of the last destination: a UDP session mostly
+    /// sends packets to the same target.
+    last_target: Option<(Target, String)>,
 }
 
 impl Session {
@@ -371,10 +428,18 @@ impl Session {
         let Some(limit) = self.connection.quic.max_datagram_size() else {
             bail!("the Hysteria server takes no datagrams");
         };
-        let address = target.authority();
-        ensure!(address.len() <= MAX_ADDRESS, "destination name too long");
+        if self
+            .last_target
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != target)
+        {
+            let authority = target.authority();
+            ensure!(authority.len() <= MAX_ADDRESS, "destination name too long");
+            self.last_target = Some((target.clone(), authority));
+        }
+        let address = self.last_target.as_ref().unwrap().1.as_str();
         self.next_packet = self.next_packet.wrapping_add(1).max(1);
-        if let Some(whole) = encode_whole(self.id, &address, data, limit) {
+        if let Some(whole) = encode_whole(self.id, address, data, limit) {
             self.connection.quic.send_datagram_wait(whole).await?;
             return Ok(());
         }
@@ -383,7 +448,7 @@ impl Session {
             packet: 0,
             fragment: 0,
             count: 1,
-            address,
+            address: address.to_owned(),
             data: Bytes::copy_from_slice(data),
         };
         for part in datagram.fragments(limit, self.next_packet) {

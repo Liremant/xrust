@@ -485,7 +485,7 @@ async fn h2mux_tcp_udp_and_padding_round_trip() -> Result<()> {
             .write_all(&datagram(Some(&udp_target), b"ping-udp")?)
             .await?;
         let got = packet(&mut udp_stream, None).await?;
-        assert_eq!(got.data, b"ping-udp");
+        assert_eq!(&got.data[..], b"ping-udp");
         drop(udp_stream);
         Ok::<_, anyhow::Error>(())
     })
@@ -543,7 +543,7 @@ async fn h2mux_force_reset_releases_real_socket_and_blocked_io() -> Result<()> {
             let mut writer = client
                 .open(&target, false, || async { panic!("unexpected redial") })
                 .await?;
-            let data = vec![1; 512 * 1024];
+            let data = vec![1; 5 * 1024 * 1024];
             let read = reader.read_u8();
             let write = writer.write_all(&data);
             tokio::pin!(read, write);
@@ -902,7 +902,7 @@ async fn smux_and_h2mux_concurrent_tcp_udp_stalled_reader_and_forced_reset_retur
             let got = packet(&mut udp1, None)
                 .await
                 .with_context(|| format!("{proto}: udp1 packet"))?;
-            assert_eq!(got.data, b"healthy-udp");
+            assert_eq!(&got.data[..], b"healthy-udp");
 
             // 3. Forced reset tears down both stalled and healthy streams promptly.
             client.reset_connections();

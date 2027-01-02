@@ -231,7 +231,12 @@ impl Encoder {
         prefix_len: usize,
         out: &mut Vec<u8>,
     ) -> EncodeResult {
-        out.reserve(estimate_padded_cap(data.len()));
+        let reserve = if self.direct_allowed {
+            estimate_padded_cap(prefix_len)
+        } else {
+            estimate_padded_cap(prefix_len) + (data.len() - prefix_len)
+        };
+        out.reserve(reserve);
         let mut first = true;
         for_each_reshaped(&data[..prefix_len], |buffer, is_last| {
             let command = match (is_last, self.direct_allowed) {
@@ -317,10 +322,22 @@ impl Encoder {
 }
 
 fn random(bound: usize) -> usize {
-    let mut bytes = [0; 4];
-    // Padding length only hides sizes; a failed draw just means minimal padding.
-    let _ = aws_lc_rs::rand::fill(&mut bytes);
-    u32::from_ne_bytes(bytes) as usize % bound
+    thread_local! {
+        static RNG: std::cell::Cell<u64> = std::cell::Cell::new({
+            let mut seed = [0u8; 8];
+            let _ = aws_lc_rs::rand::fill(&mut seed);
+            let s = u64::from_ne_bytes(seed);
+            if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s }
+        });
+    }
+    RNG.with(|cell| {
+        let mut x = cell.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        cell.set(x);
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) as usize) % bound
+    })
 }
 
 fn is_tls_record_header(h: &[u8; 5]) -> bool {
@@ -615,7 +632,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn direct_releases_relay_buffer_while_splice_is_pending() -> anyhow::Result<()> {
-        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        use std::sync::{Arc, atomic::AtomicBool};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 
@@ -635,7 +652,6 @@ mod tests {
         let meter = crate::Meter::new(Arc::default(), "in", None, "", addr.ip());
         let mut encoder = Encoder::new(Uuid::nil(), true);
         encoder.encode(&server_hello(0x1301, true));
-        let encoder = Mutex::new(encoder);
         let mut data = application_data(100);
         let tail = [0x17, 3, 3, 0];
         data.extend(tail);
@@ -659,7 +675,7 @@ mod tests {
         let relay = crate::relay_vision_padded(
             &mut input,
             &mut padded,
-            &encoder,
+            &mut encoder,
             Some(direct),
             Some((Arc::new(origin.into_std()?), meter)),
             &progress,
@@ -672,6 +688,76 @@ mod tests {
         assert_eq!(frames, vec![(DIRECT, application_data(100))]);
         assert_eq!(raw, tail);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_vision_padded_flushes_buffered_writer_when_source_is_pending() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+        struct BufferedWriter {
+            buf: Vec<u8>,
+            flushed: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        }
+        impl AsyncWrite for BufferedWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.buf.extend_from_slice(data);
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = self.get_mut();
+                if !this.buf.is_empty() {
+                    let _ = this.flushed.send(std::mem::take(&mut this.buf));
+                }
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        let (mut src_tx, mut src_rx) = tokio::io::duplex(4096);
+        let (flushed_tx, mut flushed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut writer = BufferedWriter {
+            buf: Vec::new(),
+            flushed: flushed_tx,
+        };
+        let mut encoder = Encoder::new(Uuid::from_u128(9), false);
+        let progress = crate::half_close::Progress::default();
+        let relay = tokio::spawn(async move {
+            crate::relay_vision_padded(
+                &mut src_rx,
+                &mut writer,
+                &mut encoder,
+                None,
+                None,
+                &progress,
+            )
+            .await
+            .unwrap();
+        });
+
+        // Write a TLS ServerHello without closing the source (simulating TLS handshake pause).
+        src_tx.write_all(&server_hello(0x1301, true)).await.unwrap();
+        let flushed = tokio::time::timeout(std::time::Duration::from_secs(1), flushed_rx.recv())
+            .await
+            .expect("relay_vision_padded must flush buffered writer on Poll::Pending")
+            .expect("flushed chunk");
+        assert!(!flushed.is_empty());
+
+        drop(src_tx);
+        relay.await.unwrap();
     }
 
     #[test]

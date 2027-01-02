@@ -21,6 +21,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use bytes::BytesMut;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Semaphore, mpsc};
@@ -32,7 +33,7 @@ use crate::backend::Backend;
 use crate::routing::Target;
 use crate::{half_close, mux, udp};
 use engine::{Session, Stream};
-pub(crate) use wire::{carrier_target, datagram, packet, sentinel};
+pub(crate) use wire::{carrier_target, datagram, datagram_into, packet, sentinel};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -183,6 +184,31 @@ pub(crate) async fn relay_with_config(
     }
 }
 
+pub(super) trait SplittableStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    type ReadHalf: AsyncRead + Unpin + Send + 'static;
+    type WriteHalf: AsyncWrite + Unpin + Send + 'static;
+
+    fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf);
+}
+
+impl SplittableStream for Stream {
+    type ReadHalf = engine::StreamReadHalf;
+    type WriteHalf = engine::StreamWriteHalf;
+
+    fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        Stream::into_split(self)
+    }
+}
+
+impl SplittableStream for h2mux::H2ServerStream {
+    type ReadHalf = h2mux::H2ReadHalf;
+    type WriteHalf = h2mux::H2WriteHalf;
+
+    fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        h2mux::H2ServerStream::into_split(self)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_stream_io<S>(
     mut stream: S,
@@ -195,7 +221,7 @@ async fn serve_stream_io<S>(
     carrier_close: &CancellationToken,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableStream,
 {
     let (flags, target) = match timeout(HANDSHAKE, wire::request(&mut stream)).await? {
         Ok(req) => req,
@@ -253,7 +279,7 @@ async fn tcp<S>(
     target: &Target,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableStream,
 {
     let sniff = &ctx.inbound.sniffing;
     let origin = if matches!(ctx.backend.as_ref(), Backend::Native(_)) && sniff.enabled {
@@ -281,7 +307,7 @@ where
     };
     let idle = origin.meter().policy().conn_idle_timeout();
     let progress = half_close::Progress::default();
-    let (read, mut write) = tokio::io::split(stream);
+    let (read, mut write) = stream.into_split();
     let (source, mut dest) = origin.into_split();
     let relay = async {
         let mut read = progress.reader(read);
@@ -328,7 +354,7 @@ async fn packets<S>(
     fixed: Option<Target>,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableStream,
 {
     let info = udp::ContextInfo {
         backend: &ctx.backend,
@@ -336,12 +362,13 @@ where
         flow: ctx.flow(),
         sniffing: &ctx.inbound.sniffing,
     };
-    let (mut read, mut write) = tokio::io::split(stream);
+    let (mut read, mut write) = stream.into_split();
     let (tx, rx) = mpsc::channel(16);
     let (replies, mut down) = mpsc::channel::<udp::Packet>(16);
     let activity = udp::Activity::new();
     let upload = async {
-        while let Ok(packet) = wire::packet(&mut read, fixed.as_ref()).await {
+        let mut slab = BytesMut::new();
+        while let Ok(packet) = wire::packet_with_slab(&mut read, fixed.as_ref(), &mut slab).await {
             activity.touch();
             if tx.send(packet).await.is_err() {
                 break;
@@ -354,15 +381,15 @@ where
         result
     };
     let download = async {
+        let mut buf = Vec::new();
         while let Some(packet) = down.recv().await {
             activity.touch();
-            write
-                .write_all(&wire::datagram(
-                    fixed.is_none().then_some(&packet.target),
-                    &packet.data,
-                )?)
-                .await
-                .context("SMUX UDP reply")?;
+            wire::datagram_into(
+                fixed.is_none().then_some(&packet.target),
+                &packet.data,
+                &mut buf,
+            )?;
+            write.write_all(&buf).await.context("SMUX UDP reply")?;
         }
         Ok(())
     };

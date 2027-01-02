@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -86,6 +87,8 @@ pub struct Ws<S = TcpStream> {
     pending: Bytes,
     /// Reused for outgoing messages once the previous one has been written.
     outgoing: BytesMut,
+    /// Message rejected with `WriteBufferFull` while the underlying write buffer flushes.
+    pending_msg: Option<Message>,
     eof: bool,
     closing: bool,
     /// Ping timer (Xray `heartbeatPeriod`); driven from `poll_read`.
@@ -99,6 +102,7 @@ impl<S> Ws<S> {
             stream,
             pending: Bytes::new(),
             outgoing: BytesMut::new(),
+            pending_msg: None,
             eof: false,
             closing: false,
             heartbeat: None,
@@ -120,6 +124,24 @@ impl<S> Ws<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Ws<S> {
+    /// Flushes and submits any message previously returned in `WriteBufferFull`.
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(msg) = self.pending_msg.take() {
+            match Pin::new(&mut self.stream).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(io_error(err))),
+                Poll::Pending => {
+                    self.pending_msg = Some(msg);
+                    return Poll::Pending;
+                }
+            }
+            Pin::new(&mut self.stream)
+                .start_send(msg)
+                .map_err(io_error)?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
     /// Queues a due Ping; errors surface through the regular read/write paths.
     fn poll_heartbeat(&mut self, cx: &mut Context<'_>) {
         let Some(interval) = self.heartbeat.as_mut() else {
@@ -129,6 +151,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ws<S> {
             self.ping_due = true;
         }
         if self.ping_due
+            && self.pending_msg.is_none()
             && matches!(
                 Pin::new(&mut self.stream).poll_ready(cx),
                 Poll::Ready(Ok(()))
@@ -261,6 +284,9 @@ pub(crate) fn forwarded_client_ip(headers: &http::HeaderMap, trusted: &[String])
 /// Read buffer taken from the pool while a socket has data.
 const READ_BUFFER: usize = 32 * 1024;
 const READ_POOL_LIMIT: usize = 8;
+/// Write spill buffer target capacity (one full frame: 4-byte header + WRITE_CHUNK = 64 KiB).
+const WRITE_BUFFER: usize = WRITE_CHUNK + 4;
+const WRITE_POOL_LIMIT: usize = 8;
 /// Largest frame and message accepted from a client (as configured before for tungstenite).
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
 const MAX_MESSAGE: u64 = 2 * 1024 * 1024;
@@ -278,6 +304,8 @@ const MAX_HEADER: usize = 14;
 thread_local! {
     static READ_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static WRITE_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn take_read_buffer() -> Vec<u8> {
@@ -292,6 +320,31 @@ fn release_read_buffer(buffer: &mut Vec<u8>) {
         let _ = READ_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < READ_POOL_LIMIT {
+                pool.push(old);
+            }
+        });
+    }
+}
+
+fn take_write_buffer(min_cap: usize) -> Vec<u8> {
+    let mut buf = WRITE_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Vec::with_capacity(min_cap.max(WRITE_BUFFER)));
+    buf.clear();
+    if buf.capacity() < min_cap {
+        buf.reserve(min_cap);
+    }
+    buf
+}
+
+fn release_write_buffer(buffer: &mut Vec<u8>) {
+    let mut old = std::mem::take(buffer);
+    let cap = old.capacity();
+    if cap > 0 && cap <= WRITE_BUFFER * 2 {
+        old.clear();
+        let _ = WRITE_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < WRITE_POOL_LIMIT {
                 pool.push(old);
             }
         });
@@ -323,6 +376,87 @@ fn unmask(buffer: &mut [u8], mask: [u8; 4], offset: usize) {
     }
     for (byte, mask) in chunks.into_remainder().iter_mut().zip(rotated) {
         *byte ^= mask;
+    }
+}
+
+/// Fused single-pass unmask from `src` directly into `dst`; `offset` is the
+/// position of `src[0]` in the frame payload.
+fn unmask_into(dst: &mut [u8], src: &[u8], mask: [u8; 4], offset: usize) {
+    assert_eq!(dst.len(), src.len());
+    let mut rotated = [0u8; 8];
+    for (i, byte) in rotated.iter_mut().enumerate() {
+        *byte = mask[(offset + i) & 3];
+    }
+    let word = u64::from_ne_bytes(rotated);
+    let mut dst32 = dst.chunks_exact_mut(32);
+    let mut src32 = src.chunks_exact(32);
+    for (d, s) in (&mut dst32).zip(&mut src32) {
+        let w0 = u64::from_ne_bytes(s[0..8].try_into().unwrap()) ^ word;
+        let w1 = u64::from_ne_bytes(s[8..16].try_into().unwrap()) ^ word;
+        let w2 = u64::from_ne_bytes(s[16..24].try_into().unwrap()) ^ word;
+        let w3 = u64::from_ne_bytes(s[24..32].try_into().unwrap()) ^ word;
+        d[0..8].copy_from_slice(&w0.to_ne_bytes());
+        d[8..16].copy_from_slice(&w1.to_ne_bytes());
+        d[16..24].copy_from_slice(&w2.to_ne_bytes());
+        d[24..32].copy_from_slice(&w3.to_ne_bytes());
+    }
+    let mut dst8 = dst32.into_remainder().chunks_exact_mut(8);
+    let mut src8 = src32.remainder().chunks_exact(8);
+    for (d, s) in (&mut dst8).zip(&mut src8) {
+        let value = u64::from_ne_bytes(s.try_into().unwrap()) ^ word;
+        d.copy_from_slice(&value.to_ne_bytes());
+    }
+    for ((d, &s), m) in dst8
+        .into_remainder()
+        .iter_mut()
+        .zip(src8.remainder())
+        .zip(rotated)
+    {
+        *d = s ^ m;
+    }
+}
+
+#[inline]
+fn write_u64_uninit(dst: &mut [MaybeUninit<u8>], word: u64) {
+    for (slot, byte) in dst.iter_mut().zip(word.to_ne_bytes()) {
+        slot.write(byte);
+    }
+}
+
+/// Fused single-pass unmask from `src` directly into uninitialized `dst`;
+/// `offset` is the position of `src[0]` in the frame payload.
+fn unmask_into_uninit(dst: &mut [MaybeUninit<u8>], src: &[u8], mask: [u8; 4], offset: usize) {
+    assert_eq!(dst.len(), src.len());
+    let mut rotated = [0u8; 8];
+    for (i, byte) in rotated.iter_mut().enumerate() {
+        *byte = mask[(offset + i) & 3];
+    }
+    let word = u64::from_ne_bytes(rotated);
+    let mut dst32 = dst.chunks_exact_mut(32);
+    let mut src32 = src.chunks_exact(32);
+    for (d, s) in (&mut dst32).zip(&mut src32) {
+        let w0 = u64::from_ne_bytes(s[0..8].try_into().unwrap()) ^ word;
+        let w1 = u64::from_ne_bytes(s[8..16].try_into().unwrap()) ^ word;
+        let w2 = u64::from_ne_bytes(s[16..24].try_into().unwrap()) ^ word;
+        let w3 = u64::from_ne_bytes(s[24..32].try_into().unwrap()) ^ word;
+        write_u64_uninit(&mut d[0..8], w0);
+        write_u64_uninit(&mut d[8..16], w1);
+        write_u64_uninit(&mut d[16..24], w2);
+        write_u64_uninit(&mut d[24..32], w3);
+    }
+    let mut dst8 = dst32.into_remainder().chunks_exact_mut(8);
+    let mut src8 = src32.remainder().chunks_exact(8);
+    for (d, s) in (&mut dst8).zip(&mut src8) {
+        let value = u64::from_ne_bytes(s.try_into().unwrap()) ^ word;
+        write_u64_uninit(d, value);
+    }
+    for ((d, &s), m) in dst8
+        .into_remainder()
+        .iter_mut()
+        .zip(src8.remainder())
+        .zip(rotated)
+    {
+        d.write(s ^ m);
     }
 }
 
@@ -467,6 +601,16 @@ impl<S> ServerWs<S> {
             + self.ctrl.capacity()
             + self.spill.capacity()
             + self.pong.as_ref().map_or(0, Vec::capacity)
+    }
+
+    /// Ensures `self.spill` holds a pooled buffer with at least `needed` spare bytes.
+    fn ensure_spill_buffer(&mut self, needed: usize) {
+        if self.spill.capacity() == 0 {
+            self.spill = take_write_buffer(needed);
+            self.spill_pos = 0;
+        } else {
+            self.spill.reserve(needed);
+        }
     }
 
     /// Gives the read buffer back to the pool; a partial header moves to `stash`.
@@ -634,6 +778,7 @@ impl<S> ServerWs<S> {
 impl<S> Drop for ServerWs<S> {
     fn drop(&mut self) {
         release_read_buffer(&mut self.rbuf);
+        release_write_buffer(&mut self.spill);
     }
 }
 
@@ -650,8 +795,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
             ))?;
             self.spill_pos += n;
         }
-        if !self.spill.is_empty() {
-            self.spill = Vec::new();
+        if !self.spill.is_empty() || self.spill.capacity() > 0 {
+            release_write_buffer(&mut self.spill);
             self.spill_pos = 0;
         }
         if self.frame_left > 0 {
@@ -669,6 +814,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                 Poll::Ready(Ok(n)) if n == frame.len() => wrote = true,
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Ok(n)) => {
+                    self.ensure_spill_buffer(frame.len() - n);
                     self.spill.extend_from_slice(&frame[n..]);
                     return self.poll_drain(cx);
                 }
@@ -769,17 +915,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                         if take == 0 {
                             return Poll::Ready(Ok(()));
                         }
-                        let src = &mut self.rbuf[self.rpos..self.rpos + take];
-                        unmask(src, frame.mask, frame.offset);
-                        dst.put_slice(src);
+                        let src = &self.rbuf[self.rpos..self.rpos + take];
+                        // SAFETY: `unmask_into_uninit` writes an initialized byte into every
+                        // slot of `out[..take]` and never writes uninitialized memory.
+                        unsafe {
+                            let out = &mut dst.unfilled_mut()[..take];
+                            unmask_into_uninit(out, src, frame.mask, frame.offset);
+                            dst.assume_init(take);
+                        }
+                        dst.advance(take);
                         frame.offset += take;
                         frame.left -= take as u64;
                         self.rpos += take;
                     } else {
                         let at = self.ctl_len;
-                        let out = &mut self.ctl[at..at + take];
-                        out.copy_from_slice(&self.rbuf[self.rpos..self.rpos + take]);
-                        unmask(out, frame.mask, frame.offset);
+                        unmask_into(
+                            &mut self.ctl[at..at + take],
+                            &self.rbuf[self.rpos..self.rpos + take],
+                            frame.mask,
+                            frame.offset,
+                        );
                         self.ctl_len += take;
                         frame.offset += take;
                         frame.left -= take as u64;
@@ -946,8 +1101,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
         let header_len = data_header(&mut header, size);
         let header = &header[..header_len];
         if !self.inner.is_write_vectored() {
-            // One write per frame: header and payload copied together.
-            self.spill.reserve_exact(header_len + size);
+            // One write per frame: header and payload copied together into a pooled buffer.
+            self.ensure_spill_buffer(header_len + size);
             self.spill.extend_from_slice(header);
             self.spill.extend_from_slice(payload);
             if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
@@ -962,6 +1117,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
         }
         if written < header_len {
             // Rare: the header went out only partly. Keep the rest of the frame.
+            self.ensure_spill_buffer((header_len - written) + size);
             self.spill.extend_from_slice(&header[written..]);
             self.spill.extend_from_slice(payload);
             return Poll::Ready(Ok(size));
@@ -975,6 +1131,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                 }
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(_)) | Poll::Pending => {
+                    self.ensure_spill_buffer(size);
                     self.spill.extend_from_slice(payload);
                     return Poll::Ready(Ok(size));
                 }
@@ -1158,6 +1315,68 @@ mod tests {
         assert!(matches!(frame, Message::Ping(_)));
         reader.abort();
     }
+
+    #[test]
+    fn unmask_into_and_uninit_match_bytewise_across_lengths_and_offsets() {
+        let mask = [0x13, 0x57, 0x9b, 0xdf];
+        for offset in 0..8usize {
+            for len in 0..=105usize {
+                let src: Vec<u8> = (0..len)
+                    .map(|i| ((i * 37 + offset * 11) & 0xff) as u8)
+                    .collect();
+                let expected: Vec<u8> = src
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| b ^ mask[(offset + i) & 3])
+                    .collect();
+
+                let mut out_init = vec![0u8; len];
+                unmask_into(&mut out_init, &src, mask, offset);
+                assert_eq!(out_init, expected, "unmask_into offset={offset} len={len}");
+
+                let mut out_uninit: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); len];
+                unmask_into_uninit(&mut out_uninit, &src, mask, offset);
+                let out_bytes: Vec<u8> = out_uninit
+                    .into_iter()
+                    .map(|slot| unsafe { slot.assume_init() })
+                    .collect();
+                assert_eq!(
+                    out_bytes, expected,
+                    "unmask_into_uninit offset={offset} len={len}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_write_buffer_full_preserves_message_without_data_loss() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (a, b) = tokio::io::duplex(256);
+        let client_cfg = WebSocketConfig::default()
+            .write_buffer_size(128)
+            .max_write_buffer_size(192);
+        let client_raw = WebSocketStream::from_raw_socket(a, Role::Client, Some(client_cfg)).await;
+        let server_raw = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let mut client = Ws::new(client_raw);
+        let mut server = Ws::new(server_raw);
+
+        let payload: Vec<u8> = (0..4096usize).map(|i| (i * 13 + 7) as u8).collect();
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            for chunk in payload.chunks(64) {
+                client.write_all(chunk).await.unwrap();
+            }
+            client.flush().await.unwrap();
+            client.shutdown().await.unwrap();
+            client
+        });
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        let _client = writer.await.unwrap();
+        assert_eq!(got, expected);
+    }
 }
 fn io_error(error: Error) -> io::Error {
     match error {
@@ -1195,9 +1414,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Ws<S> {
                     break;
                 }
                 // Xray reads any data frame as a byte stream (connection.go NextReader).
-                Some(Ok(Message::Text(text))) => {
-                    self.pending = Bytes::copy_from_slice(text.as_bytes())
-                }
+                Some(Ok(Message::Text(text))) => self.pending = text.into(),
                 Some(Err(error)) => return Poll::Ready(Err(io_error(error))),
                 Some(Ok(_)) => {}
             }
@@ -1217,6 +1434,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Ws<S> {
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        match self.poll_drain_pending(cx) {
+            Poll::Ready(res) => res?,
+            Poll::Pending => {
+                self.outgoing = BytesMut::new();
+                return Poll::Pending;
+            }
+        }
         let stream = Pin::new(&mut self.stream);
         match stream.poll_ready(cx) {
             Poll::Ready(res) => res.map_err(io_error)?,
@@ -1230,27 +1454,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Ws<S> {
         let payload = self.outgoing.split().freeze();
         match Pin::new(&mut self.stream).start_send(Message::Binary(payload)) {
             Ok(()) => Poll::Ready(Ok(size)),
-            Err(Error::WriteBufferFull(_)) => {
-                ready!(Pin::new(&mut self.stream).poll_flush(cx)).map_err(io_error)?;
-                self.outgoing.extend_from_slice(&bytes[..size]);
-                let retry_payload = self.outgoing.split().freeze();
-                Pin::new(&mut self.stream)
-                    .start_send(Message::Binary(retry_payload))
-                    .map_err(io_error)?;
-                Poll::Ready(Ok(size))
-            }
+            Err(Error::WriteBufferFull(msg)) => match Pin::new(&mut self.stream).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    Pin::new(&mut self.stream)
+                        .start_send(*msg)
+                        .map_err(io_error)?;
+                    Poll::Ready(Ok(size))
+                }
+                Poll::Ready(Err(err)) => Poll::Ready(Err(io_error(err))),
+                Poll::Pending => {
+                    self.pending_msg = Some(*msg);
+                    self.outgoing = BytesMut::new();
+                    Poll::Ready(Ok(size))
+                }
+            },
             Err(err) => Poll::Ready(Err(io_error(err))),
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain_pending(cx))?;
         Pin::new(&mut self.stream).poll_flush(cx).map_err(io_error)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.closing && self.eof {
+            self.pending_msg = None;
             return Poll::Ready(Ok(()));
         }
+        ready!(self.poll_drain_pending(cx))?;
         Pin::new(&mut self.stream).poll_close(cx).map_err(io_error)
     }
 }
@@ -1930,6 +2162,48 @@ mod server_tests {
         let echo = client.next().await.unwrap().unwrap();
         assert_eq!(echo, Message::binary(&b"early-ok"[..]));
         drop(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn non_vectored_writes_reuse_pooled_spill_buffer_and_drop_returns_it() {
+        // Clear any leftover buffers in this thread's WRITE_POOL.
+        WRITE_POOL.with(|pool| pool.borrow_mut().clear());
+
+        let mut io = ScriptIo::new(Vec::new(), 42);
+        io.vectored = false;
+        io.max_write = 100_000;
+        let mut ws = ServerWs::new(io, Bytes::new(), 0);
+
+        let payload = vec![0xABu8; 16 * 1024];
+        ws.write_all(&payload).await.unwrap();
+        ws.flush().await.unwrap();
+        assert_eq!(ws.held_capacity(), 0);
+
+        let first_ptr = WRITE_POOL.with(|pool| {
+            let pool = pool.borrow();
+            assert_eq!(pool.len(), 1);
+            pool[0].as_ptr() as usize
+        });
+
+        // A second non-vectored write should pop and return the exact same buffer.
+        ws.write_all(&payload).await.unwrap();
+        ws.flush().await.unwrap();
+        assert_eq!(ws.held_capacity(), 0);
+
+        let second_ptr = WRITE_POOL.with(|pool| {
+            let pool = pool.borrow();
+            assert_eq!(pool.len(), 1);
+            pool[0].as_ptr() as usize
+        });
+        assert_eq!(first_ptr, second_ptr);
+
+        // Verify Drop returns an undrained spill buffer back to WRITE_POOL.
+        WRITE_POOL.with(|pool| pool.borrow_mut().clear());
+        ws.ensure_spill_buffer(128);
+        ws.spill.extend_from_slice(b"partial");
+        drop(ws);
+        let pooled_after_drop = WRITE_POOL.with(|pool| pool.borrow().len());
+        assert_eq!(pooled_after_drop, 1);
     }
 
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;

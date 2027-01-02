@@ -8,9 +8,9 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{
     AtomicBool, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -23,10 +23,11 @@ use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at};
+use tokio_util::sync::PollSender;
 
 use crate::bdp;
 use crate::xhttp_config::{Config, Place};
@@ -49,45 +50,35 @@ const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_WINDOW: u32 = bdp::H2_BASE_WINDOW;
 
-pub struct Settings {
-    config: Config,
-    /// Shared by every connection: packet uploads may arrive on any of them.
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+const SESSION_SHARDS: usize = 16;
+
+fn session_shard_index(id: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in id.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (((h >> 32) ^ h) as usize) & (SESSION_SHARDS - 1)
+}
+
+struct SessionStore {
+    /// Shared by every connection (and by split upload/download settings):
+    /// packet uploads and downloads may arrive on different connections or listeners.
+    sessions: [RwLock<HashMap<String, Arc<Session>>>; SESSION_SHARDS],
+    session_count: AtomicUsize,
     reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
     budget: Arc<ProcessBudget>,
 }
 
-/// Process-wide (or test-isolated) packet-up buffer budget shared across all
-/// `Settings` instances.
-struct ProcessBudget {
-    used: AtomicUsize,
-    limit: usize,
-    freed: tokio::sync::Notify,
-}
-
-impl ProcessBudget {
-    fn new(limit: usize) -> Self {
+impl SessionStore {
+    fn with_budget(budget: Arc<ProcessBudget>) -> Self {
         Self {
-            used: AtomicUsize::new(0),
-            limit,
-            freed: tokio::sync::Notify::new(),
-        }
-    }
-
-    #[cfg(test)]
-    fn used(&self) -> usize {
-        self.used.load(Relaxed)
-    }
-
-    fn try_reserve(&self, amount: usize) -> bool {
-        try_reserve_budget(&self.used, amount, self.limit)
-    }
-
-    fn release(&self, amount: usize) {
-        if amount > 0 {
-            self.used.fetch_sub(amount, Relaxed);
-            self.freed.notify_waiters();
+            sessions: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            session_count: AtomicUsize::new(0),
+            reaper_running: AtomicBool::new(false),
+            slots: Arc::new(Semaphore::new(4096)),
+            budget,
         }
     }
 }
@@ -96,23 +87,35 @@ impl ProcessBudget {
 fn global_process_budget() -> Arc<ProcessBudget> {
     static GLOBAL: std::sync::OnceLock<Arc<ProcessBudget>> = std::sync::OnceLock::new();
     GLOBAL
-        .get_or_init(|| Arc::new(ProcessBudget::new(MAX_BUFFERED_BYTES)))
+        .get_or_init(|| Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES)))
         .clone()
 }
 
+pub struct Settings {
+    config: Config,
+    store: Arc<SessionStore>,
+}
+
 impl Settings {
-    fn new(config: Config) -> Self {
+    pub fn new(config: Config) -> Self {
         Self::with_budget(config, global_process_budget())
     }
 
     fn with_budget(config: Config, budget: Arc<ProcessBudget>) -> Self {
         Self {
             config,
-            sessions: Mutex::default(),
-            reaper_running: AtomicBool::new(false),
-            slots: Arc::new(Semaphore::new(4096)),
-            budget,
+            store: Arc::new(SessionStore::with_budget(budget)),
         }
+    }
+
+    /// Build a companion `Settings` for the server-side `downloadSettings` endpoint,
+    /// sharing the same `SessionStore` so split upload/download sessions correlate by ID.
+    pub fn download_settings(&self) -> Option<Arc<Self>> {
+        let dl = self.config.download_server.as_ref()?;
+        Some(Arc::new(Self {
+            config: (*dl.xhttp).clone(),
+            store: self.store.clone(),
+        }))
     }
 }
 
@@ -131,6 +134,104 @@ impl<'de> serde::Deserialize<'de> for Settings {
     }
 }
 
+/// Process-wide (or test-isolated) packet-up buffer budget shared across all
+/// `Settings` instances.
+type ProcessBudget = ByteBudget;
+
+/// Tracks buffered `packet-up` bytes for either a single session or the shared
+/// process-wide budget, guarding `Notify::notify_waiters()` behind an atomic
+/// waiter count so uncontended releases never touch `Notify`'s internal state
+/// and per-session stalls never wake unrelated sessions.
+struct ByteBudget {
+    bytes: AtomicUsize,
+    limit: usize,
+    waiters: AtomicUsize,
+    freed: tokio::sync::Notify,
+}
+
+impl ByteBudget {
+    fn new() -> Self {
+        Self::with_limit(MAX_BUFFERED_BYTES)
+    }
+
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            limit,
+            waiters: AtomicUsize::new(0),
+            freed: tokio::sync::Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.bytes.load(Acquire)
+    }
+
+    fn try_reserve(&self, amount: usize, limit: usize) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        self.bytes
+            .try_update(SeqCst, SeqCst, |current| {
+                current.checked_add(amount).filter(|&next| next <= limit)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        // `SeqCst` pairs with the waiter's `SeqCst` increment of `waiters` and
+        // `SeqCst` re-check of `bytes`, preventing Store-Load reordering on ARM64
+        // so a waiter cannot sleep past a release.
+        self.bytes.fetch_sub(amount, SeqCst);
+        if self.waiters.load(SeqCst) > 0 {
+            self.freed.notify_waiters();
+        }
+    }
+}
+
+/// RAII guard that keeps `ByteBudget::waiters` balanced even on timeout or task
+/// cancellation.
+struct WaiterGuard<'a>(&'a ByteBudget);
+
+impl<'a> WaiterGuard<'a> {
+    fn new(budget: &'a ByteBudget) -> Self {
+        budget.waiters.fetch_add(1, SeqCst);
+        Self(budget)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, AcqRel);
+    }
+}
+
+enum ReserveOutcome {
+    Reserved,
+    SessionFull,
+    GlobalFull,
+}
+
+fn try_reserve_pair(
+    session: &ByteBudget,
+    global: &ProcessBudget,
+    amount: usize,
+    session_limit: usize,
+) -> ReserveOutcome {
+    if !session.try_reserve(amount, session_limit) {
+        return ReserveOutcome::SessionFull;
+    }
+    if global.try_reserve(amount, global.limit) {
+        return ReserveOutcome::Reserved;
+    }
+    session.release(amount);
+    ReserveOutcome::GlobalFull
+}
+
 /// A packet-up buffer's reservation against the session and global budgets.
 /// While a POST is still being read, `len` is the reserved amount (at least
 /// the bytes collected so far) and `bytes` is empty; once complete, `bytes`
@@ -140,7 +241,7 @@ struct BudgetedBytes {
     bytes: Bytes,
     len: usize,
     global: Arc<ProcessBudget>,
-    session: Arc<AtomicUsize>,
+    session: Arc<ByteBudget>,
 }
 
 impl BudgetedBytes {
@@ -158,7 +259,7 @@ impl BudgetedBytes {
         let excess = self.len.saturating_sub(actual);
         self.len = actual;
         if excess > 0 {
-            self.session.fetch_sub(excess, Relaxed);
+            self.session.release(excess);
             self.global.release(excess);
         }
     }
@@ -178,19 +279,58 @@ async fn reserve_budget(
         return true;
     }
     loop {
-        // Registered before the check, so a release in between is not missed.
-        let freed = reservation.global.freed.notified();
-        let mut freed = std::pin::pin!(freed);
-        freed.as_mut().enable();
-        if try_reserve_budget(&reservation.session, amount, session_limit) {
-            if reservation.global.try_reserve(amount) {
+        let wait_session = match try_reserve_pair(
+            &reservation.session,
+            &reservation.global,
+            amount,
+            session_limit,
+        ) {
+            ReserveOutcome::Reserved => {
                 reservation.len += amount;
                 return true;
             }
-            reservation.session.fetch_sub(amount, Relaxed);
-        }
-        if tokio::time::timeout_at(deadline, freed).await.is_err() {
-            return false;
+            ReserveOutcome::SessionFull => true,
+            ReserveOutcome::GlobalFull => false,
+        };
+        let wait_on = if wait_session {
+            &reservation.session
+        } else {
+            &reservation.global
+        };
+        // Register the `Notify` waiter BEFORE incrementing `waiters` (SeqCst)
+        // and re-checking `bytes` (SeqCst), so any concurrent `release()` either
+        // is observed by our re-check or sees `waiters > 0` after `enable()`.
+        let outcome = {
+            let freed = wait_on.freed.notified();
+            let mut freed = std::pin::pin!(freed);
+            freed.as_mut().enable();
+            let _guard = WaiterGuard::new(wait_on);
+            match try_reserve_pair(
+                &reservation.session,
+                &reservation.global,
+                amount,
+                session_limit,
+            ) {
+                ReserveOutcome::Reserved => Some(true),
+                // The bottleneck switched between session and global while we registered.
+                ReserveOutcome::SessionFull if !wait_session => None,
+                ReserveOutcome::GlobalFull if wait_session => None,
+                ReserveOutcome::SessionFull | ReserveOutcome::GlobalFull => {
+                    if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        match outcome {
+            Some(true) => {
+                reservation.len += amount;
+                return true;
+            }
+            Some(false) => return false,
+            None => {}
         }
     }
 }
@@ -198,7 +338,7 @@ async fn reserve_budget(
 impl Drop for BudgetedBytes {
     fn drop(&mut self) {
         if self.len > 0 {
-            self.session.fetch_sub(self.len, Relaxed);
+            self.session.release(self.len);
             self.global.release(self.len);
         }
     }
@@ -213,17 +353,6 @@ fn session_buffer_limit(config: &Config) -> usize {
         .clamp(MAX_SESSION_BUFFERED_BYTES, MAX_BUFFERED_BYTES)
 }
 
-fn try_reserve_budget(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
-    if amount == 0 {
-        return true;
-    }
-    counter
-        .try_update(Relaxed, Relaxed, |current| {
-            current.checked_add(amount).filter(|&next| next <= limit)
-        })
-        .is_ok()
-}
-
 enum Packet {
     Data(u64, BudgetedBytes),
     /// The body of a stream-up request.
@@ -234,29 +363,48 @@ struct Session {
     packets: mpsc::Sender<Packet>,
     /// Taken by the download request.
     queue: Mutex<Option<mpsc::Receiver<Packet>>>,
+    /// True once `queue` has been taken, letting the reaper skip active sessions
+    /// without acquiring `queue.lock()`.
+    queue_taken: AtomicBool,
     has_stream: AtomicBool,
     created_at: tokio::time::Instant,
-    buffered_bytes: Arc<AtomicUsize>,
+    buffered_bytes: Arc<ByteBudget>,
     global_budget: Arc<ProcessBudget>,
 }
 
 impl Settings {
     fn session(self: &Arc<Self>, id: &str) -> Option<Arc<Session>> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let shard = &self.store.sessions[session_shard_index(id)];
+        // Fast path: existing packet-up session under shared read lock.
+        if let Some(session) = shard.read().unwrap().get(id) {
+            return Some(session.clone());
+        }
+        if id.len() > 128 {
+            return None;
+        }
+        let mut sessions = shard.write().unwrap();
         if let Some(session) = sessions.get(id) {
             return Some(session.clone());
         }
-        if sessions.len() >= MAX_SESSIONS || id.len() > 128 {
+        if self
+            .store
+            .session_count
+            .try_update(AcqRel, Relaxed, |count| {
+                (count < MAX_SESSIONS).then_some(count + 1)
+            })
+            .is_err()
+        {
             return None;
         }
         let (packets, queue) = mpsc::channel(self.config.max_buffered);
         let session = Arc::new(Session {
             packets,
             queue: Mutex::new(Some(queue)),
+            queue_taken: AtomicBool::new(false),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
-            buffered_bytes: Arc::new(AtomicUsize::new(0)),
-            global_budget: self.budget.clone(),
+            buffered_bytes: Arc::new(ByteBudget::new()),
+            global_budget: self.store.budget.clone(),
         });
         sessions.insert(id.to_owned(), session.clone());
         drop(sessions);
@@ -266,30 +414,74 @@ impl Settings {
 
     fn ensure_reaper(self: &Arc<Self>) {
         if self
+            .store
             .reaper_running
-            .compare_exchange(false, true, Acquire, Relaxed)
+            .compare_exchange(false, true, AcqRel, Relaxed)
             .is_err()
         {
             return;
         }
-        let weak = Arc::downgrade(self);
+        let weak = Arc::downgrade(&self.store);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
+            let mut expired = Vec::new();
             loop {
                 ticker.tick().await;
-                let Some(settings) = weak.upgrade() else {
+                let Some(store) = weak.upgrade() else {
                     break;
                 };
                 let now = tokio::time::Instant::now();
-                let mut sessions = settings.sessions.lock().unwrap();
-                sessions.retain(|_, session| {
-                    !(now.duration_since(session.created_at) >= SESSION_TTL
-                        && session.queue.lock().unwrap().take().is_some())
-                });
-                if sessions.is_empty() {
-                    settings.reaper_running.store(false, Release);
+                for shard in &store.sessions {
+                    expired.clear();
+                    {
+                        let sessions = shard.read().unwrap();
+                        for (id, session) in sessions.iter() {
+                            if !session.queue_taken.load(Acquire)
+                                && now.duration_since(session.created_at) >= SESSION_TTL
+                            {
+                                expired.push(id.clone());
+                            }
+                        }
+                    }
+                    if expired.is_empty() {
+                        continue;
+                    }
+                    let mut sessions = shard.write().unwrap();
+                    let mut removed = 0usize;
+                    for id in expired.drain(..) {
+                        let expired_now = sessions.get(&id).is_some_and(|session| {
+                            if !session.queue_taken.load(Acquire)
+                                && now.duration_since(session.created_at) >= SESSION_TTL
+                                && session.queue.lock().unwrap().take().is_some()
+                            {
+                                session.queue_taken.store(true, Release);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if expired_now {
+                            sessions.remove(&id);
+                            removed += 1;
+                        }
+                    }
+                    if removed > 0 {
+                        store.session_count.fetch_sub(removed, AcqRel);
+                    }
+                }
+                if store.session_count.load(Acquire) == 0 {
+                    store.reaper_running.store(false, Release);
+                    // Re-check in case a session arrived right before we cleared `reaper_running`.
+                    if store.session_count.load(Acquire) != 0
+                        && store
+                            .reaper_running
+                            .compare_exchange(false, true, AcqRel, Relaxed)
+                            .is_ok()
+                    {
+                        continue;
+                    }
                     break;
                 }
             }
@@ -297,12 +489,14 @@ impl Settings {
     }
 
     fn forget(&self, id: &str, session: &Arc<Session>) {
-        let mut sessions = self.sessions.lock().unwrap();
+        let shard = &self.store.sessions[session_shard_index(id)];
+        let mut sessions = shard.write().unwrap();
         if sessions
             .get(id)
             .is_some_and(|old| Arc::ptr_eq(old, session))
         {
             sessions.remove(id);
+            self.store.session_count.fetch_sub(1, AcqRel);
         }
     }
 }
@@ -333,7 +527,24 @@ enum Action {
 fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
     use Action::*;
     let config = &settings.config;
-    if !config.host.is_empty() {
+    // Check if this is a GET download request targeting server-side `downloadSettings`
+    // (different host or path on the same listener).
+    let active_config = if request.method == Method::GET {
+        if let Some(dl) = &config.download_server {
+            let primary_path_ok = request.uri.path().starts_with(&config.path);
+            let dl_path_ok = request.uri.path().starts_with(&dl.xhttp.path);
+            if dl_path_ok && !primary_path_ok {
+                &*dl.xhttp
+            } else {
+                config
+            }
+        } else {
+            config
+        }
+    } else {
+        config
+    };
+    if !active_config.host.is_empty() {
         let host = request.uri.authority().cloned().or_else(|| {
             request
                 .headers
@@ -343,11 +554,11 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
                 .parse::<Authority>()
                 .ok()
         });
-        if !host.is_some_and(|host| host.host().eq_ignore_ascii_case(&config.host)) {
+        if !host.is_some_and(|host| host.host().eq_ignore_ascii_case(&active_config.host)) {
             return Refuse(StatusCode::NOT_FOUND);
         }
     }
-    if !request.uri.path().starts_with(&config.path) {
+    if !request.uri.path().starts_with(&active_config.path) {
         return Refuse(StatusCode::NOT_FOUND);
     }
     if request.method == Method::OPTIONS
@@ -357,10 +568,10 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
     {
         return Preflight;
     }
-    if !config.padding_valid(&request.uri, &request.headers) {
+    if !active_config.padding_valid(&request.uri, &request.headers) {
         return Refuse(StatusCode::BAD_REQUEST);
     }
-    let (id, seq) = config.metadata(&request.uri, &request.headers);
+    let (id, seq) = active_config.metadata(&request.uri, &request.headers);
     if id.is_empty() {
         if !config.stream_one {
             return Refuse(StatusCode::BAD_REQUEST);
@@ -514,9 +725,9 @@ impl Queue {
             if let Some(stream) = &mut self.stream {
                 return stream.body.poll_data(cx);
             }
-            if let Some(budgeted) = self.early.remove(&self.next) {
+            if let Some(mut budgeted) = self.early.remove(&self.next) {
                 self.next += 1;
-                let data = budgeted.bytes.clone();
+                let data = std::mem::take(&mut budgeted.bytes);
                 drop(budgeted);
                 if data.is_empty() {
                     continue;
@@ -527,8 +738,17 @@ impl Queue {
                 return Poll::Ready(Some(Err(io::Error::other("packet queue is too large"))));
             }
             match ready!(self.packets.poll_recv(cx)) {
-                Some(Packet::Data(seq, data)) => {
-                    if seq >= self.next {
+                Some(Packet::Data(seq, mut data)) => {
+                    if seq == self.next {
+                        self.next += 1;
+                        let bytes = std::mem::take(&mut data.bytes);
+                        drop(data);
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(bytes)));
+                    }
+                    if seq > self.next {
                         self.early.insert(seq, data);
                     }
                 }
@@ -546,8 +766,8 @@ enum Source {
 
 enum Sink {
     H2(SendStream<Bytes>),
-    /// An HTTP/1.1 or HTTP/3 response body, and word that it was dropped.
-    Pipe(DuplexStream, oneshot::Receiver<()>),
+    /// An HTTP/1.1 or HTTP/3 response body channel, and word that it was dropped.
+    Channel(Option<PollSender<Bytes>>, oneshot::Receiver<()>),
 }
 
 /// One tunnel, whatever requests carry its two directions.
@@ -555,7 +775,7 @@ pub struct Stream {
     source: Source,
     sink: Sink,
     pending: Bytes,
-    /// Reused for outgoing DATA payloads once h2 has written the previous one.
+    /// Reused for outgoing payloads once the previous chunk has been written.
     outgoing: BytesMut,
     /// A write waits for capacity, and owns h2's one wakeup slot of the stream.
     writing: bool,
@@ -597,15 +817,20 @@ impl Stream {
     fn poll_gone(&mut self, cx: &mut Context<'_>) -> bool {
         match &mut self.sink {
             Sink::H2(send) => !self.writing && !self.closed && send.poll_reset(cx).is_ready(),
-            Sink::Pipe(_, gone) => Pin::new(gone).poll(cx).is_ready(),
+            Sink::Channel(_, gone) => Pin::new(gone).poll(cx).is_ready(),
         }
     }
 
     fn finish(&mut self) {
         if !self.closed {
             self.closed = true;
-            if let Sink::H2(send) = &mut self.sink {
-                let _ = send.send_data(Bytes::new(), true);
+            match &mut self.sink {
+                Sink::H2(send) => {
+                    let _ = send.send_data(Bytes::new(), true);
+                }
+                Sink::Channel(sender, _) => {
+                    *sender = None;
+                }
             }
         }
     }
@@ -697,7 +922,29 @@ impl AsyncWrite for Stream {
         }
         let stream = &mut *self;
         let send = match &mut stream.sink {
-            Sink::Pipe(pipe, _) => return Pin::new(pipe).poll_write(cx, buffer),
+            Sink::Channel(sender, _) => {
+                let Some(sender) = sender else {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                };
+                match sender.poll_reserve(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(_)) => {
+                        return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                    }
+                    Poll::Pending => {
+                        if stream.outgoing.capacity() != 0 {
+                            stream.outgoing = BytesMut::new();
+                        }
+                        return Poll::Pending;
+                    }
+                }
+                let length = buffer.len().min(CHUNK);
+                stream.outgoing.extend_from_slice(&buffer[..length]);
+                sender
+                    .send_item(stream.outgoing.split().freeze())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                return Poll::Ready(Ok(length));
+            }
             Sink::H2(send) => send,
         };
         let requested = buffer.len().min(CHUNK);
@@ -722,20 +969,12 @@ impl AsyncWrite for Stream {
         Poll::Ready(Ok(length))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.sink {
-            // The HTTP/2 connection drives queued frames independently of this stream.
-            Sink::H2(_) => Poll::Ready(Ok(())),
-            Sink::Pipe(pipe, _) => Pin::new(pipe).poll_flush(cx),
-        }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Queued frames are driven independently by the HTTP/2 connection or response body task.
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        if let Sink::Pipe(pipe, _) = &mut this.sink {
-            this.closed = true;
-            return Pin::new(pipe).poll_shutdown(cx);
-        }
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.finish();
         Poll::Ready(Ok(()))
     }
@@ -756,6 +995,7 @@ fn download_source(
         return Some((Source::Body(body), None));
     };
     let packets = session.queue.lock().unwrap().take()?;
+    session.queue_taken.store(true, Release);
     let queue = Queue {
         packets,
         early: BTreeMap::new(),
@@ -781,11 +1021,11 @@ async fn receive_packet(
     seq: u64,
 ) -> Result<(StatusCode, bool)> {
     // Xray answers 400 to a bad header payload or an unreadable body.
-    let Ok(mut data) = config.header_payload(headers) else {
+    let Ok(header_data) = config.header_payload(headers) else {
         return Ok((StatusCode::BAD_REQUEST, false));
     };
     let wants_body = matches!(config.data_place, Place::Auto | Place::Body);
-    let before = data.len();
+    let before = header_data.len();
     if before > config.max_post {
         return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
     }
@@ -812,21 +1052,28 @@ async fn receive_packet(
     if !reserve_budget(&mut reserved, before, session_limit, deadline).await {
         return Ok((StatusCode::TOO_MANY_REQUESTS, false));
     }
+    // Store the first non-empty body chunk zero-copy when there is no header
+    // payload; promote to `multi` only if a second chunk arrives.
+    let mut single: Option<Bytes> = None;
+    let mut multi = header_data;
+    let mut total_len = before;
     if wants_body {
         // Never reserve the full untrusted Content-Length upfront before bytes
         // arrive; cap pre-allocation and incremental budget reservations to CHUNK.
         let max_total = declared
             .map(|length| before.saturating_add(length as usize).min(config.max_post))
             .unwrap_or(config.max_post);
-        if let Some(length) = declared {
-            data.reserve((length as usize).min(CHUNK));
+        if !multi.is_empty()
+            && let Some(length) = declared
+        {
+            multi.reserve((length as usize).min(CHUNK));
         }
         let mut body = body;
         loop {
             // Make room for at most one bounded read chunk ahead before asking
             // the transport for it, so stalled uploads with large Content-Length
             // cannot exhaust the shared buffer budget before sending bytes.
-            let target = data.len().saturating_add(CHUNK).min(max_total);
+            let target = total_len.saturating_add(CHUNK).min(max_total);
             if target > reserved.len {
                 let extra = target - reserved.len;
                 if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
@@ -840,8 +1087,10 @@ async fn receive_packet(
                 Ok(Some(Err(_))) => return Ok((StatusCode::BAD_REQUEST, false)),
                 Ok(Some(Ok(chunk))) => chunk,
             };
-            let Some(new_len) = data
-                .len()
+            if chunk.is_empty() {
+                continue;
+            }
+            let Some(new_len) = total_len
                 .checked_add(chunk.len())
                 .filter(|length| *length <= config.max_post)
             else {
@@ -850,23 +1099,39 @@ async fn receive_packet(
             if new_len > reserved.len {
                 // A transport delivered a chunk larger than the reserved
                 // read-ahead window. Account for the difference before
-                // copying it into the packet buffer.
+                // retaining it in the packet buffer.
                 let extra = new_len - reserved.len;
                 if !reserve_budget(&mut reserved, extra, session_limit, deadline).await {
                     return Ok((StatusCode::TOO_MANY_REQUESTS, false));
                 }
             }
-            data.extend_from_slice(&chunk);
+            if total_len == 0 && single.is_none() {
+                single = Some(chunk);
+            } else {
+                if let Some(first) = single.take() {
+                    let cap = declared
+                        .map(|length| (length as usize).min(config.max_post))
+                        .unwrap_or(new_len)
+                        .min(first.len().saturating_add(CHUNK))
+                        .max(new_len);
+                    multi.reserve(cap);
+                    multi.extend_from_slice(&first);
+                }
+                multi.extend_from_slice(&chunk);
+            }
+            total_len = new_len;
         }
     }
-    let len = data.len();
-    if len > config.max_post {
+    if total_len > config.max_post {
         return Ok((StatusCode::PAYLOAD_TOO_LARGE, false));
     }
-    let empty_body = len == before;
-    reserved.release_excess(len);
-    debug_assert_eq!(reserved.len, len);
-    reserved.bytes = data.into();
+    let empty_body = total_len == before;
+    reserved.release_excess(total_len);
+    debug_assert_eq!(reserved.len, total_len);
+    reserved.bytes = match single {
+        Some(bytes) => bytes,
+        None => multi.into(),
+    };
     // Xray holds up to scMaxBufferedPosts packets per session and blocks the POST
     // when the queue is full; wait for the tunnel to drain instead of failing it.
     if session.has_stream.load(Relaxed)
@@ -1002,7 +1267,7 @@ where
     R: Future<Output = Result<()>> + Send + 'static,
 {
     // Cleartext inbounds speak both protocols, as Go's server does.
-    let mut prefix = Vec::new();
+    let mut prefix = Vec::with_capacity(256);
     timeout(crate::CONNECT_TIMEOUT, async {
         while prefix.len() < PREFACE.len() && PREFACE.starts_with(&prefix) {
             if stream.read_buf(&mut prefix).await? == 0 {
@@ -1159,7 +1424,7 @@ async fn h2_request<R: Future<Output = Result<()>>>(
             Ok(())
         }
         Action::Download(session) => {
-            let Ok(_slot) = settings.slots.clone().try_acquire_owned() else {
+            let Ok(_slot) = settings.store.slots.clone().try_acquire_owned() else {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE);
             };
             let Some((source, _forget)) = download_source(&settings, body, session) else {
@@ -1184,18 +1449,16 @@ fn header_limit(config: &Config) -> usize {
     config.max_header.saturating_add(4096).max(16 * 1024)
 }
 
-/// A response body fed through a pipe.
+/// A response body fed through a bounded zero-copy `Bytes` channel.
 struct Reply {
-    pipe: Option<DuplexStream>,
-    buffer: BytesMut,
+    rx: Option<mpsc::Receiver<Bytes>>,
     _dropped: Option<oneshot::Sender<()>>,
 }
 
 impl Reply {
     fn empty() -> Self {
         Self {
-            pipe: None,
-            buffer: BytesMut::new(),
+            rx: None,
             _dropped: None,
         }
     }
@@ -1210,24 +1473,23 @@ impl Body for Reply {
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let this = &mut *self;
-        let Some(pipe) = &mut this.pipe else {
-            return Poll::Ready(None);
-        };
-        this.buffer.reserve(CHUNK);
-        let mut window = ReadBuf::uninit(this.buffer.spare_capacity_mut());
-        ready!(Pin::new(pipe).poll_read(cx, &mut window))?;
-        let filled = window.filled().len();
-        if filled == 0 {
-            this.pipe = None;
-            return Poll::Ready(None);
+        loop {
+            let Some(rx) = &mut this.rx else {
+                return Poll::Ready(None);
+            };
+            match ready!(rx.poll_recv(cx)) {
+                Some(bytes) if bytes.is_empty() => continue,
+                Some(bytes) => return Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                None => {
+                    this.rx = None;
+                    return Poll::Ready(None);
+                }
+            }
         }
-        // SAFETY: poll_read initialised that many bytes of the spare capacity.
-        unsafe { this.buffer.set_len(this.buffer.len() + filled) };
-        Poll::Ready(Some(Ok(Frame::data(this.buffer.split().freeze()))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.pipe.is_none()
+        self.rx.is_none()
     }
 }
 
@@ -1286,16 +1548,15 @@ where
         };
         Ok(builder.body(Reply::empty())?)
     };
-    // A response body and the pipe that fills it.
+    // A response body and the bounded channel that feeds it.
     let streamed = || {
-        let (near, far) = tokio::io::duplex(2 * CHUNK);
+        let (tx, rx) = mpsc::channel::<Bytes>(16);
         let (dropped, gone) = oneshot::channel();
         let reply = Reply {
-            pipe: Some(far),
-            buffer: BytesMut::new(),
+            rx: Some(rx),
             _dropped: Some(dropped),
         };
-        (near, gone, reply)
+        (tx, gone, reply)
     };
     match action {
         Action::Refuse(code) => refuse(code),
@@ -1314,39 +1575,33 @@ where
                 return refuse(StatusCode::CONFLICT);
             };
             let response = unbuffered(status(StatusCode::OK));
-            let (mut pipe, mut gone, reply) = streamed();
+            let (send, mut gone, reply) = streamed();
             let settings = settings.clone();
             tokio::spawn(async move {
-                let (send, mut padding) = mpsc::channel::<Bytes>(1);
-                let write = async {
-                    while let Some(bytes) = padding.recv().await {
-                        if pipe.write_all(&bytes).await.is_err() {
-                            return;
-                        }
-                    }
-                };
                 let wait = keep_answering(&settings.config, finished, keepalive, |bytes| {
                     let send = send.clone();
                     async move { send.send(bytes).await.is_ok() }
                 });
                 tokio::select! {
                     () = wait => {}
-                    () = write => {}
                     _ = &mut gone => {}
                 }
             });
             Ok(response.body(reply)?)
         }
         Action::Download(session) => {
-            let Ok(slot) = settings.slots.clone().try_acquire_owned() else {
+            let Ok(slot) = settings.store.slots.clone().try_acquire_owned() else {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE);
             };
             let Some((source, forget)) = download_source(&settings, body, session) else {
                 return refuse(StatusCode::CONFLICT);
             };
             let response = download_headers(config, status(StatusCode::OK));
-            let (pipe, gone, reply) = streamed();
-            let run = tunnel(Stream::new(source, Sink::Pipe(pipe, gone)));
+            let (send, gone, reply) = streamed();
+            let run = tunnel(Stream::new(
+                source,
+                Sink::Channel(Some(PollSender::new(send)), gone),
+            ));
             tokio::spawn(async move {
                 let _held = (slot, forget);
                 if let Err(error) = run.await {
@@ -1383,6 +1638,7 @@ where
         .max_field_section_size(header_limit(&settings.config) as u64)
         .build(h3_quinn::Connection::new(connection))
         .await?;
+    let trusted: Arc<[String]> = Arc::from(trusted);
     let mut requests = JoinSet::new();
     loop {
         let resolver = tokio::select! {
@@ -1394,7 +1650,7 @@ where
                 Err(error) => return Err(error.into()),
             }
         };
-        let (settings, trusted, handle) = (settings.clone(), trusted.to_vec(), handle.clone());
+        let (settings, trusted, handle) = (settings.clone(), Arc::clone(&trusted), handle.clone());
         requests.spawn(async move {
             let served = async {
                 let (request, stream) = resolver.resolve_request().await?;
@@ -1427,18 +1683,42 @@ where
 }
 
 async fn h3_body(mut send: H3Send, mut reply: Reply) -> Result<()> {
+    if reply.is_end_stream() {
+        send.finish().await?;
+        return Ok(());
+    }
+    let probe = tokio::time::sleep(PROBE);
+    tokio::pin!(probe);
+    let mut last_activity = tokio::time::Instant::now();
     loop {
-        let frame = std::future::poll_fn(|cx| Pin::new(&mut reply).poll_frame(cx));
-        match timeout(PROBE, frame).await {
-            Ok(Some(frame)) => {
-                if let Ok(data) = frame?.into_data() {
-                    send.send_data(data).await?;
+        tokio::select! {
+            biased;
+            frame = std::future::poll_fn(|cx| Pin::new(&mut reply).poll_frame(cx)) => {
+                match frame {
+                    Some(frame) => {
+                        if let Ok(data) = frame?.into_data() {
+                            send.send_data(data).await?;
+                            last_activity = tokio::time::Instant::now();
+                        }
+                    }
+                    None => break,
                 }
             }
-            Ok(None) => break,
-            // h3 does not report a cancelled request until something is written, and
-            // a tunnel whose client left must not wait for its origin to speak.
-            Err(_) => send.send_data(Bytes::new()).await?,
+            () = &mut probe => {
+                let now = tokio::time::Instant::now();
+                if let Some(remaining) =
+                    PROBE.checked_sub(now.saturating_duration_since(last_activity))
+                    && !remaining.is_zero()
+                {
+                    probe.as_mut().reset(now + remaining);
+                } else {
+                    // h3 does not report a cancelled request until something is written, and
+                    // a tunnel whose client left must not wait for its origin to speak.
+                    send.send_data(Bytes::new()).await?;
+                    last_activity = tokio::time::Instant::now();
+                    probe.as_mut().reset(last_activity + PROBE);
+                }
+            }
         }
     }
     send.finish().await?;
@@ -1604,9 +1884,12 @@ mod window_tests {
             limit: 4,
             stream: None,
         };
-        let (pipe, _far) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_dropped, gone) = oneshot::channel();
-        let mut stream = Stream::new(Source::Queue(Box::new(queue)), Sink::Pipe(pipe, gone));
+        let mut stream = Stream::new(
+            Source::Queue(Box::new(queue)),
+            Sink::Channel(Some(PollSender::new(tx)), gone),
+        );
         let mut byte = [0u8; 1];
         // The sender stays alive, as the session's does: nothing ends the read.
         assert!(
@@ -1633,8 +1916,8 @@ mod window_tests {
             limit: 8,
             stream: None,
         };
-        let global = Arc::new(ProcessBudget::new(MAX_BUFFERED_BYTES));
-        let session = Arc::new(AtomicUsize::new(0));
+        let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
+        let session = Arc::new(ByteBudget::new());
         for seq in 0..3u64 {
             let data = BudgetedBytes {
                 bytes: Bytes::from(vec![seq as u8; 1000]),
@@ -1645,9 +1928,12 @@ mod window_tests {
             packets.send(Packet::Data(seq, data)).await.unwrap();
         }
         drop(packets);
-        let (pipe, _far) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_dropped, gone) = oneshot::channel();
-        let mut stream = Stream::new(Source::Queue(Box::new(queue)), Sink::Pipe(pipe, gone));
+        let mut stream = Stream::new(
+            Source::Queue(Box::new(queue)),
+            Sink::Channel(Some(PollSender::new(tx)), gone),
+        );
         let mut buffer = [0u8; 2500];
         assert_eq!(stream.read(&mut buffer).await.unwrap(), 2500);
         assert!(buffer[..1000].iter().all(|&b| b == 0));
@@ -1661,13 +1947,14 @@ mod window_tests {
     #[tokio::test]
     async fn upload_reservations_are_accounted_before_reading_and_released_on_drop() {
         let (packets, _queue) = mpsc::channel(1);
-        let budget = Arc::new(ProcessBudget::new(MAX_BUFFERED_BYTES));
+        let budget = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
         let session = Session {
             packets,
             queue: Mutex::new(None),
+            queue_taken: AtomicBool::new(true),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
-            buffered_bytes: Arc::new(AtomicUsize::new(0)),
+            buffered_bytes: Arc::new(ByteBudget::new()),
             global_budget: budget.clone(),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
@@ -1675,18 +1962,18 @@ mod window_tests {
         assert!(reserve_budget(&mut reserved, 100, 10_000, deadline).await);
         assert!(reserve_budget(&mut reserved, 150, 10_000, deadline).await);
         assert_eq!(reserved.len, 250);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 250);
+        assert_eq!(session.buffered_bytes.used(), 250);
         assert_eq!(budget.used(), 250);
         reserved.release_excess(120);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 120);
+        assert_eq!(session.buffered_bytes.used(), 120);
         assert_eq!(budget.used(), 120);
         drop(reserved);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 0);
+        assert_eq!(session.buffered_bytes.used(), 0);
         assert_eq!(budget.used(), 0);
 
         // A full global budget refuses new reservations without charging the
         // session counter; callers cannot retain an unaccounted read buffer.
-        budget.used.store(MAX_BUFFERED_BYTES, Relaxed);
+        budget.bytes.store(MAX_BUFFERED_BYTES, Release);
         let mut blocked = BudgetedBytes::reservation(&session);
         assert!(
             !reserve_budget(
@@ -1698,9 +1985,53 @@ mod window_tests {
             .await
         );
         assert_eq!(blocked.len, 0);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 0);
+        assert_eq!(session.buffered_bytes.used(), 0);
+        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(budget.waiters.load(Acquire), 0);
         drop(blocked);
         assert_eq!(budget.used(), MAX_BUFFERED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn budget_waiters_are_scoped_per_session_and_cleaned_up() {
+        let (packets, _queue) = mpsc::channel(1);
+        let global = Arc::new(ByteBudget::new());
+        let session = Session {
+            packets,
+            queue: Mutex::new(None),
+            queue_taken: AtomicBool::new(true),
+            has_stream: AtomicBool::new(false),
+            created_at: tokio::time::Instant::now(),
+            buffered_bytes: Arc::new(ByteBudget::new()),
+            global_budget: global.clone(),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut held = BudgetedBytes::reservation(&session);
+        assert!(reserve_budget(&mut held, 1000, 1000, deadline).await);
+        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(global.waiters.load(Acquire), 0);
+
+        let mut waiter = BudgetedBytes::reservation(&session);
+        let task = tokio::spawn(async move {
+            let ok = reserve_budget(&mut waiter, 500, 1000, deadline).await;
+            (ok, waiter.len)
+        });
+        // Wait until the waiter registers on the session budget only.
+        for _ in 0..50 {
+            if session.buffered_bytes.waiters.load(Acquire) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 1);
+        assert_eq!(global.waiters.load(Acquire), 0);
+
+        drop(held);
+        let (ok, len) = task.await.unwrap();
+        assert!(ok);
+        assert_eq!(len, 500);
+        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(global.waiters.load(Acquire), 0);
     }
 
     #[test]
@@ -1709,17 +2040,9 @@ mod window_tests {
         // Default 30 posts of 1 MB: more than the old fixed 8 MiB, under the global cap.
         assert_eq!(session_buffer_limit(&config), 30 * 1_000_000);
         assert!(session_buffer_limit(&config) <= MAX_BUFFERED_BYTES);
-        let counter = AtomicUsize::new(0);
-        assert!(try_reserve_budget(
-            &counter,
-            20_000_000,
-            session_buffer_limit(&config)
-        ));
-        assert!(!try_reserve_budget(
-            &counter,
-            20_000_000,
-            session_buffer_limit(&config)
-        ));
+        let budget = ByteBudget::new();
+        assert!(budget.try_reserve(20_000_000, session_buffer_limit(&config)));
+        assert!(!budget.try_reserve(20_000_000, session_buffer_limit(&config)));
     }
 
     #[tokio::test]
@@ -1732,11 +2055,11 @@ mod window_tests {
             limit: 4,
             stream: None,
         }));
-        let (pipe, _peer) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let mut stream = Stream::with_first_read_timeout(
             source,
-            Sink::Pipe(pipe, gone_rx),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
             Duration::from_millis(40),
         );
         let mut buf = [0u8; 16];
@@ -1754,16 +2077,16 @@ mod window_tests {
             limit: 4,
             stream: None,
         }));
-        let (pipe, _peer) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let mut stream = Stream::with_first_read_timeout(
             source,
-            Sink::Pipe(pipe, gone_rx),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
             Duration::from_millis(50),
         );
 
-        let global = Arc::new(ProcessBudget::new(MAX_BUFFERED_BYTES));
-        let sess = Arc::new(AtomicUsize::new(0));
+        let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
+        let sess = Arc::new(ByteBudget::new());
         packets
             .send(Packet::Data(
                 0,
@@ -1799,19 +2122,87 @@ mod window_tests {
         assert_eq!(&buf[..n], b"world");
     }
 
+    #[tokio::test]
+    async fn server_side_download_settings_split_session() {
+        let cfg = Config::parse(serde_json::json!({
+            "path": "/upload",
+            "mode": "packet-up",
+            "downloadSettings": {
+                "address": "127.0.0.1",
+                "port": 8444,
+                "xhttpSettings": {
+                    "path": "/download",
+                    "host": "dl.example.com"
+                }
+            }
+        }))
+        .unwrap();
+        assert!(cfg.download_server.is_some());
+        let dl_cfg = cfg.download_server.as_ref().unwrap();
+        assert_eq!(dl_cfg.address.as_deref(), Some("127.0.0.1"));
+        assert_eq!(dl_cfg.port, Some(8444));
+        assert_eq!(dl_cfg.xhttp.path, "/download/");
+        assert_eq!(dl_cfg.xhttp.host, "dl.example.com");
+
+        let upload_settings = Arc::new(Settings::new(cfg));
+        let download_settings = upload_settings.download_settings().unwrap();
+
+        let pad = "X".repeat(120);
+        // 1. Upload POST packet-up on upload_settings creates session "sess-42".
+        let up_req = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/upload/sess-42/0?x_padding={pad}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let up_session = match action(&upload_settings, &up_req) {
+            Action::Packet(sess, 0) => sess,
+            _ => panic!("expected Action::Packet for upload"),
+        };
+
+        // 2. Download GET on companion download_settings correlates to the exact same Session.
+        let dl_req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/download/sess-42?x_padding={pad}"))
+            .header(HOST, "dl.example.com")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let dl_session = match action(&download_settings, &dl_req) {
+            Action::Download(Some((id, sess))) => {
+                assert_eq!(id, "sess-42");
+                sess
+            }
+            _ => panic!("expected Action::Download on companion download_settings"),
+        };
+        assert!(Arc::ptr_eq(&up_session, &dl_session));
+
+        // 3. Same-listener GET matching downloadSettings path also correlates to the same Session.
+        let same_listener_dl = match action(&upload_settings, &dl_req) {
+            Action::Download(Some((id, sess))) => {
+                assert_eq!(id, "sess-42");
+                sess
+            }
+            _ => panic!("expected Action::Download on same listener via downloadSettings path"),
+        };
+        assert!(Arc::ptr_eq(&up_session, &same_listener_dl));
+    }
+
     #[test]
     fn settings_share_process_wide_budget() {
         let a = Settings::default();
         let b = Settings::default();
-        assert!(Arc::ptr_eq(&a.budget, &b.budget));
-        assert_eq!(a.budget.limit, MAX_BUFFERED_BYTES);
+        assert!(Arc::ptr_eq(&a.store.budget, &b.store.budget));
+        assert_eq!(a.store.budget.limit, MAX_BUFFERED_BYTES);
     }
 
     #[tokio::test]
     async fn slow_reader_does_not_starve_fast_stream() {
         // Shared budget of 4096 bytes with a 2048-byte per-session cap:
         // a stalled reader on session A cannot starve session B.
-        let budget = Arc::new(ProcessBudget::new(4096));
+        let budget = Arc::new(ProcessBudget::with_limit(4096));
         let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
         let settings = Arc::new(Settings::with_budget(config, budget.clone()));
 
@@ -1843,7 +2234,7 @@ mod window_tests {
         // Fast session pumps 8 * 1024 = 8192 bytes (2x the total process budget)
         // through its Stream without starving.
         let fast_rx = fast.queue.lock().unwrap().take().unwrap();
-        let (pipe, _peer) = tokio::io::duplex(4096);
+        let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let mut fast_stream = Stream::new(
             Source::Queue(Box::new(Queue {
@@ -1853,7 +2244,7 @@ mod window_tests {
                 limit: 8,
                 stream: None,
             })),
-            Sink::Pipe(pipe, gone_rx),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
         );
 
         let mut buf = vec![0u8; 1024];
@@ -1874,7 +2265,7 @@ mod window_tests {
             let n = fast_stream.read(&mut buf).await.unwrap();
             assert_eq!(n, 1024);
             assert!(buf.iter().all(|&b| b == seq as u8));
-            assert_eq!(fast.buffered_bytes.load(Relaxed), 0);
+            assert_eq!(fast.buffered_bytes.used(), 0);
         }
 
         // Only the slow session's buffered bytes remain.
@@ -1888,7 +2279,7 @@ mod window_tests {
 
     #[tokio::test]
     async fn cancel_or_stream_drop_releases_reserved_budget_immediately() {
-        let budget = Arc::new(ProcessBudget::new(4096));
+        let budget = Arc::new(ProcessBudget::with_limit(4096));
         let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
         let settings = Arc::new(Settings::with_budget(config, budget.clone()));
         let session = settings.session("cancel-session").unwrap();
@@ -1900,7 +2291,7 @@ mod window_tests {
         assert_eq!(budget.used(), 512);
         drop(inflight);
         assert_eq!(budget.used(), 0);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 0);
+        assert_eq!(session.buffered_bytes.used(), 0);
 
         // 2. Queued packets (including out-of-order in `early`) released immediately
         // when the download Stream is dropped (RST / cancel).
@@ -1920,9 +2311,9 @@ mod window_tests {
             .await
             .unwrap();
         assert_eq!(budget.used(), 1000);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 1000);
+        assert_eq!(session.buffered_bytes.used(), 1000);
 
-        let (pipe, _peer) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let stream = Stream::new(
             Source::Queue(Box::new(Queue {
@@ -1932,18 +2323,18 @@ mod window_tests {
                 limit: 8,
                 stream: None,
             })),
-            Sink::Pipe(pipe, gone_rx),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
         );
 
         drop(stream);
         assert_eq!(budget.used(), 0);
-        assert_eq!(session.buffered_bytes.load(Relaxed), 0);
+        assert_eq!(session.buffered_bytes.used(), 0);
     }
 
     #[tokio::test]
     async fn budget_exhaustion_applies_backpressure_until_released() {
         // Two independent Settings sharing one ProcessBudget (simulating two inbounds).
-        let budget = Arc::new(ProcessBudget::new(1024));
+        let budget = Arc::new(ProcessBudget::with_limit(1024));
         let config_a = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
         let config_b = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
         let settings_a = Arc::new(Settings::with_budget(config_a, budget.clone()));
@@ -1995,15 +2386,15 @@ mod window_tests {
         assert!(ok);
         assert_eq!(req_b.len, 512);
         assert_eq!(budget.used(), 512);
-        assert_eq!(sess_a.buffered_bytes.load(Relaxed), 0);
-        assert_eq!(sess_b.buffered_bytes.load(Relaxed), 512);
+        assert_eq!(sess_a.buffered_bytes.used(), 0);
+        assert_eq!(sess_b.buffered_bytes.used(), 512);
         drop(req_b);
         assert_eq!(budget.used(), 0);
     }
 
     #[tokio::test]
     async fn reload_dropping_old_settings_releases_reservations() {
-        let budget = Arc::new(ProcessBudget::new(1024));
+        let budget = Arc::new(ProcessBudget::with_limit(1024));
         let config_old = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
         let config_new = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
         let old_settings = Arc::new(Settings::with_budget(config_old, budget.clone()));

@@ -818,14 +818,33 @@
       ]
     },
     {
+      "id": "masque",
+      "status": "supported",
+      "reason": "MASQUE inbound and outbound over HTTP/3 (QUIC) supporting CONNECT-UDP (RFC 9298) and CONNECT-IP (RFC 9484) with HTTP/3 datagrams and Capsule framing.",
+      "upstream": [
+        "transport/internet/masque",
+        "infra/conf/masque.go"
+      ],
+      "rust": [
+        "src/masque.rs"
+      ],
+      "rust_tests": [
+        "varint_roundtrip",
+        "h3_datagram_roundtrip",
+        "capsule_roundtrip_all_types",
+        "uri_templates_roundtrip",
+        "masque_connect_udp_and_connect_ip_loopback"
+      ],
+      "go_tests": [],
+      "fixtures": []
+    },
+    {
       "id": "kcp-masque-xdrive",
       "status": "unsupported",
-      "reason": "mKCP, MASQUE and XDRIVE transports are not implemented; their settings blocks are accepted and ignored so a panel profile still loads.",
+      "reason": "mKCP and XDRIVE transports are not implemented; their settings blocks are accepted and ignored so a panel profile still loads. MASQUE is supported via src/masque.rs.",
       "upstream": [
         "transport/internet/kcp",
-        "transport/internet/masque",
-        "infra/conf/transport_method.go",
-        "infra/conf/masque.go"
+        "infra/conf/transport_method.go"
       ],
       "rust": [],
       "rust_tests": [],

@@ -1,5 +1,6 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
+    use std::cell::RefCell;
     use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -8,7 +9,9 @@ mod imp {
     use tokio::io::{AsyncWriteExt, Interest};
     use tokio::net::TcpStream;
 
-    const PIPE_LIMIT: usize = 64;
+    const LOCAL_PIPE_LIMIT: usize = 8;
+    const POOL_SHARDS: usize = 8;
+    const GLOBAL_PIPE_CAP: usize = 512;
     /// Go's maxSpliceSize: the most one splice asks for, and the capacity of a busy pipe.
     const CHUNK: usize = 1 << 20;
     /// Capacity of every other pipe; the kernel's per-user quota holds about a thousand.
@@ -18,8 +21,36 @@ mod imp {
     /// Large pipes at once: half of the default quota of an unprivileged user.
     const BIG_PIPES: usize = 32;
     static BIG: AtomicUsize = AtomicUsize::new(0);
-    static POOL: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
+    static SHARD_POOLS: [Mutex<Vec<Pipe>>; POOL_SHARDS] = [
+        Mutex::new(Vec::new()),
+        Mutex::new(Vec::new()),
+        Mutex::new(Vec::new()),
+        Mutex::new(Vec::new()),
+        Mutex::new(Vec::new()),
+        Mutex::new(Vec::new()),
+        Mutex::new(Vec::new()),
+        Mutex::new(Vec::new()),
+    ];
+    static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
     static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static LOCAL_PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
+        static THREAD_SHARD: usize = NEXT_THREAD_SHARD.fetch_add(1, Relaxed) & (POOL_SHARDS - 1);
+    }
+
+    fn default_pipe_is_small() -> bool {
+        static IS_4K_PAGE: OnceLock<bool> = OnceLock::new();
+        *IS_4K_PAGE.get_or_init(|| {
+            // Linux default pipe capacity is 16 * PAGE_SIZE; on 4 KiB-page kernels that is already SMALL (64 KiB).
+            unsafe { libc::sysconf(libc::_SC_PAGESIZE) == 4096 }
+        })
+    }
+
+    fn global_shard_limit() -> usize {
+        let total = (max_open_pipes() / 4).min(GLOBAL_PIPE_CAP);
+        total.div_ceil(POOL_SHARDS)
+    }
 
     fn pipe_budget(soft_fd_limit: usize) -> usize {
         // Each pipe uses two descriptors; reserve at least 64 and at least 75%
@@ -119,7 +150,14 @@ mod imp {
 
     impl Lease {
         fn acquire() -> io::Result<Self> {
-            let reused = POOL.lock().unwrap().pop();
+            let local = LOCAL_PIPES
+                .try_with(|pool| pool.borrow_mut().pop())
+                .ok()
+                .flatten();
+            let reused = local.or_else(|| {
+                let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
+                SHARD_POOLS[shard].lock().unwrap().pop()
+            });
             let pipe = match reused {
                 Some(pipe) => pipe,
                 None => {
@@ -131,8 +169,10 @@ mod imp {
                     {
                         return Err(io::Error::last_os_error());
                     }
-                    // Keep the default capacity when the kernel rejects the increase.
-                    unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, SMALL as libc::c_int) };
+                    // Skip redundant F_SETPIPE_SZ on 4 KiB-page Linux kernels where default pipe size is already 64 KiB.
+                    if !default_pipe_is_small() {
+                        unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, SMALL as libc::c_int) };
+                    }
                     unsafe {
                         Pipe {
                             read: OwnedFd::from_raw_fd(fds[0]),
@@ -186,9 +226,25 @@ mod imp {
             // Cancellation can leave payload in the pipe. Close that pipe to keep
             // data from different connections isolated.
             if self.pending == 0 && self.pipe.as_mut().is_some_and(Pipe::shrink) {
-                let mut pool = POOL.lock().unwrap();
-                if pool.len() < PIPE_LIMIT.min(max_open_pipes() / 2) {
-                    pool.push(self.pipe.take().expect("active splice pipe"));
+                let pipe = self.pipe.take().expect("active splice pipe");
+                let returned = LOCAL_PIPES.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < LOCAL_PIPE_LIMIT {
+                        pool.push(pipe);
+                        None
+                    } else {
+                        Some(pipe)
+                    }
+                });
+                if let Ok(Some(pipe)) = returned {
+                    let cap = global_shard_limit();
+                    if cap > 0 {
+                        let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
+                        let mut pool = SHARD_POOLS[shard].lock().unwrap();
+                        if pool.len() < cap {
+                            pool.push(pipe);
+                        }
+                    }
                 }
             }
         }
@@ -275,6 +331,7 @@ mod imp {
                 Err(error) => return Err(error),
             };
             let moved = lease.pending;
+            let mut burst = 0usize;
             while lease.pending != 0 {
                 let n = output
                     .async_io(Interest::WRITABLE, || {
@@ -282,18 +339,34 @@ mod imp {
                     })
                     .await;
                 let size = match n {
-                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                    Ok(0) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        return Err(ErrorKind::WriteZero.into());
+                    }
                     Ok(size) => size,
                     Err(error) if unsupported(&error) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
                         return Ok(Transfer::Buffered(lease.drain()?));
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        return Err(error);
+                    }
                 };
                 lease.pending -= size;
-                written(size);
+                burst += size;
                 if chunk > SMALL {
                     lease.record(size);
                 }
+            }
+            if burst != 0 {
+                written(burst);
             }
             if let Some((meter, uplink)) = shaper {
                 let wait = meter.reserve_shape(moved, uplink);
@@ -341,9 +414,24 @@ mod imp {
         half_close_timeout: std::time::Duration,
     ) -> io::Result<()> {
         if crate::io_uring_copy::enabled() {
-            let _ = Box::pin(crate::io_uring_copy::copy_tcp(a, b, idle)).await?;
+            let _ = Box::pin(crate::io_uring_copy::copy_tcp_with_half_close(
+                a,
+                b,
+                idle,
+                half_close_timeout,
+            ))
+            .await?;
             return Ok(());
         }
+        copy_tcp_splice_only(a, b, idle, half_close_timeout).await
+    }
+
+    pub async fn copy_tcp_splice_only(
+        a: &mut TcpStream,
+        b: &mut TcpStream,
+        idle: std::time::Duration,
+        half_close_timeout: std::time::Duration,
+    ) -> io::Result<()> {
         use tokio::net::tcp::{ReadHalf, WriteHalf};
         let progress = crate::half_close::Progress::default();
         async fn relay(
@@ -355,8 +443,7 @@ mod imp {
                 copy(read.as_ref(), write.as_ref(), |n| progress.add(n)).await?
             {
                 write.write_all(&tail).await?;
-                let mut reader = progress.reader(&mut read);
-                crate::half_close::copy(&mut reader, &mut write).await?;
+                crate::half_close::copy_progress(&mut read, &mut write, progress).await?;
             }
             write.shutdown().await
         }
@@ -657,7 +744,8 @@ mod imp {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use imp::{
-    Transfer, copy_shaped, copy_tcp, copy_tcp_with_half_close, dup_socket, enabled, register_shared,
+    Transfer, copy_shaped, copy_tcp, copy_tcp_splice_only, copy_tcp_with_half_close, dup_socket,
+    enabled, register_shared,
 };
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -718,24 +806,37 @@ mod imp {
         half_close_timeout: std::time::Duration,
     ) -> io::Result<()> {
         if crate::io_uring_copy::enabled() {
-            let _ = Box::pin(crate::io_uring_copy::copy_tcp(a, b, idle)).await?;
+            let _ = Box::pin(crate::io_uring_copy::copy_tcp_with_half_close(
+                a,
+                b,
+                idle,
+                half_close_timeout,
+            ))
+            .await?;
             return Ok(());
         }
+        copy_tcp_splice_only(a, b, idle, half_close_timeout).await
+    }
+
+    pub async fn copy_tcp_splice_only(
+        a: &mut TcpStream,
+        b: &mut TcpStream,
+        idle: std::time::Duration,
+        half_close_timeout: std::time::Duration,
+    ) -> io::Result<()> {
         use tokio::io::AsyncWriteExt;
         let (mut a_read, mut a_write) = a.split();
         let (mut b_read, mut b_write) = b.split();
         let progress = crate::half_close::Progress::default();
         let up_progress = progress.clone();
         let up = async {
-            let mut reader = up_progress.reader(&mut a_read);
-            crate::half_close::copy(&mut reader, &mut b_write).await?;
+            crate::half_close::copy_progress(&mut a_read, &mut b_write, up_progress).await?;
             let _ = b_write.shutdown().await;
             Ok::<_, io::Error>(())
         };
         let down_progress = progress.clone();
         let down = async {
-            let mut reader = down_progress.reader(&mut b_read);
-            crate::half_close::copy(&mut reader, &mut a_write).await?;
+            crate::half_close::copy_progress(&mut b_read, &mut a_write, down_progress).await?;
             let _ = a_write.shutdown().await;
             Ok::<_, io::Error>(())
         };
@@ -756,5 +857,6 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use imp::{
-    Transfer, copy_shaped, copy_tcp, copy_tcp_with_half_close, dup_socket, enabled, register_shared,
+    Transfer, copy_shaped, copy_tcp, copy_tcp_splice_only, copy_tcp_with_half_close, dup_socket,
+    enabled, register_shared,
 };

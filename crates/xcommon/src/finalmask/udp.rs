@@ -15,6 +15,7 @@
 //! `xicmp` here frame one datagram each inside ordinary UDP; Go Xray's are full DNS / ICMP
 //! tunnels and do not interoperate with them.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
@@ -24,7 +25,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::header_custom::{
-    evaluate_items, measure_items, CustomItem, EvalCtx, StateStore, Vars, MAX_STATE_ENTRIES,
+    evaluate_items, measure_items, CustomItem, EvalCtx, Expr, ExprArg, Vars, MAX_STATE_ENTRIES,
+    STATE_TTL,
 };
 use super::noise_exp::NoiseExp;
 use super::realm::RealmConfig;
@@ -34,9 +36,12 @@ use super::{byte_range, parse_packet_bytes, Aead, CryptoRef, Error, FilterMask, 
 
 const PER_PEER_MAX_ENTRIES: usize = 4096;
 const PER_PEER_IDLE_TTL: Duration = Duration::from_secs(120);
+const NOISE_ORDER_PUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 struct PeerRecord<T> {
     seen: Instant,
+    /// Last time this peer was appended to `BoundedPeerMap::order`.
+    last_order_push: Instant,
     /// Monotonic insertion/update stamp used to skip stale order entries.
     stamp: u64,
     weight: usize,
@@ -198,6 +203,7 @@ impl<T> BoundedPeerMap<T> {
             peer,
             PeerRecord {
                 seen: now,
+                last_order_push: now,
                 stamp,
                 weight,
                 value,
@@ -251,6 +257,47 @@ fn xorbkd(x: &mut [u8]) {
     }
 }
 
+fn mkcp_original_seal_in_place(buf: &mut Vec<u8>) -> Result<()> {
+    let plain_len = buf.len();
+    ensure!(
+        plain_len <= u16::MAX as usize,
+        "mkcp-original payload too large"
+    );
+    let orig_len = 6 + plain_len;
+    let pad = (4 - (orig_len % 4)) % 4;
+    buf.resize(orig_len + pad, 0);
+    buf.copy_within(0..plain_len, 6);
+    buf[4..6].copy_from_slice(&(plain_len as u16).to_be_bytes());
+
+    let auth = fnv1a_32(&buf[4..orig_len]);
+    buf[..4].copy_from_slice(&auth.to_be_bytes());
+
+    xorfwd(buf);
+    buf.truncate(orig_len);
+    Ok(())
+}
+
+fn mkcp_original_open_in_place(buf: &mut Vec<u8>) -> Result<()> {
+    ensure!(buf.len() >= 6, "mkcp-original packet too short");
+    let orig_len = buf.len();
+    let pad = (4 - (orig_len % 4)) % 4;
+    if pad > 0 {
+        buf.resize(orig_len + pad, 0);
+    }
+    xorbkd(buf);
+    buf.truncate(orig_len);
+
+    let expected = u32::from_be_bytes(buf[..4].try_into().unwrap());
+    let actual = fnv1a_32(&buf[4..]);
+    ensure!(expected == actual, "mkcp-original invalid auth");
+
+    let len = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    ensure!(buf.len() - 6 == len, "mkcp-original invalid length");
+    buf.copy_within(6..orig_len, 0);
+    buf.truncate(len);
+    Ok(())
+}
+
 pub fn mkcp_original_seal(plain: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         plain.len() <= u16::MAX as usize,
@@ -259,18 +306,8 @@ pub fn mkcp_original_seal(plain: &[u8]) -> Result<Vec<u8>> {
     let orig_len = 6 + plain.len();
     let pad = (4 - (orig_len % 4)) % 4;
     let mut buf = Vec::with_capacity(orig_len + pad);
-    buf.extend_from_slice(&[0u8; 4]);
-    buf.extend_from_slice(&(plain.len() as u16).to_be_bytes());
     buf.extend_from_slice(plain);
-
-    let auth = fnv1a_32(&buf[4..]);
-    buf[..4].copy_from_slice(&auth.to_be_bytes());
-
-    if pad > 0 {
-        buf.resize(orig_len + pad, 0);
-    }
-    xorfwd(&mut buf);
-    buf.truncate(orig_len);
+    mkcp_original_seal_in_place(&mut buf)?;
     Ok(buf)
 }
 
@@ -280,19 +317,8 @@ pub fn mkcp_original_open(wire: &[u8]) -> Result<Vec<u8>> {
     let pad = (4 - (orig_len % 4)) % 4;
     let mut buf = Vec::with_capacity(orig_len + pad);
     buf.extend_from_slice(wire);
-    if pad > 0 {
-        buf.resize(orig_len + pad, 0);
-    }
-    xorbkd(&mut buf);
-    buf.truncate(orig_len);
-
-    let expected = u32::from_be_bytes(buf[..4].try_into().unwrap());
-    let actual = fnv1a_32(&buf[4..]);
-    ensure!(expected == actual, "mkcp-original invalid auth");
-
-    let len = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-    ensure!(buf.len() - 6 == len, "mkcp-original invalid length");
-    Ok(buf[6..].to_vec())
+    mkcp_original_open_in_place(&mut buf)?;
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -316,14 +342,22 @@ impl MkcpAes128Gcm {
     }
 
     pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(12 + plain.len() + 16);
+        out.extend_from_slice(plain);
+        self.seal_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    fn seal_in_place(&self, buf: &mut Vec<u8>) -> Result<()> {
         let mut nonce = [0u8; 12];
         self.crypto.fill(&mut nonce);
-        let mut body = plain.to_vec();
-        self.key.seal(&nonce, &mut body);
-        let mut out = Vec::with_capacity(12 + body.len());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&body);
-        Ok(out)
+        buf.reserve(12 + 16);
+        self.key.seal(&nonce, buf);
+        let ct_len = buf.len();
+        buf.resize(ct_len + 12, 0);
+        buf.copy_within(0..ct_len, 12);
+        buf[..12].copy_from_slice(&nonce);
+        Ok(())
     }
 
     pub fn open(&self, wire: &[u8]) -> Result<Vec<u8>> {
@@ -335,6 +369,16 @@ impl MkcpAes128Gcm {
             "mkcp-aes128gcm open failed"
         );
         Ok(buf)
+    }
+
+    fn open_in_place(&self, buf: &mut Vec<u8>) -> Result<()> {
+        ensure!(buf.len() >= 12 + 16, "mkcp-aes128gcm packet too short");
+        let nonce: [u8; 12] = buf[..12].try_into().unwrap();
+        let body_len = buf.len() - 12;
+        buf.copy_within(12.., 0);
+        buf.truncate(body_len);
+        ensure!(self.key.open(&nonce, buf), "mkcp-aes128gcm open failed");
+        Ok(())
     }
 }
 
@@ -447,9 +491,7 @@ impl MkcpHeader {
         }
     }
 
-    pub fn seal(&self, plain: &[u8]) -> Vec<u8> {
-        let hlen = self.size();
-        let mut out = vec![0u8; hlen + plain.len()];
+    fn write_header(&self, out: &mut [u8]) {
         match self {
             Self::Srtp { header, number } => {
                 let n = number.fetch_add(1, Relaxed).wrapping_add(1);
@@ -504,20 +546,43 @@ impl MkcpHeader {
                 out[0..4].copy_from_slice(&[0x04, 0x00, 0x00, 0x00]);
             }
             Self::Dns { template, crypto } => {
-                out[..hlen].copy_from_slice(template);
+                out[..template.len()].copy_from_slice(template);
                 let mut txid = [0u8; 2];
                 crypto.fill(&mut txid);
                 out[0..2].copy_from_slice(&txid);
             }
         }
+    }
+
+    pub fn seal(&self, plain: &[u8]) -> Vec<u8> {
+        let hlen = self.size();
+        let mut out = vec![0u8; hlen + plain.len()];
+        self.write_header(&mut out[..hlen]);
         out[hlen..].copy_from_slice(plain);
         out
+    }
+
+    fn seal_in_place(&self, buf: &mut Vec<u8>) {
+        let hlen = self.size();
+        let old_len = buf.len();
+        buf.resize(old_len + hlen, 0);
+        buf.copy_within(0..old_len, hlen);
+        self.write_header(&mut buf[..hlen]);
     }
 
     pub fn open(&self, wire: &[u8]) -> Result<Vec<u8>> {
         let hlen = self.size();
         ensure!(wire.len() >= hlen, "mkcp header packet too short");
         Ok(wire[hlen..].to_vec())
+    }
+
+    fn open_in_place(&self, buf: &mut Vec<u8>) -> Result<()> {
+        let hlen = self.size();
+        ensure!(buf.len() >= hlen, "mkcp header packet too short");
+        let new_len = buf.len() - hlen;
+        buf.copy_within(hlen.., 0);
+        buf.truncate(new_len);
+        Ok(())
     }
 }
 
@@ -719,11 +784,156 @@ pub struct HeaderCustomOpen {
     pub replies: Vec<Vec<u8>>,
 }
 
+struct PeerStateEntry {
+    vars: Vars,
+    expires: Instant,
+    stamp: u64,
+}
+
+/// Per-peer `Vars` cache keyed directly by `SocketAddr` (avoiding per-packet
+/// `peer.to_string()` heap allocations), with the same TTL and bounded LRU
+/// semantics as `header_custom::StateStore`.
+struct PeerStateStore {
+    ttl: Duration,
+    entries: HashMap<SocketAddr, PeerStateEntry>,
+    order: VecDeque<(SocketAddr, u64)>,
+    next_stamp: u64,
+}
+
+impl Default for PeerStateStore {
+    fn default() -> Self {
+        Self {
+            ttl: STATE_TTL,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_stamp: 0,
+        }
+    }
+}
+
+impl PeerStateStore {
+    fn maybe_compact(&mut self) {
+        let limit = self.entries.len().saturating_mul(2).max(64);
+        if self.order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<(u64, SocketAddr)> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.stamp, *key))
+            .collect();
+        live.sort_unstable_by_key(|(stamp, _)| *stamp);
+        self.order = live.into_iter().map(|(stamp, key)| (key, stamp)).collect();
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some(&(key, stamp)) = self.order.front() {
+            match self.entries.get(&key) {
+                Some(entry) if entry.stamp == stamp => {
+                    if now <= entry.expires {
+                        break;
+                    }
+                    self.order.pop_front();
+                    self.entries.remove(&key);
+                }
+                _ => {
+                    self.order.pop_front();
+                }
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((key, stamp)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                self.entries.remove(&key);
+                return;
+            }
+        }
+        if let Some(key) = self.entries.keys().next().copied() {
+            self.entries.remove(&key);
+        }
+    }
+
+    fn get(&mut self, key: &SocketAddr, now: Instant) -> Option<Vars> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now > entry.expires);
+        if expired {
+            self.entries.remove(key);
+            self.maybe_compact();
+            return None;
+        }
+        self.entries.get(key).map(|entry| entry.vars.clone())
+    }
+
+    fn set(&mut self, key: SocketAddr, vars: &Vars, now: Instant) {
+        let live = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| now <= entry.expires);
+        if live {
+            let stamp = self.next_stamp.wrapping_add(1);
+            self.next_stamp = stamp;
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.vars = vars.clone();
+                entry.expires = now + self.ttl;
+                entry.stamp = stamp;
+            }
+            self.order.push_back((key, stamp));
+            self.maybe_compact();
+            return;
+        }
+        self.entries.remove(&key);
+        if self.entries.len() >= MAX_STATE_ENTRIES {
+            self.purge_expired(now);
+            if self.entries.len() >= MAX_STATE_ENTRIES {
+                self.evict_oldest();
+            }
+        }
+        let stamp = self.next_stamp.wrapping_add(1);
+        self.next_stamp = stamp;
+        self.entries.insert(
+            key,
+            PeerStateEntry {
+                vars: vars.clone(),
+                expires: now + self.ttl,
+                stamp,
+            },
+        );
+        self.order.push_back((key, stamp));
+        self.maybe_compact();
+    }
+
+    fn contains(&mut self, key: &SocketAddr, now: Instant) -> bool {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now > entry.expires);
+        if expired {
+            self.entries.remove(key);
+            self.maybe_compact();
+            return false;
+        }
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(Default)]
 struct HeaderState {
     /// Go's `stateStore` (5 s TTL): the variables per peer. In standalone
     /// mode, a client's entry means "handshake done".
-    state: StateStore,
+    state: PeerStateStore,
     /// Go's `header.vars`: variables of the last matched datagram.
     last_vars: Vars,
     /// Standalone client: handshake requests waiting for their reply
@@ -857,6 +1067,36 @@ impl PendingHandshakes {
     }
 }
 
+fn expr_uses_metadata(expr: &Expr) -> bool {
+    expr.args.iter().any(|arg| match arg {
+        ExprArg::Metadata(_) => true,
+        ExprArg::Expr(sub) => expr_uses_metadata(sub),
+        _ => false,
+    })
+}
+
+fn items_use_metadata(items: &[CustomItem]) -> bool {
+    items
+        .iter()
+        .any(|item| item.transform.as_ref().is_some_and(expr_uses_metadata))
+}
+
+fn expr_uses_vars(expr: &Expr) -> bool {
+    expr.args.iter().any(|arg| match arg {
+        ExprArg::Var(_) => true,
+        ExprArg::Expr(sub) => expr_uses_vars(sub),
+        _ => false,
+    })
+}
+
+fn items_use_vars(items: &[CustomItem]) -> bool {
+    items.iter().any(|item| {
+        !item.capture.is_empty()
+            || !item.reuse.is_empty()
+            || item.transform.as_ref().is_some_and(expr_uses_vars)
+    })
+}
+
 /// The `header-custom` codec. Configuration is immutable after compilation;
 /// each socket gets its own handshake/capture state (see `Clone`).
 pub struct HeaderCustomUdp {
@@ -864,6 +1104,9 @@ pub struct HeaderCustomUdp {
     pub server_items: Vec<CustomUdpItem>,
     pub is_client: bool,
     pub standalone: bool,
+    uses_vars: bool,
+    client_uses_metadata: bool,
+    server_uses_metadata: bool,
     local: Option<SocketAddr>,
     /// Prefix mode: the length of the header this side sends.
     send_len: usize,
@@ -892,6 +1135,9 @@ impl Clone for HeaderCustomUdp {
             server_items: self.server_items.clone(),
             is_client: self.is_client,
             standalone: self.standalone,
+            uses_vars: self.uses_vars,
+            client_uses_metadata: self.client_uses_metadata,
+            server_uses_metadata: self.server_uses_metadata,
             local: self.local,
             send_len: self.send_len,
             read_len: self.read_len,
@@ -1001,11 +1247,17 @@ impl HeaderCustomUdp {
             let reply_len = measure(&server_items, &saved)?;
             check_standalone_reply(read_len, reply_len)?;
         }
+        let uses_vars = items_use_vars(&client_items) || items_use_vars(&server_items);
+        let client_uses_metadata = items_use_metadata(&client_items);
+        let server_uses_metadata = items_use_metadata(&server_items);
         Ok(Self {
             client_items,
             server_items,
             is_client,
             standalone,
+            uses_vars,
+            client_uses_metadata,
+            server_uses_metadata,
             local: None,
             send_len,
             read_len,
@@ -1013,6 +1265,14 @@ impl HeaderCustomUdp {
             reply_budget: Arc::new(Mutex::new(ReplyBudget::default())),
             crypto: c,
         })
+    }
+
+    fn eval_ctx(&self, peer: SocketAddr, uses_metadata: bool) -> EvalCtx {
+        if uses_metadata {
+            EvalCtx::with_addrs_fast(self.local, Some(peer))
+        } else {
+            EvalCtx::new()
+        }
     }
 
     /// The local socket address, for the `local_*` / `dst_*` metadata of
@@ -1034,10 +1294,151 @@ impl HeaderCustomUdp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Writes the stateless prefix items directly into `dst` (which must have
+    /// length `self.send_len`), bypassing `self.inner.lock()`, `Instant::now()`,
+    /// `PeerStateStore`, and intermediate `header: Vec<u8>` allocations.
+    fn write_stateless_prefix(&self, peer: SocketAddr, dst: &mut [u8]) -> Result<()> {
+        let (items, uses_metadata) = if self.is_client {
+            (&self.client_items, self.client_uses_metadata)
+        } else {
+            (&self.server_items, self.server_uses_metadata)
+        };
+        let mut ctx: Option<EvalCtx> = None;
+        let mut offset = 0usize;
+        for item in items {
+            if item.rand > 0 {
+                let len = item.rand as usize;
+                let end = offset
+                    .checked_add(len)
+                    .filter(|&e| e <= dst.len())
+                    .ok_or_else(|| Error::new("header-custom udp header size mismatch"))?;
+                let slice = &mut dst[offset..end];
+                let (lo, hi) = item.rand_bounds();
+                self.crypto.fill(slice);
+                map_to_byte_range(slice, lo, hi);
+                offset = end;
+            } else if !item.packet.is_empty() {
+                let end = offset
+                    .checked_add(item.packet.len())
+                    .filter(|&e| e <= dst.len())
+                    .ok_or_else(|| Error::new("header-custom udp header size mismatch"))?;
+                dst[offset..end].copy_from_slice(&item.packet);
+                offset = end;
+            } else if let Some(expr) = &item.transform {
+                let ctx = ctx.get_or_insert_with(|| self.eval_ctx(peer, uses_metadata));
+                let bytes = expr
+                    .eval(ctx)
+                    .and_then(|v| v.into_bytes())
+                    .map_err(|e| Error::new(format!("header-custom udp: {e}")))?;
+                let end = offset
+                    .checked_add(bytes.len())
+                    .filter(|&e| e <= dst.len())
+                    .ok_or_else(|| Error::new("header-custom udp header size mismatch"))?;
+                dst[offset..end].copy_from_slice(&bytes);
+                offset = end;
+            }
+        }
+        ensure!(
+            offset == dst.len(),
+            "header-custom udp header size mismatch"
+        );
+        Ok(())
+    }
+
+    /// Matches stateless prefix items at the start of `data` without locking
+    /// or touching per-peer state.
+    fn match_stateless_prefix(&self, data: &[u8]) -> bool {
+        if data.len() < self.read_len {
+            return false;
+        }
+        let items = if self.is_client {
+            &self.server_items
+        } else {
+            &self.client_items
+        };
+        let mut ctx: Option<EvalCtx> = None;
+        let mut offset = 0usize;
+        for item in items {
+            if item.rand > 0 {
+                let len = item.rand as usize;
+                let Some(end) = offset.checked_add(len).filter(|&e| e <= data.len()) else {
+                    return false;
+                };
+                offset = end;
+            } else if !item.packet.is_empty() {
+                let Some(end) = offset
+                    .checked_add(item.packet.len())
+                    .filter(|&e| e <= data.len())
+                else {
+                    return false;
+                };
+                if data[offset..end] != item.packet[..] {
+                    return false;
+                }
+                offset = end;
+            } else if let Some(expr) = &item.transform {
+                let ctx = ctx.get_or_insert_with(EvalCtx::new);
+                let Ok(expected) = expr.eval(ctx).and_then(|v| v.into_bytes()) else {
+                    return false;
+                };
+                let Some(end) = offset
+                    .checked_add(expected.len())
+                    .filter(|&e| e <= data.len())
+                else {
+                    return false;
+                };
+                if data[offset..end] != expected[..] {
+                    return false;
+                }
+                offset = end;
+            }
+        }
+        offset == self.read_len
+    }
+
+    fn seal_stateless(&self, peer: SocketAddr, plain: &[u8]) -> Result<HeaderCustomSeal> {
+        let total = self
+            .send_len
+            .checked_add(plain.len())
+            .filter(|&n| n <= usize::from(u16::MAX))
+            .ok_or_else(|| Error::new("header-custom udp packet too large"))?;
+        let mut wire = vec![0u8; total];
+        self.write_stateless_prefix(peer, &mut wire[..self.send_len])?;
+        wire[self.send_len..].copy_from_slice(plain);
+        Ok(HeaderCustomSeal {
+            before: Vec::new(),
+            wire,
+        })
+    }
+
+    fn open_stateless(&self, wire: &[u8]) -> Result<HeaderCustomOpen> {
+        ensure!(
+            self.match_stateless_prefix(wire),
+            "header-custom udp header mismatch"
+        );
+        Ok(HeaderCustomOpen {
+            payload: Some(wire[self.read_len..].to_vec()),
+            replies: Vec::new(),
+        })
+    }
+
     /// Seals `plain` into `buf` for `peer`. Drops the packet and returns `Ok(0)`
     /// if the evaluated header plus payload exceeds `buf.len()`, never writing or
     /// returning more bytes than `buf.len()`.
     pub fn seal_into(&self, peer: SocketAddr, plain: &[u8], buf: &mut [u8]) -> Result<usize> {
+        if !self.standalone && !self.uses_vars {
+            let total = self
+                .send_len
+                .checked_add(plain.len())
+                .filter(|&n| n <= usize::from(u16::MAX))
+                .ok_or_else(|| Error::new("header-custom udp packet too large"))?;
+            if total > buf.len() {
+                return Ok(0);
+            }
+            self.write_stateless_prefix(peer, &mut buf[..self.send_len])?;
+            buf[self.send_len..total].copy_from_slice(plain);
+            return Ok(total);
+        }
         let sealed = self.seal_at(peer, plain, Instant::now())?;
         if sealed.wire.len() > buf.len() {
             return Ok(0);
@@ -1056,15 +1457,20 @@ impl HeaderCustomUdp {
     /// Like [`Self::seal`], with the handshake request a standalone client
     /// has to send first (once per peer, again after the 5 s state TTL).
     pub fn seal_datagrams(&self, peer: SocketAddr, plain: &[u8]) -> Result<HeaderCustomSeal> {
+        if !self.standalone && !self.uses_vars {
+            return self.seal_stateless(peer, plain);
+        }
         self.seal_at(peer, plain, Instant::now())
     }
 
     fn seal_at(&self, peer: SocketAddr, plain: &[u8], now: Instant) -> Result<HeaderCustomSeal> {
-        let key = peer.to_string();
+        if !self.standalone && !self.uses_vars {
+            return self.seal_stateless(peer, plain);
+        }
         let mut inner = self.lock();
         if self.standalone {
             let mut before = Vec::new();
-            if self.is_client && !inner.state.contains(&key, now) {
+            if self.is_client && !inner.state.contains(&peer, now) {
                 let mut retried = false;
                 match inner.pending.get_mut(&peer) {
                     Some(p) if now.saturating_duration_since(p.sent) < HANDSHAKE_RETRY => {}
@@ -1074,7 +1480,7 @@ impl HeaderCustomUdp {
                         retried = true;
                     }
                     _ => {
-                        let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
+                        let mut ctx = self.eval_ctx(peer, self.client_uses_metadata);
                         let request = evaluate_items(&self.client_items, &mut ctx, self.crypto)
                             .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
                         let vars = ctx.vars;
@@ -1092,13 +1498,13 @@ impl HeaderCustomUdp {
             });
         }
 
-        let items = if self.is_client {
-            &self.client_items
+        let (items, uses_metadata) = if self.is_client {
+            (&self.client_items, self.client_uses_metadata)
         } else {
-            &self.server_items
+            (&self.server_items, self.server_uses_metadata)
         };
-        let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
-        if let Some(vars) = inner.state.get(&key, now) {
+        let mut ctx = self.eval_ctx(peer, uses_metadata);
+        if let Some(vars) = inner.state.get(&peer, now) {
             ctx.vars = vars;
         } else if !inner.last_vars.is_empty() {
             ctx.vars = inner.last_vars.clone();
@@ -1116,7 +1522,7 @@ impl HeaderCustomUdp {
                 .is_some_and(|n| n <= usize::from(u16::MAX)),
             "header-custom udp packet too large"
         );
-        inner.state.set(&key, &ctx.vars, now);
+        inner.state.set(peer, &ctx.vars, now);
         drop(inner);
         let mut wire = header;
         wire.extend_from_slice(plain);
@@ -1124,6 +1530,92 @@ impl HeaderCustomUdp {
             before: Vec::new(),
             wire,
         })
+    }
+
+    /// Seals `buf` in place, returning any leading standalone handshake
+    /// requests to send before it.
+    fn seal_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        if !self.standalone && !self.uses_vars {
+            let hlen = self.send_len;
+            let old_len = buf.len();
+            let total = hlen
+                .checked_add(old_len)
+                .filter(|&n| n <= usize::from(u16::MAX))
+                .ok_or_else(|| Error::new("header-custom udp packet too large"))?;
+            if hlen > 0 {
+                buf.resize(total, 0);
+                buf.copy_within(0..old_len, hlen);
+                if let Err(err) = self.write_stateless_prefix(peer, &mut buf[..hlen]) {
+                    buf.copy_within(hlen..total, 0);
+                    buf.truncate(old_len);
+                    return Err(err);
+                }
+            }
+            return Ok(Vec::new());
+        }
+        let now = Instant::now();
+        let mut inner = self.lock();
+        if self.standalone {
+            let mut before = Vec::new();
+            if self.is_client && !inner.state.contains(&peer, now) {
+                let mut retried = false;
+                match inner.pending.get_mut(&peer) {
+                    Some(p) if now.saturating_duration_since(p.sent) < HANDSHAKE_RETRY => {}
+                    Some(p) if now.saturating_duration_since(p.sent) < HANDSHAKE_WAIT => {
+                        p.sent = now;
+                        before.push(p.request.clone());
+                        retried = true;
+                    }
+                    _ => {
+                        let mut ctx = self.eval_ctx(peer, self.client_uses_metadata);
+                        let request = evaluate_items(&self.client_items, &mut ctx, self.crypto)
+                            .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
+                        let vars = ctx.vars;
+                        inner.pending.insert(peer, now, vars, request.clone());
+                        before.push(request);
+                    }
+                }
+                if retried {
+                    inner.pending.touch(&peer);
+                }
+            }
+            return Ok(before);
+        }
+
+        let (items, uses_metadata) = if self.is_client {
+            (&self.client_items, self.client_uses_metadata)
+        } else {
+            (&self.server_items, self.server_uses_metadata)
+        };
+        let mut ctx = self.eval_ctx(peer, uses_metadata);
+        if let Some(vars) = inner.state.get(&peer, now) {
+            ctx.vars = vars;
+        } else if !inner.last_vars.is_empty() {
+            ctx.vars = inner.last_vars.clone();
+        }
+        let header = evaluate_items(items, &mut ctx, self.crypto)
+            .map_err(|e| Error::new(format!("header-custom udp: {e}")))?;
+        ensure!(
+            header.len() == self.send_len,
+            "header-custom udp header size mismatch"
+        );
+        ensure!(
+            header
+                .len()
+                .checked_add(buf.len())
+                .is_some_and(|n| n <= usize::from(u16::MAX)),
+            "header-custom udp packet too large"
+        );
+        inner.state.set(peer, &ctx.vars, now);
+        drop(inner);
+        let hlen = header.len();
+        if hlen > 0 {
+            let old_len = buf.len();
+            buf.resize(old_len + hlen, 0);
+            buf.copy_within(0..old_len, hlen);
+            buf[..hlen].copy_from_slice(&header);
+        }
+        Ok(Vec::new())
     }
 
     /// The payload of `wire` from `peer`; an error when the header does not
@@ -1139,11 +1631,16 @@ impl HeaderCustomUdp {
     /// Reads one datagram from `peer`: the payload, or (standalone) a
     /// consumed handshake datagram and the reply for the peer.
     pub fn open_datagram(&self, peer: SocketAddr, wire: &[u8]) -> Result<HeaderCustomOpen> {
+        if !self.standalone && !self.uses_vars {
+            return self.open_stateless(wire);
+        }
         self.open_at(peer, wire, Instant::now())
     }
 
     fn open_at(&self, peer: SocketAddr, wire: &[u8], now: Instant) -> Result<HeaderCustomOpen> {
-        let key = peer.to_string();
+        if !self.standalone && !self.uses_vars {
+            return self.open_stateless(wire);
+        }
         let mut inner = self.lock();
         if self.standalone {
             let mut opened = HeaderCustomOpen {
@@ -1164,7 +1661,7 @@ impl HeaderCustomUdp {
                     if let Some(vars) =
                         match_items(&self.server_items, wire, self.read_len, Some(&waiter))
                     {
-                        inner.state.set(&key, &vars, now);
+                        inner.state.set(peer, &vars, now);
                         inner.pending.remove(&peer);
                         opened.payload = None;
                     }
@@ -1178,7 +1675,7 @@ impl HeaderCustomUdp {
                 if !budget.reserve(peer, now) {
                     return Ok(opened);
                 }
-                let mut ctx = EvalCtx::with_addrs(self.local, Some(peer));
+                let mut ctx = self.eval_ctx(peer, self.server_uses_metadata);
                 ctx.vars = vars;
                 let reply = evaluate_items(&self.server_items, &mut ctx, self.crypto)
                     .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
@@ -1188,7 +1685,7 @@ impl HeaderCustomUdp {
                     return Ok(opened);
                 }
                 drop(budget);
-                inner.state.set(&key, &ctx.vars, now);
+                inner.state.set(peer, &ctx.vars, now);
                 opened.replies.push(reply);
             }
             return Ok(opened);
@@ -1199,17 +1696,94 @@ impl HeaderCustomUdp {
         } else {
             &self.client_items
         };
-        let initial = inner.state.get(&key, now);
+        let initial = inner.state.get(&peer, now);
         let Some(vars) = match_items(items, wire, self.read_len, initial.as_ref()) else {
             bail!("header-custom udp header mismatch");
         };
-        inner.state.set(&key, &vars, now);
+        inner.state.set(peer, &vars, now);
         inner.last_vars = vars;
         drop(inner);
         Ok(HeaderCustomOpen {
             payload: Some(wire[self.read_len..].to_vec()),
             replies: Vec::new(),
         })
+    }
+
+    /// Opens `buf` in place, returning `(is_payload, replies)`.
+    fn open_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<(bool, Vec<Vec<u8>>)> {
+        if !self.standalone && !self.uses_vars {
+            ensure!(
+                self.match_stateless_prefix(buf),
+                "header-custom udp header mismatch"
+            );
+            if self.read_len > 0 {
+                let new_len = buf.len() - self.read_len;
+                buf.copy_within(self.read_len.., 0);
+                buf.truncate(new_len);
+            }
+            return Ok((true, Vec::new()));
+        }
+        let now = Instant::now();
+        let mut inner = self.lock();
+        if self.standalone {
+            if buf.len() != self.read_len {
+                return Ok((true, Vec::new()));
+            }
+            if self.is_client {
+                inner.pending.purge_expired(now);
+                let waiter = inner
+                    .pending
+                    .get(&peer)
+                    .filter(|p| now.saturating_duration_since(p.sent) < HANDSHAKE_WAIT)
+                    .map(|p| p.vars.clone());
+                if let Some(waiter) = waiter {
+                    if let Some(vars) =
+                        match_items(&self.server_items, buf, self.read_len, Some(&waiter))
+                    {
+                        inner.state.set(peer, &vars, now);
+                        inner.pending.remove(&peer);
+                        return Ok((false, Vec::new()));
+                    }
+                }
+            } else if let Some(vars) = match_items(&self.client_items, buf, self.read_len, None) {
+                let mut budget = self.lock_budget();
+                if !budget.reserve(peer, now) {
+                    return Ok((false, Vec::new()));
+                }
+                let mut ctx = self.eval_ctx(peer, self.server_uses_metadata);
+                ctx.vars = vars;
+                let reply = evaluate_items(&self.server_items, &mut ctx, self.crypto)
+                    .map_err(|e| Error::new(format!("header-custom udp handshake: {e}")))?;
+                if check_standalone_reply(buf.len(), reply.len()).is_err()
+                    || !budget.charge_bytes(reply.len())
+                {
+                    return Ok((false, Vec::new()));
+                }
+                drop(budget);
+                inner.state.set(peer, &ctx.vars, now);
+                return Ok((false, vec![reply]));
+            }
+            return Ok((true, Vec::new()));
+        }
+
+        let items = if self.is_client {
+            &self.server_items
+        } else {
+            &self.client_items
+        };
+        let initial = inner.state.get(&peer, now);
+        let Some(vars) = match_items(items, buf, self.read_len, initial.as_ref()) else {
+            bail!("header-custom udp header mismatch");
+        };
+        inner.state.set(peer, &vars, now);
+        inner.last_vars = vars;
+        drop(inner);
+        if self.read_len > 0 {
+            let new_len = buf.len() - self.read_len;
+            buf.copy_within(self.read_len.., 0);
+            buf.truncate(new_len);
+        }
+        Ok((true, Vec::new()))
     }
 
     #[cfg(test)]
@@ -1350,10 +1924,19 @@ impl UdpNoise {
 
     /// Returns noise packets to emit before sending a real packet to `peer`, if due.
     pub fn take_noise_packets(&self, peer: SocketAddr) -> Vec<Vec<u8>> {
-        self.take_noise_packets_delayed(peer)
-            .into_iter()
-            .map(|(packet, _)| packet)
-            .collect()
+        let mut out = Vec::new();
+        self.take_noise_packets_into(peer, &mut out);
+        out
+    }
+
+    /// Appends due noise packets for `peer` into `out` without intermediate
+    /// allocations when no noise is due.
+    fn take_noise_packets_into(&self, peer: SocketAddr, out: &mut Vec<Vec<u8>>) {
+        let c = self.crypto;
+        let packets = self.take_at_lazy(peer, Instant::now, unix_now, &mut |b| c.fill(b));
+        if !packets.is_empty() {
+            out.extend(packets.into_iter().map(|(packet, _)| packet));
+        }
     }
 
     /// Like [`Self::take_noise_packets`], with the pause Go sleeps after
@@ -1361,11 +1944,12 @@ impl UdpNoise {
     /// Callers that ignore it only lose the spacing between packets.
     pub fn take_noise_packets_delayed(&self, peer: SocketAddr) -> Vec<(Vec<u8>, Duration)> {
         let c = self.crypto;
-        self.take_at(peer, Instant::now(), unix_now(), &mut |b| c.fill(b))
+        self.take_at_lazy(peer, Instant::now, unix_now, &mut |b| c.fill(b))
     }
 
     /// The whole of [`Self::take_noise_packets_delayed`] with the clock and
     /// the random source passed in.
+    #[cfg(test)]
     fn take_at(
         &self,
         peer: SocketAddr,
@@ -1373,24 +1957,68 @@ impl UdpNoise {
         now_unix: u32,
         rng: &mut impl FnMut(&mut [u8]),
     ) -> Vec<(Vec<u8>, Duration)> {
-        let mut map = self.peer_next_reset.lock().unwrap();
-        let due = match map.get(&peer) {
-            None => true,
-            Some(&deadline) => self.reset.to > 0 && now >= deadline,
-        };
-        // Every send pushes the deadline out (Go: after the last write), so
-        // `reset` is an idle time. Without one the noise goes out once.
-        let next_secs = if self.reset.to > 0 {
-            u64::from(pick(rng, self.reset))
-        } else {
-            3600 * 24 * 365
-        };
-        map.insert(peer, now + Duration::from_secs(next_secs));
-        drop(map);
+        self.take_at_lazy(peer, || now, || now_unix, rng)
+    }
 
-        if !due {
+    fn take_at_lazy(
+        &self,
+        peer: SocketAddr,
+        now_fn: impl FnOnce() -> Instant,
+        now_unix_fn: impl FnOnce() -> u32,
+        rng: &mut impl FnMut(&mut [u8]),
+    ) -> Vec<(Vec<u8>, Duration)> {
+        let mut map_guard = self.peer_next_reset.lock().unwrap();
+        let map = &mut *map_guard;
+        // Fast path: when `reset` is unset, noise goes out once per peer and
+        // never resets — avoid `Instant::now()`, `unix_now()`, and map churn.
+        if self.reset.to == 0 && map.entries.contains_key(&peer) {
             return Vec::new();
         }
+        let now = now_fn();
+        // Every send pushes the deadline out (Go: after the last write), so
+        // `reset` is an idle time. Without one the noise goes out once.
+        if self.reset.to > 0 {
+            let mut due = true;
+            let mut expired = false;
+            let mut push_order_stamp = None;
+            if let Some(record) = map.entries.get_mut(&peer) {
+                if now.saturating_duration_since(record.seen) >= map.idle_ttl {
+                    expired = true;
+                } else if now < record.value {
+                    due = false;
+                    let next_secs = u64::from(pick(rng, self.reset));
+                    record.seen = now;
+                    record.value = now + Duration::from_secs(next_secs);
+                    if now.saturating_duration_since(record.last_order_push)
+                        >= NOISE_ORDER_PUSH_INTERVAL
+                    {
+                        record.last_order_push = now;
+                        let stamp = map.next_stamp.wrapping_add(1);
+                        map.next_stamp = stamp;
+                        record.stamp = stamp;
+                        push_order_stamp = Some(stamp);
+                    }
+                }
+            }
+            if !due {
+                if let Some(stamp) = push_order_stamp {
+                    map.order.push_back((peer, stamp));
+                    map.maybe_compact();
+                }
+                return Vec::new();
+            }
+            if expired {
+                map.remove_entry(&peer);
+            }
+            let next_secs = u64::from(pick(rng, self.reset));
+            let _ = map.insert_weighted_at(peer, now + Duration::from_secs(next_secs), 0, now);
+            drop(map_guard);
+        } else {
+            let _ =
+                map.insert_weighted_at(peer, now + Duration::from_secs(3600 * 24 * 365), 0, now);
+            drop(map_guard);
+        }
+        let now_unix = now_unix_fn();
         let mut out = Vec::with_capacity(self.items.len());
         for item in &self.items {
             let bytes = if let Some(exp) = &item.exp {
@@ -2058,6 +2686,13 @@ impl XicmpCodec {
     }
 
     pub fn seal(&self, peer: SocketAddr, plain: &[u8]) -> Result<Vec<u8>> {
+        let mut frame = Vec::with_capacity(16 + plain.len());
+        frame.extend_from_slice(plain);
+        self.seal_in_place(peer, &mut frame)?;
+        Ok(frame)
+    }
+
+    fn seal_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<()> {
         let (icmp_type, id, seq, cid) = if self.is_client {
             let seq = self.seq.fetch_add(1, Relaxed);
             (8u8, self.id, seq, self.client_id)
@@ -2071,34 +2706,45 @@ impl XicmpCodec {
                 .unwrap_or((self.id, 1, self.client_id));
             (0u8, id, seq, cid)
         };
-        let mut frame = Vec::with_capacity(16 + plain.len());
-        frame.push(icmp_type);
-        frame.push(0); // code
-        frame.extend_from_slice(&[0, 0]); // checksum placeholder
-        frame.extend_from_slice(&id.to_be_bytes());
-        frame.extend_from_slice(&seq.to_be_bytes());
-        frame.extend_from_slice(&cid);
-        frame.extend_from_slice(plain);
-        let csum = icmp_checksum(&frame);
-        frame[2..4].copy_from_slice(&csum.to_be_bytes());
-        Ok(frame)
+        let old_len = buf.len();
+        buf.resize(old_len + 16, 0);
+        buf.copy_within(0..old_len, 16);
+        buf[0] = icmp_type;
+        buf[1] = 0; // code
+        buf[2] = 0;
+        buf[3] = 0;
+        buf[4..6].copy_from_slice(&id.to_be_bytes());
+        buf[6..8].copy_from_slice(&seq.to_be_bytes());
+        buf[8..16].copy_from_slice(&cid);
+        let csum = icmp_checksum(buf);
+        buf[2..4].copy_from_slice(&csum.to_be_bytes());
+        Ok(())
     }
 
     pub fn open(&self, peer: SocketAddr, wire: &[u8]) -> Result<Vec<u8>> {
-        ensure!(wire.len() >= 16, "xicmp packet too short");
+        let mut buf = wire.to_vec();
+        self.open_in_place(peer, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn open_in_place(&self, peer: SocketAddr, buf: &mut Vec<u8>) -> Result<()> {
+        ensure!(buf.len() >= 16, "xicmp packet too short");
         let expected_type = if self.is_client { 0u8 } else { 8u8 };
-        ensure!(wire[0] == expected_type, "xicmp unexpected icmp type");
-        ensure!(wire[1] == 0, "xicmp unexpected icmp code");
-        ensure!(icmp_checksum(wire) == 0, "xicmp invalid checksum");
-        let id = u16::from_be_bytes([wire[4], wire[5]]);
-        let seq = u16::from_be_bytes([wire[6], wire[7]]);
-        let cid: [u8; 8] = wire[8..16].try_into().unwrap();
+        ensure!(buf[0] == expected_type, "xicmp unexpected icmp type");
+        ensure!(buf[1] == 0, "xicmp unexpected icmp code");
+        ensure!(icmp_checksum(buf) == 0, "xicmp invalid checksum");
+        let id = u16::from_be_bytes([buf[4], buf[5]]);
+        let seq = u16::from_be_bytes([buf[6], buf[7]]);
+        let cid: [u8; 8] = buf[8..16].try_into().unwrap();
         if self.is_client {
             ensure!(cid == self.client_id, "xicmp client_id mismatch");
         } else {
             self.peer_echo.lock().unwrap().insert(peer, (id, seq, cid));
         }
-        Ok(wire[16..].to_vec())
+        let new_len = buf.len() - 16;
+        buf.copy_within(16.., 0);
+        buf.truncate(new_len);
+        Ok(())
     }
 }
 
@@ -2240,41 +2886,64 @@ impl UdpLayers {
     /// `header-custom` client (already through the layers below it).
     pub fn seal(&self, peer: SocketAddr, payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
         let mut first = Vec::new();
-        let wire = self.seal_from(peer, 0, payload.to_vec(), &mut first)?;
-        Ok((first, wire))
+        let mut out = Vec::with_capacity(payload.len() + 64);
+        self.seal_into(peer, payload, &mut first, &mut out)?;
+        Ok((first, out))
     }
 
-    /// Runs `buf` through the layers from index `start` on; datagrams that go
-    /// out ahead of it are appended to `first`.
-    fn seal_from(
+    /// Like [`Self::seal`], writing the sealed datagram into `out` (reusing its
+    /// allocation) and appending any leading datagrams (noise / standalone
+    /// handshake requests) to `first`.
+    pub fn seal_into(
+        &self,
+        peer: SocketAddr,
+        payload: &[u8],
+        first: &mut Vec<Vec<u8>>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        out.clear();
+        out.extend_from_slice(payload);
+        self.seal_from_in_place(peer, 0, out, first)
+    }
+
+    /// Runs `buf` in place through the layers from index `start` on; datagrams
+    /// that go out ahead of it are appended to `first`.
+    fn seal_from_in_place(
         &self,
         peer: SocketAddr,
         start: usize,
-        mut buf: Vec<u8>,
+        buf: &mut Vec<u8>,
         first: &mut Vec<Vec<u8>>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<()> {
         for (index, layer) in self.layers.iter().enumerate().skip(start) {
             match layer {
                 UdpLayer::Filter(_) | UdpLayer::Realm(_) => {}
-                UdpLayer::Noise(noise) => first.extend(noise.take_noise_packets(peer)),
-                UdpLayer::MkcpOriginal => buf = mkcp_original_seal(&buf)?,
-                UdpLayer::MkcpAes128Gcm(aead) => buf = aead.seal(&buf)?,
-                UdpLayer::MkcpHeader(hdr) => buf = hdr.seal(&buf),
+                UdpLayer::Noise(noise) => noise.take_noise_packets_into(peer, first),
+                UdpLayer::MkcpOriginal => mkcp_original_seal_in_place(buf)?,
+                UdpLayer::MkcpAes128Gcm(aead) => aead.seal_in_place(buf)?,
+                UdpLayer::MkcpHeader(hdr) => hdr.seal_in_place(buf),
                 UdpLayer::HeaderCustom(custom) => {
-                    let sealed = custom.seal_datagrams(peer, &buf)?;
-                    for request in sealed.before {
-                        let request = self.seal_from(peer, index + 1, request, first)?;
+                    let before = custom.seal_in_place(peer, buf)?;
+                    for mut request in before {
+                        self.seal_from_in_place(peer, index + 1, &mut request, first)?;
                         first.push(request);
                     }
-                    buf = sealed.wire;
                 }
-                UdpLayer::Sudoku(s) => buf = s.encode_udp(&buf),
-                UdpLayer::Xdns(xdns) => buf = xdns.seal(peer, &buf)?,
-                UdpLayer::Xicmp(xicmp) => buf = xicmp.seal(peer, &buf)?,
-                UdpLayer::Xmc(xmc) => buf = xmc.encode_udp(&buf)?,
+                UdpLayer::Sudoku(s) => {
+                    thread_local! {
+                        static SUDOKU_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+                    }
+                    SUDOKU_SCRATCH.with_borrow_mut(|scratch| {
+                        s.encode_udp_into(buf, scratch);
+                        std::mem::swap(buf, scratch);
+                    });
+                }
+                UdpLayer::Xdns(xdns) => *buf = xdns.seal(peer, buf)?,
+                UdpLayer::Xicmp(xicmp) => xicmp.seal_in_place(peer, buf)?,
+                UdpLayer::Xmc(xmc) => xmc.encode_udp_in_place(buf)?,
             }
         }
-        Ok(buf)
+        Ok(())
     }
 
     /// Whether `filter` lets datagrams from `ip` in.
@@ -2298,50 +2967,83 @@ impl UdpLayers {
     /// through the layers below it, before `salamander`). `None` drops the
     /// datagram; `payload: None` means it was consumed (a handshake).
     pub fn open_with_replies(&self, peer: SocketAddr, wire: &[u8]) -> Option<UdpOpened> {
+        let mut replies = Vec::new();
+        let mut out = Vec::with_capacity(wire.len());
+        let has_payload = self.open_into(peer, wire, &mut replies, &mut out)?;
+        Some(UdpOpened {
+            payload: if has_payload { Some(out) } else { None },
+            replies,
+        })
+    }
+
+    /// Like [`Self::open_with_replies`], writing the decoded payload into `out`
+    /// (reusing its allocation) and appending any handshake replies to
+    /// `replies`.
+    ///
+    /// Returns `None` if the datagram must be dropped, `Some(false)` if it was
+    /// consumed by a layer (e.g. a standalone handshake), or `Some(true)` if
+    /// `out` holds the decoded payload.
+    pub fn open_into(
+        &self,
+        peer: SocketAddr,
+        wire: &[u8],
+        replies: &mut Vec<Vec<u8>>,
+        out: &mut Vec<u8>,
+    ) -> Option<bool> {
         if !self.permits(peer.ip()) {
             return None;
         }
-        let mut replies = Vec::new();
-        let mut buf = wire.to_vec();
+        out.clear();
+        out.extend_from_slice(wire);
+        self.open_in_place(peer, replies, out)
+    }
+
+    /// Decodes `buf` in place (caller already checked `permits`).
+    pub fn open_in_place(
+        &self,
+        peer: SocketAddr,
+        replies: &mut Vec<Vec<u8>>,
+        buf: &mut Vec<u8>,
+    ) -> Option<bool> {
         for (index, layer) in self.layers.iter().enumerate().rev() {
-            buf = match layer {
-                UdpLayer::Filter(_) | UdpLayer::Noise(_) => buf,
+            match layer {
+                UdpLayer::Filter(_) | UdpLayer::Noise(_) => {}
                 // Punch control packets are dropped; datagrams pass.
                 UdpLayer::Realm(cfg) => {
-                    if cfg.decode_udp_punch(&buf).is_some() {
+                    if cfg.decode_udp_punch(buf).is_some() {
                         return None;
                     }
-                    buf
                 }
-                UdpLayer::MkcpOriginal => mkcp_original_open(&buf).ok()?,
-                UdpLayer::MkcpAes128Gcm(aead) => aead.open(&buf).ok()?,
-                UdpLayer::MkcpHeader(hdr) => hdr.open(&buf).ok()?,
+                UdpLayer::MkcpOriginal => mkcp_original_open_in_place(buf).ok()?,
+                UdpLayer::MkcpAes128Gcm(aead) => aead.open_in_place(buf).ok()?,
+                UdpLayer::MkcpHeader(hdr) => hdr.open_in_place(buf).ok()?,
                 UdpLayer::HeaderCustom(custom) => {
-                    let opened = custom.open_datagram(peer, &buf).ok()?;
-                    for reply in opened.replies {
-                        let reply = self.seal_from(peer, index + 1, reply, &mut replies).ok()?;
+                    let (has_payload, layer_replies) = custom.open_in_place(peer, buf).ok()?;
+                    for mut reply in layer_replies {
+                        self.seal_from_in_place(peer, index + 1, &mut reply, replies)
+                            .ok()?;
                         replies.push(reply);
                     }
-                    match opened.payload {
-                        Some(payload) => payload,
-                        None => {
-                            return Some(UdpOpened {
-                                payload: None,
-                                replies,
-                            })
-                        }
+                    if !has_payload {
+                        return Some(false);
                     }
                 }
-                UdpLayer::Sudoku(s) => s.decode_udp(&buf).ok()?,
-                UdpLayer::Xdns(xdns) => xdns.open(peer, &buf).ok()?,
-                UdpLayer::Xicmp(xicmp) => xicmp.open(peer, &buf).ok()?,
-                UdpLayer::Xmc(xmc) => xmc.decode_udp(&buf).ok()?,
-            };
+                UdpLayer::Sudoku(s) => {
+                    thread_local! {
+                        static SUDOKU_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+                    }
+                    SUDOKU_SCRATCH.with_borrow_mut(|scratch| {
+                        s.decode_udp_into(buf, scratch).ok()?;
+                        std::mem::swap(buf, scratch);
+                        Some(())
+                    })?;
+                }
+                UdpLayer::Xdns(xdns) => *buf = xdns.open(peer, buf).ok()?,
+                UdpLayer::Xicmp(xicmp) => xicmp.open_in_place(peer, buf).ok()?,
+                UdpLayer::Xmc(xmc) => xmc.decode_udp_in_place(buf).ok()?,
+            }
         }
-        Some(UdpOpened {
-            payload: Some(buf),
-            replies,
-        })
+        Some(true)
     }
 }
 
@@ -2848,7 +3550,7 @@ mod tests {
         assert_eq!(server.seal_at(peer(6), b"", later).unwrap().wire, [5, 5]);
         // Expired entries stay until the key is read again or the cap bites.
         assert_eq!(server.state_len(), 2);
-        assert!(server.lock().state.get(&p.to_string(), later).is_none());
+        assert!(server.lock().state.get(&p, later).is_none());
         assert_eq!(server.state_len(), 1);
     }
 
@@ -3320,5 +4022,99 @@ mod tests {
         // Oversized UDP datagram (> u16::MAX) is rejected by seal().
         let huge = vec![0u8; usize::from(u16::MAX)];
         assert!(hc.seal(peer(1), &huge).is_err());
+    }
+
+    #[test]
+    fn header_custom_stateless_fast_path_skips_state_and_matches_wire() {
+        let (mut client, server) = pair(serde_json::json!({
+            "client": [
+                {"type": "hex", "packet": "cafebabe"},
+                {"rand": 2, "randRange": 0x42},
+                {"transform": {"op": "be16", "args": [{"metadata": "remote_port"}]}}
+            ],
+            "server": [
+                {"type": "str", "packet": "OK"},
+                {"rand": 3}
+            ]
+        }));
+        assert!(!client.uses_vars && !server.uses_vars);
+        let p: SocketAddr = "203.0.113.9:4433".parse().unwrap();
+        client.set_local_addr(Some("10.0.0.1:1234".parse().unwrap()));
+
+        // seal + seal_in_place + seal_into produce identical prefix bytes without touching state.
+        let sealed = client.seal(p, b"hello").unwrap();
+        assert_eq!(
+            sealed,
+            [0xca, 0xfe, 0xba, 0xbe, 0x42, 0x42, 0x11, 0x51, b'h', b'e', b'l', b'l', b'o']
+        );
+        let mut in_place = b"hello".to_vec();
+        let before = client.seal_in_place(p, &mut in_place).unwrap();
+        assert!(before.is_empty());
+        assert_eq!(in_place, sealed);
+        let mut dst = [0u8; 32];
+        let n = client.seal_into(p, b"hello", &mut dst).unwrap();
+        assert_eq!(&dst[..n], &sealed[..]);
+        assert_eq!(client.state_len(), 0);
+
+        // Server-side open + open_in_place bypass state store for static+rand prefix.
+        let (c2, s2) = pair(serde_json::json!({
+            "client": [{"type": "hex", "packet": "cafebabe"}, {"rand": 2, "randRange": 0x42}],
+            "server": [{"type": "str", "packet": "OK"}, {"rand": 3}]
+        }));
+        assert!(!c2.uses_vars && !s2.uses_vars);
+        let wire = c2.seal(p, b"world").unwrap();
+        assert_eq!(s2.open(p, &wire).unwrap(), b"world");
+        let mut open_buf = wire.clone();
+        let (has_payload, replies) = s2.open_in_place(p, &mut open_buf).unwrap();
+        assert!(has_payload && replies.is_empty());
+        assert_eq!(open_buf, b"world");
+        assert_eq!(s2.state_len(), 0);
+        // Mismatch still rejected cleanly.
+        assert!(s2.open(p, b"deadbeef00world").is_err());
+        let mut bad = b"deadbeef00world".to_vec();
+        assert!(s2.open_in_place(p, &mut bad).is_err());
+    }
+
+    #[test]
+    fn udp_noise_in_place_refresh_throttles_order_pushes_and_preserves_lru() {
+        let n = match UdpLayer::compile(
+            &CRYPTO,
+            "noise",
+            &serde_json::json!({"reset": "10-10", "noise": [{"type": "str", "packet": "N"}]}),
+            true,
+        )
+        .unwrap()
+        .unwrap()
+        {
+            UdpLayer::Noise(n) => n,
+            _ => unreachable!(),
+        };
+        let p = peer(11);
+        let t0 = Instant::now();
+        let mut rng = |b: &mut [u8]| b.fill(0);
+        assert_eq!(n.take_at_lazy(p, || t0, || 0, &mut rng).len(), 1);
+        assert_eq!(n.peer_next_reset.lock().unwrap().order.len(), 1);
+
+        // 200 packets within 500 ms update in place without pushing to `order`.
+        for ms in 1..=200u64 {
+            let t = t0 + Duration::from_millis(ms * 2);
+            assert!(n.take_at_lazy(p, || t, || 0, &mut rng).is_empty());
+        }
+        assert_eq!(n.peer_next_reset.lock().unwrap().order.len(), 1);
+
+        // Once >= 1 s has elapsed, `order` is refreshed for LRU recency.
+        let t1 = t0 + Duration::from_millis(1200);
+        assert!(n.take_at_lazy(p, || t1, || 0, &mut rng).is_empty());
+        assert_eq!(n.peer_next_reset.lock().unwrap().order.len(), 2);
+
+        // Idle reset still fires 10 s after the last activity (`t1`).
+        assert!(n
+            .take_at_lazy(p, || t1 + Duration::from_secs(9), || 0, &mut rng)
+            .is_empty());
+        assert_eq!(
+            n.take_at_lazy(p, || t1 + Duration::from_secs(20), || 0, &mut rng)
+                .len(),
+            1
+        );
     }
 }

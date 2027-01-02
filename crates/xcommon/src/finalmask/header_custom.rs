@@ -110,11 +110,57 @@ impl Vars {
     }
 }
 
+/// Stack-stored socket address metadata (`local_*`, `remote_*`, `dst_*`, `src_*`)
+/// avoiding per-packet `HashMap<String, u64>` + `format!()` allocations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AddrMeta {
+    local_port: Option<u64>,
+    local_ip4: Option<u64>,
+    remote_port: Option<u64>,
+    remote_ip4: Option<u64>,
+}
+
+impl AddrMeta {
+    fn from_addrs(local: Option<SocketAddr>, remote: Option<SocketAddr>) -> Self {
+        let extract = |addr: Option<SocketAddr>| -> (Option<u64>, Option<u64>) {
+            let Some(addr) = addr else {
+                return (None, None);
+            };
+            let port = Some(u64::from(addr.port()));
+            let ip4 = match addr.ip() {
+                IpAddr::V4(ip) => Some(u64::from(u32::from(ip))),
+                IpAddr::V6(ip) => ip.to_ipv4_mapped().map(|v4| u64::from(u32::from(v4))),
+            };
+            (port, ip4)
+        };
+        let (local_port, local_ip4) = extract(local);
+        let (remote_port, remote_ip4) = extract(remote);
+        Self {
+            local_port,
+            local_ip4,
+            remote_port,
+            remote_ip4,
+        }
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<u64> {
+        match name {
+            "local_port" | "dst_port_u16" => self.local_port,
+            "local_ip4_u32" | "dst_ip4_u32" => self.local_ip4,
+            "remote_port" | "src_port_u16" => self.remote_port,
+            "remote_ip4_u32" | "src_ip4_u32" => self.remote_ip4,
+            _ => None,
+        }
+    }
+}
+
 /// Variables and metadata an expression is evaluated against.
 #[derive(Clone, Debug, Default)]
 pub struct EvalCtx {
     pub vars: Vars,
     pub metadata: HashMap<String, u64>,
+    addr_meta: AddrMeta,
 }
 
 impl EvalCtx {
@@ -122,11 +168,33 @@ impl EvalCtx {
         Self::default()
     }
 
+    /// Zero-allocation equivalent of [`Self::with_addrs`] for hot-path packet
+    /// evaluation: stores address metadata inline on the stack without
+    /// allocating `HashMap<String, u64>` entries.
+    pub fn with_addrs_fast(local: Option<SocketAddr>, remote: Option<SocketAddr>) -> Self {
+        Self {
+            vars: Vars::default(),
+            metadata: HashMap::new(),
+            addr_meta: AddrMeta::from_addrs(local, remote),
+        }
+    }
+
+    /// Looks up metadata by name (checking inline address metadata first, then
+    /// custom `metadata` map entries).
+    #[inline]
+    pub fn get_metadata(&self, name: &str) -> Option<u64> {
+        self.metadata
+            .get(name)
+            .copied()
+            .or_else(|| self.addr_meta.get(name))
+    }
+
     /// Go's `newEvalContextWithAddrs`: `local_port`/`dst_port_u16` and
     /// `remote_port`/`src_port_u16` always; the `*_ip4_u32` names only for an
     /// IPv4 (or IPv4-mapped) address.
     pub fn with_addrs(local: Option<SocketAddr>, remote: Option<SocketAddr>) -> Self {
         let mut ctx = Self::new();
+        ctx.addr_meta = AddrMeta::from_addrs(local, remote);
         for (prefix, alias, addr) in [("local", "dst", local), ("remote", "src", remote)] {
             let Some(addr) = addr else { continue };
             let port = u64::from(addr.port());
@@ -150,6 +218,7 @@ impl EvalCtx {
         Self {
             vars,
             metadata: HashMap::new(),
+            addr_meta: AddrMeta::default(),
         }
     }
 }
@@ -550,8 +619,8 @@ impl ExprArg {
                 Some(v) => Ok(EvalValue::Bytes(v.to_vec())),
                 None => Err(format!("unknown variable: {name}")),
             },
-            Self::Metadata(name) => match ctx.metadata.get(name) {
-                Some(n) => Ok(EvalValue::U64(*n)),
+            Self::Metadata(name) => match ctx.get_metadata(name) {
+                Some(n) => Ok(EvalValue::U64(n)),
                 None => Err(format!("unknown metadata: {name}")),
             },
             Self::Expr(e) => e.eval(ctx),

@@ -21,7 +21,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -33,7 +36,9 @@ use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
 use serde::Deserialize;
 
 use crate::xhttp_config::Range;
-use xcommon::finalmask::udp::{UdpLayer, UdpLayers, UdpOpened};
+#[cfg(test)]
+use xcommon::finalmask::udp::UdpOpened;
+use xcommon::finalmask::udp::{UdpLayer, UdpLayers};
 
 use xcommon::gecko;
 
@@ -270,11 +275,14 @@ impl UdpMask {
                 custom.set_local_addr(local);
             }
         }
+        let hop_local = self.hop.as_ref().is_some_and(|h| h.local && peer.is_some());
         let hop = self.hop.as_ref().zip(peer).map(|(hop, peer)| Hopping {
             peer,
             now: RwLock::new(hop.pick(peer)),
         });
         let masked = Arc::new(Masked {
+            base_socket: inner.clone(),
+            hop_local,
             sockets: RwLock::new(Sockets {
                 current: inner,
                 previous: None,
@@ -286,6 +294,7 @@ impl UdpMask {
             layers,
             message: AtomicU8::new(0),
             reassembly: Mutex::default(),
+            has_pending: AtomicBool::new(false),
             pending: Mutex::default(),
         });
         if let Some(hop) = self.hop.clone()
@@ -312,7 +321,7 @@ impl UdpMask {
 
 fn random(bound: u64) -> u64 {
     let mut bytes = [0; 8];
-    let _ = aws_lc_rs::rand::fill(&mut bytes);
+    let _ = crate::shadowsocks::fill_random(&mut bytes);
     u64::from_ne_bytes(bytes) % bound.max(1)
 }
 
@@ -376,7 +385,7 @@ impl Obfs {
     fn seal(&self, packet: &[u8], out: &mut Vec<u8>) {
         let start = out.len();
         let mut salt = [0; SALT];
-        let _ = aws_lc_rs::rand::fill(&mut salt);
+        let _ = crate::shadowsocks::fill_random(&mut salt);
         out.extend_from_slice(&salt);
         out.extend_from_slice(packet);
         self.xor(&salt, &mut out[start + SALT..]);
@@ -398,17 +407,86 @@ impl Obfs {
 /// The fragments of one gecko handshake packet.
 struct Partial {
     chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+    total_len: usize,
     deadline: Instant,
+    generation: u64,
 }
 
 #[derive(Default)]
 struct Reassembly {
     packets: HashMap<(SocketAddr, u8), Partial>,
+    per_source: HashMap<SocketAddr, u8>,
+    /// FIFO expiry/eviction queue ordered by insertion deadline. `generation`
+    /// disambiguates a reused `(SocketAddr, u8)` key after completion/expiry.
+    expiry: VecDeque<(Instant, (SocketAddr, u8), u64)>,
+    next_gen: u64,
 }
 
 impl Reassembly {
+    fn remove_packet(&mut self, key: &(SocketAddr, u8)) -> Option<Partial> {
+        let removed = self.packets.remove(key)?;
+        if let std::collections::hash_map::Entry::Occupied(mut count) = self.per_source.entry(key.0)
+        {
+            let value = count.get_mut();
+            *value = value.saturating_sub(1);
+            if *value == 0 {
+                count.remove();
+            }
+        }
+        Some(removed)
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some(&(deadline, key, generation)) = self.expiry.front() {
+            if deadline > now {
+                break;
+            }
+            self.expiry.pop_front();
+            if self
+                .packets
+                .get(&key)
+                .is_some_and(|p| p.generation == generation)
+            {
+                self.remove_packet(&key);
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((_, key, generation)) = self.expiry.pop_front() {
+            if self
+                .packets
+                .get(&key)
+                .is_some_and(|p| p.generation == generation)
+            {
+                self.remove_packet(&key);
+                return;
+            }
+        }
+        if let Some(&key) = self.packets.keys().next() {
+            self.remove_packet(&key);
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        let limit = self.packets.len().saturating_mul(2).max(64);
+        if self.expiry.len() <= limit {
+            return;
+        }
+        self.expiry.retain(|&(_, key, generation)| {
+            self.packets
+                .get(&key)
+                .is_some_and(|p| p.generation == generation)
+        });
+    }
+
     /// Takes one frame; the whole packet once its last fragment is in.
     fn push(&mut self, from: SocketAddr, frame: &[u8]) -> Option<Vec<u8>> {
+        self.push_at(from, frame, Instant::now())
+    }
+
+    fn push_at(&mut self, from: SocketAddr, frame: &[u8], now: Instant) -> Option<Vec<u8>> {
         let gecko::Frame {
             msg_id: id,
             index,
@@ -417,31 +495,33 @@ impl Reassembly {
         } = gecko::parse_frame(frame)?;
         let key = (from, id);
         // An expired partial must not be completed by a later message reusing the id.
-        if self
-            .packets
-            .get(&key)
-            .is_some_and(|p| p.deadline <= Instant::now())
-        {
-            self.packets.remove(&key);
+        if self.packets.get(&key).is_some_and(|p| p.deadline <= now) {
+            self.remove_packet(&key);
         }
         if !self.packets.contains_key(&key) {
-            let now = Instant::now();
-            self.packets.retain(|_, partial| partial.deadline > now);
-            if self.packets.keys().filter(|key| key.0 == from).count() >= MAX_PER_SOURCE {
+            self.purge_expired(now);
+            if usize::from(self.per_source.get(&from).copied().unwrap_or(0)) >= MAX_PER_SOURCE {
                 return None;
             }
-            if self.packets.len() >= MAX_REASSEMBLY {
-                let oldest = self.packets.iter().min_by_key(|entry| entry.1.deadline)?;
-                let oldest = *oldest.0;
-                self.packets.remove(&oldest);
+            while self.packets.len() >= MAX_REASSEMBLY {
+                self.evict_oldest();
             }
+            self.next_gen = self.next_gen.wrapping_add(1);
+            let generation = self.next_gen;
+            let deadline = now + gecko::REASSEMBLY_TTL;
             self.packets.insert(
                 key,
                 Partial {
                     chunks: vec![None; usize::from(total)],
-                    deadline: now + gecko::REASSEMBLY_TTL,
+                    received: 0,
+                    total_len: 0,
+                    deadline,
+                    generation,
                 },
             );
+            *self.per_source.entry(from).or_insert(0) += 1;
+            self.expiry.push_back((deadline, key, generation));
+            self.maybe_compact();
         }
         let partial = self.packets.get_mut(&key)?;
         if partial.chunks.len() != usize::from(total) {
@@ -452,15 +532,23 @@ impl Reassembly {
             return None;
         }
         *slot = Some(data.to_vec());
-        if partial.chunks.iter().any(Option::is_none) {
+        partial.received += 1;
+        partial.total_len += data.len();
+        if partial.received < partial.chunks.len() {
             return None;
         }
-        let whole = self.packets.remove(&key)?;
-        Some(whole.chunks.into_iter().flatten().flatten().collect())
+        let whole = self.remove_packet(&key)?;
+        self.maybe_compact();
+        let mut out = Vec::with_capacity(whole.total_len);
+        for chunk in whole.chunks.into_iter().flatten() {
+            out.extend_from_slice(&chunk);
+        }
+        Some(out)
     }
 }
 
-/// [`UdpMask::seal_packet`] on borrowed parts (the masked socket calls it per packet).
+/// [`UdpMask::seal_packet`] on borrowed parts (used by tests).
+#[cfg(test)]
 fn seal_packet(
     obfs: Option<&Obfs>,
     layers: &UdpLayers,
@@ -498,35 +586,57 @@ fn open_packet(
 /// standalone `header-custom` server's handshake replies, already through
 /// salamander). `None` drops the datagram; `payload: None` means it was
 /// consumed by a layer (a handshake datagram).
+#[cfg(test)]
 fn open_packet_replies(
     obfs: Option<&Obfs>,
     layers: &UdpLayers,
     peer: SocketAddr,
     wire: &[u8],
 ) -> Option<UdpOpened> {
+    let mut replies = Vec::new();
+    let mut out = Vec::with_capacity(wire.len());
+    let has_payload = open_packet_into(obfs, layers, peer, wire, &mut replies, &mut out)?;
+    Some(UdpOpened {
+        payload: if has_payload { Some(out) } else { None },
+        replies,
+    })
+}
+
+/// Opens `wire` into reusable `out` and `replies`, avoiding per-packet heap
+/// allocations on the hot receive path.
+fn open_packet_into(
+    obfs: Option<&Obfs>,
+    layers: &UdpLayers,
+    peer: SocketAddr,
+    wire: &[u8],
+    replies: &mut Vec<Vec<u8>>,
+    out: &mut Vec<u8>,
+) -> Option<bool> {
     if !layers.permits(peer.ip()) {
         return None;
     }
-    let mut opened = if let Some(obfs) = obfs {
-        let mut buf = wire.to_vec();
-        let len = buf.len();
-        let opened = obfs.open(&mut buf, 0, len, 0);
+    replies.clear();
+    let has_payload = if let Some(obfs) = obfs {
+        out.clear();
+        out.extend_from_slice(wire);
+        let len = out.len();
+        let opened = obfs.open(out, 0, len, 0);
         if opened == 0 {
             return None;
         }
-        buf.truncate(opened);
-        layers.open_with_replies(peer, &buf)?
+        out.truncate(opened);
+        layers.open_in_place(peer, replies, out)?
     } else {
-        layers.open_with_replies(peer, wire)?
+        layers.open_into(peer, wire, replies, out)?
     };
     if let Some(obfs) = obfs {
-        for reply in &mut opened.replies {
+        for reply in replies.iter_mut() {
             let mut sealed = Vec::with_capacity(SALT + reply.len());
             obfs.seal(reply, &mut sealed);
             *reply = sealed;
         }
     }
-    Some(opened)
+    Some(has_payload)
 }
 
 struct Sockets {
@@ -542,6 +652,11 @@ struct Hopping {
 }
 
 struct Masked {
+    /// Initial socket used directly when `hop_local == false`, avoiding
+    /// per-packet `RwLock::read()` and `Arc::clone()`.
+    base_socket: Arc<dyn AsyncUdpSocket>,
+    /// True iff `udphop` may swap the local socket (`intervalLocal`).
+    hop_local: bool,
     sockets: RwLock<Sockets>,
     /// Counts new sockets, so writability pollers follow.
     generation: AtomicU64,
@@ -552,6 +667,8 @@ struct Masked {
     layers: UdpLayers,
     message: AtomicU8,
     reassembly: Mutex<Reassembly>,
+    /// Fast-path flag indicating `pending` may contain buffered packets.
+    has_pending: AtomicBool,
     /// Packets recovered but not yet handed to quinn.
     pending: Mutex<VecDeque<(Vec<u8>, RecvMeta)>>,
 }
@@ -624,7 +741,7 @@ impl Masked {
             });
             frame.clear();
             gecko::write_frame(&mut frame, id, index, count, padding, chunk, |pad| {
-                let _ = aws_lc_rs::rand::fill(pad);
+                let _ = crate::shadowsocks::fill_random(pad);
             });
             out.clear();
             obfs.seal(&frame, out);
@@ -668,12 +785,15 @@ impl Masked {
                 }
             }
         }
-        let mut pending = self.pending.lock().unwrap();
-        for packet in ready {
-            let mut meta = *meta;
-            meta.len = packet.len();
-            meta.stride = packet.len();
-            pending.push_back((packet, meta));
+        if !ready.is_empty() {
+            let mut pending = self.pending.lock().unwrap();
+            for packet in ready {
+                let mut meta = *meta;
+                meta.len = packet.len();
+                meta.stride = packet.len();
+                pending.push_back((packet, meta));
+            }
+            self.has_pending.store(true, Release);
         }
         meta.len = 0;
     }
@@ -688,34 +808,98 @@ impl Masked {
             Some(hop) => *hop.now.read().unwrap(),
             None => from,
         };
-        let socket = self.sockets.read().unwrap().current.clone();
-        for reply in replies {
-            let _ = socket.try_send(&Transmit {
-                destination,
-                ecn: None,
-                contents: reply,
-                segment_size: None,
-                src_ip: None,
-            });
+        let send_on = |socket: &dyn AsyncUdpSocket| {
+            for reply in replies {
+                let _ = socket.try_send(&Transmit {
+                    destination,
+                    ecn: None,
+                    contents: reply,
+                    segment_size: None,
+                    src_ip: None,
+                });
+            }
+        };
+        if !self.hop_local {
+            send_on(&*self.base_socket);
+        } else {
+            let socket = self.sockets.read().unwrap().current.clone();
+            send_on(&*socket);
         }
     }
 
     fn unmask_layers(&self, buffer: &mut [u8], meta: &mut RecvMeta) {
-        let stride = meta.stride.max(1);
-        let mut ready = Vec::new();
-        for at in (0..meta.len).step_by(stride) {
-            let length = stride.min(meta.len - at);
-            let wire = &buffer[at..at + length];
-            let Some(opened) =
-                open_packet_replies(self.obfs.as_ref(), &self.layers, meta.addr, wire)
-            else {
-                continue;
-            };
-            self.send_replies(meta.addr, &opened.replies);
-            if let Some(plain) = opened.payload {
-                ready.push(plain);
-            }
+        thread_local! {
+            static RECV_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+            static REPLIES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
         }
+        let stride = meta.stride.max(1);
+        // Fast path: single datagram in `buffer` (non-GRO) avoids allocating
+        // `ready` and avoids touching `self.pending`.
+        if meta.len <= stride {
+            RECV_BUF.with_borrow_mut(|out| {
+                REPLIES.with_borrow_mut(|replies| {
+                    let wire = &buffer[..meta.len];
+                    let Some(has_payload) = open_packet_into(
+                        self.obfs.as_ref(),
+                        &self.layers,
+                        meta.addr,
+                        wire,
+                        replies,
+                        out,
+                    ) else {
+                        meta.len = 0;
+                        return;
+                    };
+                    if !replies.is_empty() {
+                        self.send_replies(meta.addr, replies);
+                    }
+                    if !has_payload {
+                        meta.len = 0;
+                        return;
+                    }
+                    if out.len() <= buffer.len() {
+                        buffer[..out.len()].copy_from_slice(out);
+                        meta.len = out.len();
+                        meta.stride = out.len().max(1);
+                    } else {
+                        let mut m = *meta;
+                        m.len = out.len();
+                        m.stride = out.len().max(1);
+                        let mut pending = self.pending.lock().unwrap();
+                        pending.push_back((out.clone(), m));
+                        self.has_pending.store(true, Release);
+                        meta.len = 0;
+                    }
+                })
+            });
+            return;
+        }
+
+        let mut ready = Vec::new();
+        RECV_BUF.with_borrow_mut(|out| {
+            REPLIES.with_borrow_mut(|replies| {
+                for at in (0..meta.len).step_by(stride) {
+                    let length = stride.min(meta.len - at);
+                    let wire = &buffer[at..at + length];
+                    let Some(has_payload) = open_packet_into(
+                        self.obfs.as_ref(),
+                        &self.layers,
+                        meta.addr,
+                        wire,
+                        replies,
+                        out,
+                    ) else {
+                        continue;
+                    };
+                    if !replies.is_empty() {
+                        self.send_replies(meta.addr, replies);
+                    }
+                    if has_payload {
+                        ready.push(out.clone());
+                    }
+                }
+            })
+        });
         if ready.len() == 1 && ready[0].len() <= buffer.len() {
             let plain = &ready[0];
             buffer[..plain.len()].copy_from_slice(plain);
@@ -723,40 +907,25 @@ impl Masked {
             meta.stride = plain.len().max(1);
             return;
         }
-        let mut pending = self.pending.lock().unwrap();
-        for packet in ready {
-            let mut m = *meta;
-            m.len = packet.len();
-            m.stride = packet.len().max(1);
-            pending.push_back((packet, m));
+        if !ready.is_empty() {
+            let mut pending = self.pending.lock().unwrap();
+            for packet in ready {
+                let mut m = *meta;
+                m.len = packet.len();
+                m.stride = packet.len().max(1);
+                pending.push_back((packet, m));
+            }
+            self.has_pending.store(true, Release);
         }
         meta.len = 0;
     }
-}
 
-impl AsyncUdpSocket for Masked {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        let (generation, inner) = (
-            self.generation.load(Relaxed),
-            self.sockets
-                .read()
-                .unwrap()
-                .current
-                .clone()
-                .create_io_poller(),
-        );
-        Box::pin(Poller {
-            socket: self,
-            generation,
-            inner,
-        })
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+    fn try_send_on(&self, socket: &dyn AsyncUdpSocket, transmit: &Transmit<'_>) -> io::Result<()> {
         thread_local! {
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+            static LAYER_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+            static NOISES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
         }
-        let socket = self.sockets.read().unwrap().current.clone();
         // Layer state is keyed by the address quinn dialled (receive is
         // normalised to it), not by the hopped destination.
         let layer_peer = transmit.destination;
@@ -777,28 +946,58 @@ impl AsyncUdpSocket for Masked {
             .max(1);
 
         if self.layered() {
-            for packet in transmit.contents.chunks(segment) {
-                let (noises, wire) =
-                    seal_packet(self.obfs.as_ref(), &self.layers, layer_peer, packet)
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                for n in noises {
-                    let _ = socket.try_send(&Transmit {
-                        destination: transmit.destination,
-                        ecn: transmit.ecn,
-                        contents: &n,
-                        segment_size: None,
-                        src_ip: transmit.src_ip,
-                    });
-                }
-                socket.try_send(&Transmit {
-                    destination: transmit.destination,
-                    ecn: transmit.ecn,
-                    contents: &wire,
-                    segment_size: None,
-                    src_ip: transmit.src_ip,
-                })?;
-            }
-            return Ok(());
+            return BUFFER.with_borrow_mut(|out| {
+                LAYER_BUF.with_borrow_mut(|layer_buf| {
+                    NOISES.with_borrow_mut(|noises| {
+                        for packet in transmit.contents.chunks(segment) {
+                            noises.clear();
+                            self.layers
+                                .seal_into(layer_peer, packet, noises, layer_buf)
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            if let Some(obfs) = &self.obfs {
+                                for n in noises.drain(..) {
+                                    out.clear();
+                                    obfs.seal(&n, out);
+                                    let _ = socket.try_send(&Transmit {
+                                        destination: transmit.destination,
+                                        ecn: transmit.ecn,
+                                        contents: out,
+                                        segment_size: None,
+                                        src_ip: transmit.src_ip,
+                                    });
+                                }
+                                out.clear();
+                                obfs.seal(layer_buf, out);
+                                socket.try_send(&Transmit {
+                                    destination: transmit.destination,
+                                    ecn: transmit.ecn,
+                                    contents: out,
+                                    segment_size: None,
+                                    src_ip: transmit.src_ip,
+                                })?;
+                            } else {
+                                for n in noises.drain(..) {
+                                    let _ = socket.try_send(&Transmit {
+                                        destination: transmit.destination,
+                                        ecn: transmit.ecn,
+                                        contents: &n,
+                                        segment_size: None,
+                                        src_ip: transmit.src_ip,
+                                    });
+                                }
+                                socket.try_send(&Transmit {
+                                    destination: transmit.destination,
+                                    ecn: transmit.ecn,
+                                    contents: layer_buf,
+                                    segment_size: None,
+                                    src_ip: transmit.src_ip,
+                                })?;
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+            });
         }
 
         let Some(obfs) = &self.obfs else {
@@ -807,7 +1006,7 @@ impl AsyncUdpSocket for Masked {
         BUFFER.with_borrow_mut(|out| {
             if let Some(range) = obfs.gecko {
                 for packet in transmit.contents.chunks(segment) {
-                    self.send_gecko(&*socket, &transmit, obfs, range, packet, out)?;
+                    self.send_gecko(socket, &transmit, obfs, range, packet, out)?;
                 }
                 return Ok(());
             }
@@ -822,6 +1021,38 @@ impl AsyncUdpSocket for Masked {
             })
         })
     }
+}
+
+impl AsyncUdpSocket for Masked {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        let (generation, inner) = if !self.hop_local {
+            (0, self.base_socket.clone().create_io_poller())
+        } else {
+            (
+                self.generation.load(Relaxed),
+                self.sockets
+                    .read()
+                    .unwrap()
+                    .current
+                    .clone()
+                    .create_io_poller(),
+            )
+        };
+        Box::pin(Poller {
+            socket: self,
+            generation,
+            inner,
+        })
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        if !self.hop_local {
+            self.try_send_on(&*self.base_socket, transmit)
+        } else {
+            let socket = self.sockets.read().unwrap().current.clone();
+            self.try_send_on(&*socket, transmit)
+        }
+    }
 
     fn poll_recv(
         &self,
@@ -829,7 +1060,7 @@ impl AsyncUdpSocket for Masked {
         buffers: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        {
+        if self.has_pending.load(Acquire) {
             let mut pending = self.pending.lock().unwrap();
             let mut count = 0;
             while count < buffers.len().min(meta.len()) {
@@ -842,24 +1073,37 @@ impl AsyncUdpSocket for Masked {
                     count += 1;
                 }
             }
+            if pending.is_empty() {
+                self.has_pending.store(false, Release);
+            }
             if count > 0 {
                 return Poll::Ready(Ok(count));
             }
         }
-        *self.receiver.lock().unwrap() = Some(cx.waker().clone());
-        let (current, previous) = {
-            let sockets = self.sockets.read().unwrap();
-            (sockets.current.clone(), sockets.previous.clone())
-        };
-        let mut received = current.poll_recv(cx, buffers, meta);
-        if received.is_pending()
-            && let Some(previous) = previous
-        {
-            // An old socket's errors are of no consequence.
-            if let Poll::Ready(Ok(count)) = previous.poll_recv(cx, buffers, meta) {
-                received = Poll::Ready(Ok(count));
+        let received = if !self.hop_local {
+            self.base_socket.poll_recv(cx, buffers, meta)
+        } else {
+            {
+                let mut slot = self.receiver.lock().unwrap();
+                if slot.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
+                    *slot = Some(cx.waker().clone());
+                }
             }
-        }
+            let (current, previous) = {
+                let sockets = self.sockets.read().unwrap();
+                (sockets.current.clone(), sockets.previous.clone())
+            };
+            let mut received = current.poll_recv(cx, buffers, meta);
+            if received.is_pending()
+                && let Some(previous) = previous
+            {
+                // An old socket's errors are of no consequence.
+                if let Poll::Ready(Ok(count)) = previous.poll_recv(cx, buffers, meta) {
+                    received = Poll::Ready(Ok(count));
+                }
+            }
+            received
+        };
         let Poll::Ready(Ok(count)) = received else {
             return received;
         };
@@ -874,26 +1118,42 @@ impl AsyncUdpSocket for Masked {
             }
         }
         // What went to the queue is collected on the next call.
-        if !self.pending.lock().unwrap().is_empty() {
+        if self.has_pending.load(Acquire) {
             cx.waker().wake_by_ref();
         }
         Poll::Ready(Ok(count))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sockets.read().unwrap().current.local_addr()
+        if !self.hop_local {
+            self.base_socket.local_addr()
+        } else {
+            self.sockets.read().unwrap().current.local_addr()
+        }
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.sockets.read().unwrap().current.max_transmit_segments()
+        if !self.hop_local {
+            self.base_socket.max_transmit_segments()
+        } else {
+            self.sockets.read().unwrap().current.max_transmit_segments()
+        }
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.sockets.read().unwrap().current.max_receive_segments()
+        if !self.hop_local {
+            self.base_socket.max_receive_segments()
+        } else {
+            self.sockets.read().unwrap().current.max_receive_segments()
+        }
     }
 
     fn may_fragment(&self) -> bool {
-        self.sockets.read().unwrap().current.may_fragment()
+        if !self.hop_local {
+            self.base_socket.may_fragment()
+        } else {
+            self.sockets.read().unwrap().current.may_fragment()
+        }
     }
 }
 
@@ -982,6 +1242,76 @@ mod tests {
             b"hello world"
         );
         assert!(reassembly.packets.is_empty());
+        assert!(reassembly.per_source.is_empty());
+    }
+
+    #[test]
+    fn gecko_reassembly_enforces_per_source_limit_expiry_and_eviction() {
+        let mut reassembly = Reassembly::default();
+        let from: SocketAddr = "127.0.0.1:42".parse().unwrap();
+        let t0 = Instant::now();
+        let make_frame = |id: u8, index: u8, data: &[u8]| {
+            let mut frame = vec![0x80, id, index << 4 | 2, 0, 0];
+            frame.extend_from_slice(data);
+            frame
+        };
+        // Fill up to MAX_PER_SOURCE partials for `from`.
+        for id in 0..MAX_PER_SOURCE as u8 {
+            assert!(
+                reassembly
+                    .push_at(from, &make_frame(id, 0, b"a"), t0)
+                    .is_none()
+            );
+        }
+        assert_eq!(reassembly.packets.len(), MAX_PER_SOURCE);
+        assert_eq!(
+            reassembly.per_source.get(&from),
+            Some(&(MAX_PER_SOURCE as u8))
+        );
+
+        // An extra message from the same source is rejected while others are live.
+        assert!(
+            reassembly
+                .push_at(from, &make_frame(99, 0, b"x"), t0)
+                .is_none()
+        );
+        assert!(!reassembly.packets.contains_key(&(from, 99)));
+
+        // Completing one message frees its per-source slot immediately.
+        assert_eq!(
+            reassembly
+                .push_at(from, &make_frame(0, 1, b"b"), t0)
+                .unwrap(),
+            b"ab"
+        );
+        assert_eq!(
+            reassembly.per_source.get(&from),
+            Some(&((MAX_PER_SOURCE - 1) as u8))
+        );
+        assert!(
+            reassembly
+                .push_at(from, &make_frame(99, 0, b"x"), t0)
+                .is_none()
+        );
+        assert!(reassembly.packets.contains_key(&(from, 99)));
+
+        // After TTL, expired partials are purged in O(1) amortized and new ids succeed.
+        let t1 = t0 + gecko::REASSEMBLY_TTL + Duration::from_secs(1);
+        assert!(
+            reassembly
+                .push_at(from, &make_frame(1, 0, b"new-"), t1)
+                .is_none()
+        );
+        assert_eq!(reassembly.packets.len(), 1);
+        assert_eq!(reassembly.per_source.get(&from), Some(&1));
+        assert_eq!(
+            reassembly
+                .push_at(from, &make_frame(1, 1, b"msg"), t1)
+                .unwrap(),
+            b"new-msg"
+        );
+        assert!(reassembly.packets.is_empty());
+        assert!(reassembly.per_source.is_empty());
     }
 
     #[test]

@@ -1,22 +1,27 @@
 //! XHTTP outbound: stream-one, stream-up and packet-up, as Xray's `splithttp`
 //! dialer sends them.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
-use bytes::{BufMut, Bytes, BytesMut};
+use anyhow::{Context as _, Result, bail, ensure};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use h2::SendStream;
+use http::header::{COOKIE, HeaderName, HeaderValue, REFERER, USER_AGENT};
 use http::{Method, Request};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::task::JoinSet;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::time::Instant;
 
 use crate::transport::Lease;
 use crate::xhttp_config::{Config, Place};
-use crate::xhttp_link::{Answer, H1_IN_FLIGHT, Link, Upload};
+use crate::xhttp_link::{self, Answer, H1_IN_FLIGHT, H2Download, Link, Slot, Upload};
 
-const BRIDGE: usize = 32 * 1024;
-const CHUNK: usize = 16 * 1024;
+const BRIDGE: usize = 64 * 1024;
+const CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -60,6 +65,258 @@ fn append_query(query: &mut String, key: &str, value: &str) {
     query.push_str(value);
 }
 
+/// Stack-formatted decimal u64 to avoid per-POST `String` allocations.
+struct SeqBuf {
+    buf: [u8; 20],
+    start: usize,
+}
+
+impl SeqBuf {
+    fn new(mut n: u64) -> Self {
+        let mut buf = [0u8; 20];
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        Self { buf, start: i }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[self.start..]).unwrap()
+    }
+}
+
+/// Precomputed invariant URL prefix and pre-parsed static headers for XHTTP
+/// requests, avoiding repeated formatting and header parsing on every POST.
+struct RequestTemplate {
+    base_url: String,
+    /// Prebuilt `"{base_url}?x_padding=" + "X".repeat(max_pad)` buffer and its
+    /// prefix length for default `!padding_obfs && !tokenish` Referer headers.
+    default_referer: Option<(Bytes, usize)>,
+    static_headers: Vec<(HeaderName, HeaderValue)>,
+    padding_header_name: Option<HeaderName>,
+    session_header_name: Option<HeaderName>,
+    seq_header_name: Option<HeaderName>,
+}
+
+impl RequestTemplate {
+    fn new(target: &Target<'_>) -> Result<Self> {
+        let config = target.config;
+        let base_url = format!("{}://{}{}", target.scheme, target.authority, config.path);
+        let default_referer = if !config.padding_obfs && !config.tokenish {
+            let prefix_len = base_url.len() + "?x_padding=".len();
+            let max_pad = config.padding.to.max(config.padding.from) as usize;
+            let mut buf = BytesMut::with_capacity(prefix_len + max_pad);
+            buf.extend_from_slice(base_url.as_bytes());
+            buf.extend_from_slice(b"?x_padding=");
+            buf.put_bytes(b'X', max_pad);
+            let frozen = buf.freeze();
+            // Validate once up front so any invalid base_url bytes still error.
+            HeaderValue::from_maybe_shared(frozen.clone())?;
+            Some((frozen, prefix_len))
+        } else {
+            None
+        };
+        let mut static_headers = Vec::with_capacity(config.headers.len() + 1);
+        // Xray only fills in the default User-Agent when `headers` has none.
+        if !config
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        {
+            static_headers.push((USER_AGENT, HeaderValue::from_str(target.agent)?));
+        }
+        for (name, value) in &config.headers {
+            static_headers.push((
+                HeaderName::from_bytes(name.as_bytes())?,
+                HeaderValue::from_str(value)?,
+            ));
+        }
+        let padding_header_name = if config.padding_obfs
+            && !matches!(config.padding_place, Place::Query | Place::Cookie)
+        {
+            Some(HeaderName::from_bytes(config.padding_header.as_bytes())?)
+        } else {
+            None
+        };
+        let session_header_name = if config.session_place == Place::Header {
+            Some(HeaderName::from_bytes(config.session_key.as_bytes())?)
+        } else {
+            None
+        };
+        let seq_header_name = if config.seq_place == Place::Header {
+            Some(HeaderName::from_bytes(config.seq_key.as_bytes())?)
+        } else {
+            None
+        };
+        Ok(Self {
+            base_url,
+            default_referer,
+            static_headers,
+            padding_header_name,
+            session_header_name,
+            seq_header_name,
+        })
+    }
+
+    fn build_request(
+        &self,
+        config: &Config,
+        method: &Method,
+        session: &str,
+        seq: Option<u64>,
+        extra: Vec<(String, String)>,
+    ) -> Result<Request<()>> {
+        let seq_buf = seq.map(SeqBuf::new);
+        let seq_str = seq_buf.as_ref().map(SeqBuf::as_str);
+
+        let mut url =
+            String::with_capacity(self.base_url.len() + session.len() + config.query.len() + 32);
+        url.push_str(&self.base_url);
+        let mut query = config.query.clone();
+
+        let mut pad_header: Option<(HeaderName, HeaderValue)> = None;
+        let mut cookies: Vec<HeaderValue> = Vec::new();
+        let pad_len = config.padding.random();
+        if !config.padding_obfs && !config.tokenish {
+            let value = if let Some((buf, prefix_len)) = &self.default_referer
+                && prefix_len + pad_len <= buf.len()
+            {
+                // SAFETY: `buf` is valid UTF-8 (`base_url` + "?x_padding=" + ASCII
+                // 'X' bytes) validated once in `RequestTemplate::new` via
+                // `HeaderValue::from_maybe_shared`. Every byte at index >=
+                // `prefix_len` is ASCII `b'X'`, so slicing at `prefix_len + pad_len`
+                // preserves both UTF-8 and HeaderValue validity.
+                unsafe {
+                    HeaderValue::from_maybe_shared_unchecked(buf.slice(..prefix_len + pad_len))
+                }
+            } else {
+                let mut referer =
+                    BytesMut::with_capacity(self.base_url.len() + "?x_padding=".len() + pad_len);
+                referer.extend_from_slice(self.base_url.as_bytes());
+                referer.extend_from_slice(b"?x_padding=");
+                referer.put_bytes(b'X', pad_len);
+                HeaderValue::from_maybe_shared(referer.freeze())?
+            };
+            pad_header = Some((REFERER, value));
+        } else {
+            let padding = config.padding_value(pad_len);
+            if !config.padding_obfs {
+                let mut referer = BytesMut::with_capacity(
+                    self.base_url.len() + "?x_padding=".len() + padding.len(),
+                );
+                referer.extend_from_slice(self.base_url.as_bytes());
+                referer.extend_from_slice(b"?x_padding=");
+                referer.extend_from_slice(padding.as_bytes());
+                pad_header = Some((REFERER, HeaderValue::from_maybe_shared(referer.freeze())?));
+            } else {
+                match config.padding_place {
+                    Place::Header => {
+                        let name = self
+                            .padding_header_name
+                            .clone()
+                            .expect("pre-parsed padding header");
+                        pad_header = Some((name, HeaderValue::from_str(&padding)?));
+                    }
+                    Place::Query => append_query(&mut query, &config.padding_key, &padding),
+                    Place::Cookie => {
+                        cookies.push(HeaderValue::from_str(&format!(
+                            "{}={padding}",
+                            config.padding_key
+                        ))?);
+                    }
+                    _ => {
+                        let name = self
+                            .padding_header_name
+                            .clone()
+                            .expect("pre-parsed padding header");
+                        let mut val = BytesMut::with_capacity(
+                            self.base_url.len() + 2 + config.padding_key.len() + padding.len(),
+                        );
+                        val.extend_from_slice(self.base_url.as_bytes());
+                        val.put_u8(b'?');
+                        val.extend_from_slice(config.padding_key.as_bytes());
+                        val.put_u8(b'=');
+                        val.extend_from_slice(padding.as_bytes());
+                        pad_header = Some((name, HeaderValue::from_maybe_shared(val.freeze())?));
+                    }
+                }
+            }
+        }
+
+        let mut meta_headers: [Option<(HeaderName, HeaderValue)>; 2] = [None, None];
+        let metadata = [
+            (
+                0usize,
+                config.session_place,
+                &config.session_key,
+                &self.session_header_name,
+                Some(session).filter(|id| !id.is_empty()),
+            ),
+            (
+                1usize,
+                config.seq_place,
+                &config.seq_key,
+                &self.seq_header_name,
+                seq_str,
+            ),
+        ];
+        for (idx, place, key, header_name, value) in metadata {
+            let Some(value) = value else { continue };
+            match place {
+                Place::Query => append_query(&mut query, key, value),
+                Place::Header => {
+                    let name = header_name.clone().expect("pre-parsed metadata header");
+                    meta_headers[idx] = Some((name, HeaderValue::from_str(value)?));
+                }
+                Place::Cookie => {
+                    let mut cookie = BytesMut::with_capacity(key.len() + 1 + value.len());
+                    cookie.extend_from_slice(key.as_bytes());
+                    cookie.put_u8(b'=');
+                    cookie.extend_from_slice(value.as_bytes());
+                    cookies.push(HeaderValue::from_maybe_shared(cookie.freeze())?);
+                }
+                _ => append_path(&mut url, value),
+            }
+        }
+
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&query);
+        }
+
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(url)
+            .body(())?;
+        let headers_map = request.headers_mut();
+        for (name, value) in &self.static_headers {
+            headers_map.append(name.clone(), value.clone());
+        }
+        for (name, value) in extra {
+            headers_map.append(
+                HeaderName::from_bytes(name.as_bytes())?,
+                HeaderValue::from_str(&value)?,
+            );
+        }
+        if let Some((name, value)) = pad_header {
+            headers_map.append(name, value);
+        }
+        for (name, value) in meta_headers.into_iter().flatten() {
+            headers_map.append(name, value);
+        }
+        for cookie in cookies {
+            headers_map.append(COOKIE, cookie);
+        }
+        Ok(request)
+    }
+}
+
 impl Target<'_> {
     /// A request with its padding, session and sequence placed as configured.
     fn request(
@@ -69,70 +326,7 @@ impl Target<'_> {
         seq: Option<u64>,
         extra: Vec<(String, String)>,
     ) -> Result<Request<()>> {
-        let config = self.config;
-        let mut path = config.path.clone();
-        let mut query = config.query.clone();
-        let mut headers = extra;
-        let mut cookies = Vec::new();
-        let base = format!("{}://{}{}", self.scheme, self.authority, config.path);
-
-        let padding = config.padding_value(config.padding.random());
-        if !config.padding_obfs {
-            headers.push(("referer".into(), format!("{base}?x_padding={padding}")));
-        } else {
-            match config.padding_place {
-                Place::Header => headers.push((config.padding_header.clone(), padding)),
-                Place::Query => append_query(&mut query, &config.padding_key, &padding),
-                Place::Cookie => cookies.push((config.padding_key.clone(), padding)),
-                _ => headers.push((
-                    config.padding_header.clone(),
-                    format!("{base}?{}={padding}", config.padding_key),
-                )),
-            }
-        }
-        let seq = seq.map(|seq| seq.to_string());
-        let metadata = [
-            (
-                config.session_place,
-                &config.session_key,
-                Some(session).filter(|id| !id.is_empty()),
-            ),
-            (config.seq_place, &config.seq_key, seq.as_deref()),
-        ];
-        for (place, key, value) in metadata {
-            let Some(value) = value else { continue };
-            match place {
-                Place::Query => append_query(&mut query, key, value),
-                Place::Header => headers.push((key.clone(), value.to_owned())),
-                Place::Cookie => cookies.push((key.clone(), value.to_owned())),
-                _ => append_path(&mut path, value),
-            }
-        }
-
-        let mut url = format!("{}://{}{path}", self.scheme, self.authority);
-        if !query.is_empty() {
-            url.push('?');
-            url.push_str(&query);
-        }
-        let mut request = Request::builder().method(method.clone()).uri(url);
-        // Xray only fills in the default User-Agent when `headers` has none.
-        if !config
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-        {
-            request = request.header("user-agent", self.agent);
-        }
-        for (name, value) in config.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())) {
-            request = request.header(name, value);
-        }
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        for (name, value) in cookies {
-            request = request.header("cookie", format!("{name}={value}"));
-        }
-        Ok(request.body(())?)
+        RequestTemplate::new(self)?.build_request(self.config, method, session, seq, extra)
     }
 
     fn session_id(&self) -> String {
@@ -218,6 +412,233 @@ async fn relay(answer: Answer, mut upload: Upload, bridge: DuplexStream) -> Resu
     }
 }
 
+/// Direct HTTP/2 `AsyncRead + AsyncWrite` wrapper for client XHTTP
+/// `stream-one` and `stream-up` tunnels (zero duplex / extra relay task).
+pub(crate) struct H2Stream {
+    download: H2Download,
+    upload: SendStream<Bytes>,
+    #[expect(dead_code, reason = "held while the upload stream lives")]
+    upload_slot: Arc<Slot>,
+    /// In `stream-up`, the upload POST's response is drained for keepalive
+    /// padding and checked for server refusals.
+    up_response: Option<H2Download>,
+    pending: Bytes,
+    outgoing: BytesMut,
+    closed: bool,
+    ended: Option<io::Result<()>>,
+    #[expect(dead_code, reason = "held while the tunnel lives")]
+    leases: (Option<Lease>, Option<Lease>),
+}
+
+impl H2Stream {
+    fn new(
+        download: H2Download,
+        upload: SendStream<Bytes>,
+        upload_slot: Arc<Slot>,
+        up_response: Option<H2Download>,
+        leases: (Option<Lease>, Option<Lease>),
+    ) -> Self {
+        Self {
+            download,
+            upload,
+            upload_slot,
+            up_response,
+            pending: Bytes::new(),
+            outgoing: BytesMut::new(),
+            closed: false,
+            ended: None,
+            leases,
+        }
+    }
+
+    fn poll_up_response(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        let Some(resp) = &mut self.up_response else {
+            return Ok(());
+        };
+        loop {
+            match resp.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    if let Err(err) = resp.consumed(chunk.len()) {
+                        self.up_response = None;
+                        return Err(err);
+                    }
+                }
+                Poll::Ready(Ok(None)) => {
+                    self.up_response = None;
+                    return Ok(());
+                }
+                Poll::Ready(Err(err)) => {
+                    self.up_response = None;
+                    return Err(err);
+                }
+                Poll::Pending => return Ok(()),
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            let _ = self.upload.send_data(Bytes::new(), true);
+        }
+    }
+}
+
+impl AsyncRead for H2Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Err(err) = self.poll_up_response(cx) {
+            return Poll::Ready(Err(err));
+        }
+        if self.pending.is_empty() {
+            if let Some(ended) = &mut self.ended {
+                return Poll::Ready(std::mem::replace(ended, Ok(())));
+            }
+            match ready!(self.download.poll_next_chunk(cx)) {
+                Ok(Some(chunk)) => self.pending = chunk,
+                Ok(None) => return Poll::Ready(Ok(())),
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+        let mut consumed = 0usize;
+        loop {
+            let length = self.pending.len().min(buffer.remaining());
+            buffer.put_slice(&self.pending[..length]);
+            self.pending.advance(length);
+            consumed += length;
+            if buffer.remaining() == 0 {
+                break;
+            }
+            match self.download.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(chunk))) => self.pending = chunk,
+                Poll::Ready(Ok(None)) => {
+                    self.ended = Some(Ok(()));
+                    break;
+                }
+                Poll::Ready(Err(err)) => {
+                    self.ended = Some(Err(err));
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+        if consumed != 0
+            && let Err(err) = self.download.consumed(consumed)
+            && self.ended.is_none()
+        {
+            self.ended = Some(Err(err));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for H2Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        if this.closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let requested = buffer.len().min(CHUNK);
+        this.upload.reserve_capacity(requested);
+        while this.upload.capacity() == 0 {
+            match this.upload.poll_capacity(cx) {
+                Poll::Ready(Some(Ok(_))) => {}
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
+                Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                Poll::Pending => {
+                    if this.outgoing.capacity() != 0 {
+                        this.outgoing = BytesMut::new();
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+        let length = this.upload.capacity().min(requested);
+        this.outgoing.extend_from_slice(&buffer[..length]);
+        this.upload
+            .send_data(this.outgoing.split().freeze(), false)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(length))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.finish();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for H2Stream {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Client XHTTP tunnel stream: direct zero-copy over HTTP/2 for `stream-one`
+/// and `stream-up`, or duplex-bridged for `packet-up` / HTTP/1.1 / HTTP/3.
+pub struct ClientStream(ClientStreamInner);
+
+enum ClientStreamInner {
+    Direct(Box<H2Stream>),
+    Bridged(DuplexStream),
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.0 {
+            ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
+            ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.0 {
+            ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
+            ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.0 {
+            ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_flush(cx),
+            ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.0 {
+            ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
+            ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
 /// Where `downloadSettings` sends the download.
 pub struct Down<'a> {
     pub link: Link,
@@ -233,7 +654,7 @@ pub async fn tunnel(
     target: &Target<'_>,
     mode: Mode,
     separate: Option<Down<'_>>,
-) -> Result<DuplexStream> {
+) -> Result<ClientStream> {
     ensure!(
         separate.is_none() || mode != Mode::StreamOne,
         "stream-one has no separate download"
@@ -244,28 +665,55 @@ pub async fn tunnel(
     };
     let down_target = down_target.as_ref().unwrap_or(target);
     let method: Method = target.config.uplink_method.parse()?;
-    let (local, remote) = tokio::io::duplex(BRIDGE);
     match mode {
         Mode::StreamOne => {
             let request = target.request(&method, "", None, target.grpc_header())?;
             if let Some(lease) = &lease {
                 lease.requested();
             }
+            if let Link::H2(connections) = &link {
+                let (download, upload, slot) =
+                    xhttp_link::h2_open_direct(connections, request, false).await?;
+                return Ok(ClientStream(ClientStreamInner::Direct(Box::new(
+                    H2Stream::new(download, upload, slot, None, (lease, None)),
+                ))));
+            }
+            let (local, remote) = tokio::io::duplex(BRIDGE);
             let (answer, upload) = link.open(request, true).await?;
             let upload = upload.context("no request body")?;
             tokio::spawn(async move {
                 let _lease = lease;
                 report(relay(answer, upload, remote).await);
             });
+            Ok(ClientStream(ClientStreamInner::Bridged(local)))
         }
         Mode::StreamUp => {
             let session = target.session_id();
             let down = down_target.request(&Method::GET, &session, None, Vec::new())?;
+            let up = target.request(&method, &session, None, target.grpc_header())?;
+            if let (Link::H2(up_conns), Link::H2(down_conns)) = (&link, &down_link) {
+                let (download, _down_send, _down_slot) =
+                    xhttp_link::h2_open_direct(down_conns, down, true).await?;
+                if let Some(lease) = &lease {
+                    lease.requested();
+                }
+                let (up_response, upload, upload_slot) =
+                    xhttp_link::h2_open_direct(up_conns, up, false).await?;
+                return Ok(ClientStream(ClientStreamInner::Direct(Box::new(
+                    H2Stream::new(
+                        download,
+                        upload,
+                        upload_slot,
+                        Some(up_response),
+                        (lease, down_lease),
+                    ),
+                ))));
+            }
+            let (local, remote) = tokio::io::duplex(BRIDGE);
             let (download, _) = down_link.open(down, false).await?;
             if let Some(lease) = &lease {
                 lease.requested();
             }
-            let up = target.request(&method, &session, None, target.grpc_header())?;
             let (refusal, upload) = link.open(up, true).await?;
             let upload = upload.context("no request body")?;
             tokio::spawn(async move {
@@ -280,16 +728,17 @@ pub async fn tunnel(
                     result = refused => result,
                 });
             });
+            Ok(ClientStream(ClientStreamInner::Bridged(local)))
         }
         Mode::PacketUp => {
             let session = target.session_id();
+            let template = RequestTemplate::new(target)?;
+            let (local, remote) = tokio::io::duplex(BRIDGE);
             let down = down_target.request(&Method::GET, &session, None, Vec::new())?;
             let (download, _) = down_link.open(down, false).await?;
             let packets = Packets {
                 config: Arc::new(target.config.clone()),
-                scheme: target.scheme.to_owned(),
-                authority: target.authority.to_owned(),
-                agent: target.agent.to_owned(),
+                template,
                 session,
                 method,
                 link,
@@ -298,9 +747,9 @@ pub async fn tunnel(
                 let _down_lease = down_lease;
                 report(packets.relay(download, remote, lease).await);
             });
+            Ok(ClientStream(ClientStreamInner::Bridged(local)))
         }
     }
-    Ok(local)
 }
 
 fn report(result: Result<()>) {
@@ -347,9 +796,7 @@ async fn gather(
 /// The state of a packet-up tunnel.
 struct Packets {
     config: Arc<Config>,
-    scheme: String,
-    authority: String,
-    agent: String,
+    template: RequestTemplate,
     session: String,
     method: Method,
     link: Link,
@@ -385,7 +832,7 @@ impl Packets {
             // One size for the whole tunnel, drawn from the range, as in Xray.
             let size = config.post_size.random().clamp(1, 1 << 20);
             let mut data = BytesMut::new();
-            let mut answers = JoinSet::new();
+            let mut answers = FuturesUnordered::new();
             let mut sent: Option<Instant> = None;
             for seq in 0.. {
                 // Xray waits only when scMinPostsIntervalMs.from > 0.
@@ -395,7 +842,20 @@ impl Packets {
                     Duration::from_millis(config.post_interval.random() as u64)
                 };
                 let due = sent.map_or_else(Instant::now, |sent| sent + interval);
-                if !gather(&mut input, &mut data, size, due).await? {
+                let gathered = {
+                    let gather_fut = gather(&mut input, &mut data, size, due);
+                    tokio::pin!(gather_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some(result) = answers.next(), if !answers.is_empty() => {
+                                result?;
+                            }
+                            result = &mut gather_fut => break result?,
+                        }
+                    }
+                };
+                if !gathered {
                     break;
                 }
                 sent = Some(Instant::now());
@@ -416,7 +876,8 @@ impl Packets {
                         None => {}
                     }
                 }
-                self.post(seq, data.split().freeze(), &mut answers).await?;
+                let answer = self.post(seq, data.split().freeze()).await?;
+                answers.push(drain(answer));
                 if let Some(current) = moved.as_ref().or(lease.as_ref()) {
                     current.requested();
                 }
@@ -426,16 +887,13 @@ impl Packets {
                     _ => IN_FLIGHT.min((IN_FLIGHT_BYTES / size).max(2)),
                 };
                 while answers.len() >= limit {
-                    if let Some(answer) = answers.join_next().await {
-                        answer??;
+                    if let Some(result) = answers.next().await {
+                        result?;
                     }
                 }
-                while let Some(answer) = answers.try_join_next() {
-                    answer??;
-                }
             }
-            while let Some(answer) = answers.join_next().await {
-                answer??;
+            while let Some(result) = answers.next().await {
+                result?;
             }
             Ok::<(), anyhow::Error>(())
         };
@@ -449,15 +907,9 @@ impl Packets {
         }
     }
 
-    async fn post(&self, seq: u64, data: Bytes, answers: &mut JoinSet<Result<()>>) -> Result<()> {
+    async fn post(&self, seq: u64, data: Bytes) -> Result<Answer> {
         use base64::Engine;
         let config = &self.config;
-        let target = Target {
-            config,
-            scheme: &self.scheme,
-            authority: &self.authority,
-            agent: &self.agent,
-        };
         let mut headers = Vec::new();
         let in_body = matches!(config.data_place, Place::Auto | Place::Body);
         if !in_body {
@@ -481,11 +933,11 @@ impl Packets {
                 }
             }
         }
-        let request = target.request(&self.method, &self.session, Some(seq), headers)?;
+        let request =
+            self.template
+                .build_request(config, &self.method, &self.session, Some(seq), headers)?;
         let body = if in_body { data } else { Bytes::new() };
-        let answer = self.link.post(request, body).await?;
-        answers.spawn(drain(answer));
-        Ok(())
+        self.link.post(request, body).await
     }
 }
 
@@ -555,6 +1007,35 @@ mod tests {
                 config.metadata(&parts.uri, &parts.headers),
                 ("abc".into(), "7".into())
             );
+        }
+    }
+
+    #[test]
+    fn default_referer_template_slices_exact_padding() {
+        let config = Config::parse(serde_json::json!({
+            "path": "/p",
+            "mode": "packet-up",
+            "xPaddingBytes": "100-200"
+        }))
+        .unwrap();
+        let target = Target {
+            config: &config,
+            scheme: "https",
+            authority: "a.test",
+            agent: "t",
+        };
+        let template = RequestTemplate::new(&target).unwrap();
+        for seq in 0..32u64 {
+            let req = template
+                .build_request(&config, &Method::POST, "sid", Some(seq), Vec::new())
+                .unwrap();
+            let referer = req.headers()[REFERER].to_str().unwrap();
+            let pad = referer
+                .strip_prefix("https://a.test/p/?x_padding=")
+                .unwrap();
+            assert!((100..=200).contains(&pad.len()), "{referer}");
+            assert!(pad.bytes().all(|b| b == b'X'));
+            assert!(config.padding_valid(req.uri(), req.headers()));
         }
     }
 }

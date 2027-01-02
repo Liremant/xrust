@@ -63,8 +63,9 @@ fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u
     state[b] = (state[b] ^ state[c]).rotate_right(7);
 }
 
-fn round(state: &mut [u32; 16], msg: &[u32; 16], round: usize) {
-    let s = MSG_SCHEDULE[round];
+#[inline(always)]
+fn round<const R: usize>(state: &mut [u32; 16], msg: &[u32; 16]) {
+    let s = MSG_SCHEDULE[R];
     g(state, 0, 4, 8, 12, msg[s[0]], msg[s[1]]);
     g(state, 1, 5, 9, 13, msg[s[2]], msg[s[3]]);
     g(state, 2, 6, 10, 14, msg[s[4]], msg[s[5]]);
@@ -75,12 +76,24 @@ fn round(state: &mut [u32; 16], msg: &[u32; 16], round: usize) {
     g(state, 3, 4, 9, 14, msg[s[14]], msg[s[15]]);
 }
 
-/// The reference `compress_in_place`: the first eight output words.
-fn compress(cv: [u32; 8], block: &[u8; 64], counter: u64, block_len: u8, flags: u8) -> [u32; 8] {
+#[inline(always)]
+fn block_to_words(block: &[u8; 64]) -> [u32; 16] {
     let mut words = [0u32; 16];
     for (w, b) in words.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
         *w = u32::from_le_bytes(*b);
     }
+    words
+}
+
+/// The reference `compress_in_place` over pre-decoded message words: returns
+/// the first eight output words.
+fn compress_words(
+    cv: [u32; 8],
+    words: &[u32; 16],
+    counter: u64,
+    block_len: u8,
+    flags: u8,
+) -> [u32; 8] {
     let mut state = [
         cv[0],
         cv[1],
@@ -99,9 +112,13 @@ fn compress(cv: [u32; 8], block: &[u8; 64], counter: u64, block_len: u8, flags: 
         u32::from(block_len),
         u32::from(flags),
     ];
-    for r in 0..7 {
-        round(&mut state, &words, r);
-    }
+    round::<0>(&mut state, words);
+    round::<1>(&mut state, words);
+    round::<2>(&mut state, words);
+    round::<3>(&mut state, words);
+    round::<4>(&mut state, words);
+    round::<5>(&mut state, words);
+    round::<6>(&mut state, words);
     let mut out = [0u32; 8];
     for i in 0..8 {
         out[i] = state[i] ^ state[i + 8];
@@ -109,10 +126,17 @@ fn compress(cv: [u32; 8], block: &[u8; 64], counter: u64, block_len: u8, flags: 
     out
 }
 
+/// The reference `compress_in_place`: the first eight output words.
+#[inline]
+fn compress(cv: [u32; 8], block: &[u8; 64], counter: u64, block_len: u8, flags: u8) -> [u32; 8] {
+    let words = block_to_words(block);
+    compress_words(cv, &words, counter, block_len, flags)
+}
+
 /// One tree node: its final compress parameters (the reference `Output`).
 struct Node {
     cv: [u32; 8],
-    block: [u8; 64],
+    words: [u32; 16],
     block_len: u8,
     counter: u64,
     flags: u8,
@@ -120,9 +144,9 @@ struct Node {
 
 impl Node {
     fn chaining_value(&self) -> [u32; 8] {
-        compress(
+        compress_words(
             self.cv,
-            &self.block,
+            &self.words,
             self.counter,
             self.block_len,
             self.flags,
@@ -130,9 +154,9 @@ impl Node {
     }
 
     fn root_bytes(&self) -> [u8; 32] {
-        let words = compress(
+        let words = compress_words(
             self.cv,
-            &self.block,
+            &self.words,
             self.counter,
             self.block_len,
             self.flags | ROOT,
@@ -145,25 +169,53 @@ impl Node {
     }
 }
 
+/// Chaining value of a full `CHUNK_LEN`-byte non-root chunk at `counter`,
+/// borrowing each 64-byte block directly without copying.
+fn chunk_chaining_value(
+    key: [u32; 8],
+    chunk: &[u8; CHUNK_LEN],
+    counter: u64,
+    mode: u8,
+) -> [u32; 8] {
+    let mut cv = key;
+    let (blocks, _) = chunk.as_chunks::<BLOCK_LEN>();
+    let last = blocks.len() - 1;
+    for (i, block) in blocks.iter().enumerate() {
+        let mut flags = mode;
+        if i == 0 {
+            flags |= CHUNK_START;
+        }
+        if i == last {
+            flags |= CHUNK_END;
+        }
+        cv = compress(cv, block, counter, BLOCK_LEN as u8, flags);
+    }
+    cv
+}
+
 /// The chunk node for `chunk` at `counter`: every block but the last is
-/// compressed into the CV; the last stays buffered (CHUNK_END). An empty
-/// chunk is a single zero-length block.
+/// compressed directly from `&[u8; 64]` into the CV; the last stays buffered
+/// (CHUNK_END). An empty chunk is a single zero-length block.
 fn chunk_node(key: [u32; 8], chunk: &[u8], counter: u64, mode: u8) -> Node {
     let mut cv = key;
     let blocks = chunk.len().div_ceil(BLOCK_LEN).max(1);
     let buffered = blocks - 1;
-    for i in 0..buffered {
-        let mut block = [0u8; BLOCK_LEN];
-        block.copy_from_slice(&chunk[i * BLOCK_LEN..(i + 1) * BLOCK_LEN]);
+    let (full_blocks, _) = chunk[..buffered * BLOCK_LEN].as_chunks::<BLOCK_LEN>();
+    for (i, block) in full_blocks.iter().enumerate() {
         let flags = mode | if i == 0 { CHUNK_START } else { 0 };
-        cv = compress(cv, &block, counter, BLOCK_LEN as u8, flags);
+        cv = compress(cv, block, counter, BLOCK_LEN as u8, flags);
     }
-    let mut block = [0u8; BLOCK_LEN];
     let tail = &chunk[buffered * BLOCK_LEN..];
-    block[..tail.len()].copy_from_slice(tail);
+    let words = if let Ok(full_tail) = <&[u8; BLOCK_LEN]>::try_from(tail) {
+        block_to_words(full_tail)
+    } else {
+        let mut block = [0u8; BLOCK_LEN];
+        block[..tail.len()].copy_from_slice(tail);
+        block_to_words(&block)
+    };
     Node {
         cv,
-        block,
+        words,
         block_len: tail.len() as u8,
         counter,
         flags: mode | CHUNK_END | if buffered == 0 { CHUNK_START } else { 0 },
@@ -171,18 +223,13 @@ fn chunk_node(key: [u32; 8], chunk: &[u8], counter: u64, mode: u8) -> Node {
 }
 
 fn parent_node(key: [u32; 8], left: [u32; 8], right: [u32; 8], mode: u8) -> Node {
-    let mut block = [0u8; 64];
-    for (b, word) in block
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(left.iter().chain(right.iter()))
-    {
-        *b = word.to_le_bytes();
-    }
+    let words = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7], right[0], right[1],
+        right[2], right[3], right[4], right[5], right[6], right[7],
+    ];
     Node {
         cv: key,
-        block,
+        words,
         block_len: 64,
         counter: 0,
         flags: mode | PARENT,
@@ -193,25 +240,31 @@ fn parent_node(key: [u32; 8], left: [u32; 8], right: [u32; 8], mode: u8) -> Node
 /// every node.
 fn hash(key: [u32; 8], input: &[u8], mode: u8) -> [u8; 32] {
     // Completed subtrees, as chaining values; the newest chunk node is kept
-    // apart because it may turn out to be the root.
-    let mut stack: Vec<[u32; 8]> = Vec::new();
+    // apart because it may turn out to be the root. BLAKE3 supports up to
+    // 2^54 chunks (2^64 bytes), so at most 54 subtree CVs are ever live.
+    let mut stack = [[0u32; 8]; 54];
+    let mut stack_len = 0usize;
     let chunk_count = input.len().div_ceil(CHUNK_LEN).max(1);
-    for i in 0..chunk_count - 1 {
-        let chunk = &input[i * CHUNK_LEN..(i + 1) * CHUNK_LEN];
-        let mut cv = chunk_node(key, chunk, i as u64, mode).chaining_value();
+    let (full_chunks, _) = input[..(chunk_count - 1) * CHUNK_LEN].as_chunks::<CHUNK_LEN>();
+    for (i, chunk) in full_chunks.iter().enumerate() {
+        let mut cv = chunk_chaining_value(key, chunk, i as u64, mode);
         // Lazy merge: after chunk n (1-based), fold while n is even, which
         // gives the reference tree shape.
         let mut total = i as u64 + 1;
         while total.is_multiple_of(2) {
-            let left = stack.pop().expect("a subtree to merge");
+            stack_len -= 1;
+            let left = stack[stack_len];
             cv = parent_node(key, left, cv, mode).chaining_value();
             total >>= 1;
         }
-        stack.push(cv);
+        stack[stack_len] = cv;
+        stack_len += 1;
     }
     let last = chunk_count - 1;
     let mut node = chunk_node(key, &input[last * CHUNK_LEN..], last as u64, mode);
-    while let Some(left) = stack.pop() {
+    while stack_len > 0 {
+        stack_len -= 1;
+        let left = stack[stack_len];
         node = parent_node(key, left, node.chaining_value(), mode);
     }
     node.root_bytes()
@@ -234,16 +287,44 @@ mod tests {
     fn matches_blake3_crate_on_utf8_contexts() {
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         for len in [
-            0usize, 1, 63, 64, 65, 127, 1023, 1024, 1025, 1087, 2047, 2048, 2049, 3000, 4096,
-            7168,  // 7 chunks: popcount 3
-            8192,  // 8 chunks: a perfect tree
-            15360, // 15 chunks: popcount 4
-            16645, // VLESS rekey context: 5-byte header + a max-size record
+            0usize,
+            1,
+            63,
+            64,
+            65,
+            127,
+            1023,
+            1024,
+            1025,
+            1087,
+            2047,
+            2048,
+            2049,
+            3000,
+            4096,
+            7168,           // 7 chunks: popcount 3
+            8192,           // 8 chunks: a perfect tree
+            15360,          // 15 chunks: popcount 4
+            16645,          // VLESS rekey context: 5-byte header + a max-size record
+            65 * 1024 + 13, // 66 chunks: deeper Merkle stack + partial tail
+            131_072,        // 128 chunks: exact depth-7 perfect binary tree
         ] {
             let ctx: String = (0..len)
                 .map(|_| ((xorshift(&mut rng) % 95) as u8 + 32) as char)
                 .collect();
-            for material_len in [0usize, 6, 64, 96, 1025, 3000] {
+            for material_len in [
+                0usize,
+                1,
+                6,
+                63,
+                64,
+                65,
+                96,
+                1024,
+                1025,
+                3000,
+                65 * 1024 + 7,
+            ] {
                 let material: Vec<u8> = (0..material_len)
                     .map(|_| xorshift(&mut rng) as u8)
                     .collect();

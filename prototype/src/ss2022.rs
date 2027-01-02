@@ -6,22 +6,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use aws_lc_rs::cipher::{
-    AES_128, AES_256, DecryptingKey, DecryptionContext, EncryptingKey, UnboundCipherKey,
-};
-use aws_lc_rs::{aead, rand};
+use aws_lc_rs::aead;
 use base64::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::egress::{put_socks_target, read_socks_target};
 use crate::routing::Target;
-use crate::shadowsocks::{append_sealed, open};
+use crate::shadowsocks::{append_sealed, nonce as aead_nonce, open};
 
 pub const ACCOUNT_TYPE: &str = "xray.proxy.shadowsocks_2022.Account";
 pub const TAG: usize = 16;
 const BLOCK: usize = 16;
 const CHACHA_UDP_NONCE: usize = 24;
-const MAX_CHUNK: usize = 0xffff;
 const MAX_PADDING: usize = 900;
 /// type, timestamp, length.
 pub const FIXED_REQUEST: usize = 1 + 8 + 2;
@@ -69,55 +65,133 @@ impl Method {
         Ok(key)
     }
 
-    fn derive(self, context: &str, key: &[u8], salt: &[u8]) -> Vec<u8> {
-        let mut material = key.to_vec();
-        material.extend_from_slice(salt);
-        blake3::derive_key(context, &material)[..self.key_length()].to_vec()
+    fn derive(self, context: &str, key: &[u8], salt: &[u8]) -> ([u8; 32], usize) {
+        let total = key.len() + salt.len();
+        let derived = if total <= 64 {
+            let mut material = [0u8; 64];
+            material[..key.len()].copy_from_slice(key);
+            material[key.len()..total].copy_from_slice(salt);
+            blake3::derive_key(context, &material[..total])
+        } else {
+            let mut hasher = blake3::Hasher::new_derive_key(context);
+            hasher.update(key);
+            hasher.update(salt);
+            *hasher.finalize().as_bytes()
+        };
+        let len = self.key_length();
+        let mut out = [0u8; 32];
+        out[..len].copy_from_slice(&derived[..len]);
+        (out, len)
     }
 
     /// The AEAD of a stream or UDP session keyed from `key` and `salt`.
     pub fn session(self, key: &[u8], salt: &[u8]) -> aead::LessSafeKey {
-        let subkey = self.derive("shadowsocks 2022 session subkey", key, salt);
+        let (subkey, len) = self.derive("shadowsocks 2022 session subkey", key, salt);
         let algorithm = match self {
             Self::Aes128 => &aead::AES_128_GCM,
             Self::Aes256 => &aead::AES_256_GCM,
             Self::ChaCha20Poly1305 => &aead::CHACHA20_POLY1305,
         };
         aead::LessSafeKey::new(
-            aead::UnboundKey::new(algorithm, &subkey).expect("subkey of the algorithm's length"),
+            aead::UnboundKey::new(algorithm, &subkey[..len])
+                .expect("subkey of the algorithm's length"),
         )
     }
 
-    fn cipher_key(self, key: &[u8]) -> Result<UnboundCipherKey> {
-        let algorithm = match self {
-            Self::Aes128 => &AES_128,
-            Self::Aes256 => &AES_256,
+    fn aes_bits(self, key: &[u8]) -> Result<std::os::raw::c_uint> {
+        match self {
+            Self::Aes128 => {
+                ensure!(key.len() == 16, "invalid AES key");
+                Ok(128)
+            }
+            Self::Aes256 => {
+                ensure!(key.len() == 32, "invalid AES key");
+                Ok(256)
+            }
             Self::ChaCha20Poly1305 => {
                 bail!("2022-blake3-chacha20-poly1305 does not use AES block headers")
             }
-        };
-        UnboundCipherKey::new(algorithm, key).map_err(|_| anyhow::anyhow!("invalid AES key"))
+        }
     }
 
     fn encrypt_block(self, key: &[u8], block: &mut [u8; BLOCK]) -> Result<()> {
-        EncryptingKey::ecb(self.cipher_key(key)?)
-            .and_then(|key| key.encrypt(block))
-            .map_err(|_| anyhow::anyhow!("AES encryption failed"))?;
+        let bits = self.aes_bits(key)?;
+        let mut schedule = std::mem::MaybeUninit::<aws_lc_sys::AES_KEY>::zeroed();
+        // SAFETY: `key.len()` matches `bits` (16 for 128, 32 for 256) and `schedule` is valid writable memory.
+        let rc =
+            unsafe { aws_lc_sys::AES_set_encrypt_key(key.as_ptr(), bits, schedule.as_mut_ptr()) };
+        ensure!(rc == 0, "AES encryption failed");
+        let input = *block;
+        // SAFETY: `schedule` was initialized by `AES_set_encrypt_key`; `input` and `block` are 16-byte arrays.
+        unsafe { aws_lc_sys::AES_encrypt(input.as_ptr(), block.as_mut_ptr(), schedule.as_ptr()) };
         Ok(())
     }
 
     fn decrypt_block(self, key: &[u8], block: &mut [u8; BLOCK]) -> Result<()> {
-        DecryptingKey::ecb(self.cipher_key(key)?)
-            .and_then(|key| key.decrypt(block, DecryptionContext::None).map(drop))
-            .map_err(|_| anyhow::anyhow!("AES decryption failed"))
+        let bits = self.aes_bits(key)?;
+        let mut schedule = std::mem::MaybeUninit::<aws_lc_sys::AES_KEY>::zeroed();
+        // SAFETY: `key.len()` matches `bits` (16 for 128, 32 for 256) and `schedule` is valid writable memory.
+        let rc =
+            unsafe { aws_lc_sys::AES_set_decrypt_key(key.as_ptr(), bits, schedule.as_mut_ptr()) };
+        ensure!(rc == 0, "AES decryption failed");
+        let input = *block;
+        // SAFETY: `schedule` was initialized by `AES_set_decrypt_key`; `input` and `block` are 16-byte arrays.
+        unsafe { aws_lc_sys::AES_decrypt(input.as_ptr(), block.as_mut_ptr(), schedule.as_ptr()) };
+        Ok(())
     }
 
     /// The user a request's identity header names, for a server keyed `server`.
     pub fn identify(self, server: &[u8], salt: &[u8], header: [u8; BLOCK]) -> Result<[u8; BLOCK]> {
-        let subkey = self.derive("shadowsocks 2022 identity subkey", server, salt);
+        let (subkey, len) = self.derive("shadowsocks 2022 identity subkey", server, salt);
         let mut hash = header;
-        self.decrypt_block(&subkey, &mut hash)?;
+        self.decrypt_block(&subkey[..len], &mut hash)?;
         Ok(hash)
+    }
+}
+
+/// Pre-expanded AES-128 / AES-256 ECB encrypt and decrypt key schedules.
+#[derive(Clone)]
+pub struct AesEcbKey {
+    enc: aws_lc_sys::AES_KEY,
+    dec: aws_lc_sys::AES_KEY,
+}
+
+// SAFETY: `aws_lc_sys::AES_KEY` is plain POD key schedule bytes with no interior
+// mutability or thread affinity.
+unsafe impl Send for AesEcbKey {}
+unsafe impl Sync for AesEcbKey {}
+
+impl AesEcbKey {
+    pub fn new(method: Method, key: &[u8]) -> Result<Self> {
+        let bits = method.aes_bits(key)?;
+        let mut enc = std::mem::MaybeUninit::<aws_lc_sys::AES_KEY>::zeroed();
+        let mut dec = std::mem::MaybeUninit::<aws_lc_sys::AES_KEY>::zeroed();
+        // SAFETY: `key.len()` matches `bits` (16 for 128, 32 for 256) and `enc`/`dec` are valid writable memory.
+        let rc_enc =
+            unsafe { aws_lc_sys::AES_set_encrypt_key(key.as_ptr(), bits, enc.as_mut_ptr()) };
+        ensure!(rc_enc == 0, "AES encryption key setup failed");
+        let rc_dec =
+            unsafe { aws_lc_sys::AES_set_decrypt_key(key.as_ptr(), bits, dec.as_mut_ptr()) };
+        ensure!(rc_dec == 0, "AES decryption key setup failed");
+        // SAFETY: both `AES_set_*_key` returned 0, fully initializing both schedules.
+        Ok(Self {
+            enc: unsafe { enc.assume_init() },
+            dec: unsafe { dec.assume_init() },
+        })
+    }
+
+    #[inline]
+    pub fn encrypt_block(&self, block: &mut [u8; BLOCK]) {
+        let input = *block;
+        // SAFETY: `input` and `block` are 16-byte arrays and `self.enc` is initialized.
+        unsafe { aws_lc_sys::AES_encrypt(input.as_ptr(), block.as_mut_ptr(), &self.enc) }
+    }
+
+    #[inline]
+    pub fn decrypt_block(&self, block: &mut [u8; BLOCK]) {
+        let input = *block;
+        // SAFETY: `input` and `block` are 16-byte arrays and `self.dec` is initialized.
+        unsafe { aws_lc_sys::AES_decrypt(input.as_ptr(), block.as_mut_ptr(), &self.dec) }
     }
 }
 
@@ -150,16 +224,83 @@ fn fresh(timestamp: &[u8]) -> Result<()> {
 
 fn padding_length(limit: usize) -> usize {
     let mut bytes = [0; 2];
-    let _ = rand::fill(&mut bytes);
+    let _ = random(&mut bytes);
     usize::from(u16::from_le_bytes(bytes)) % limit + 1
 }
 
-/// What follows a request's fixed header: where to, and the first payload.
-pub async fn request_body(
-    reader: &mut (impl AsyncRead + Unpin),
-    key: &aead::LessSafeKey,
-    fixed: &mut [u8],
-) -> Result<(Target, Vec<u8>)> {
+/// Parses a SOCKS5 address from an in-memory slice, returning `(Target, remaining_slice)`.
+fn parse_socks_target(rest: &[u8]) -> Result<(Target, &[u8])> {
+    let (&atyp, tail) = rest.split_first().context("short SOCKS address")?;
+    match atyp {
+        1 => {
+            ensure!(tail.len() >= 6, "short SOCKS IPv4 address");
+            let ip = std::net::IpAddr::from([tail[0], tail[1], tail[2], tail[3]]);
+            let port = u16::from_be_bytes([tail[4], tail[5]]);
+            Ok((
+                Target {
+                    host: crate::routing::Host::Ip(ip),
+                    port,
+                },
+                &tail[6..],
+            ))
+        }
+        4 => {
+            ensure!(tail.len() >= 18, "short SOCKS IPv6 address");
+            let ip: [u8; 16] = tail[..16].try_into().unwrap();
+            let port = u16::from_be_bytes([tail[16], tail[17]]);
+            Ok((
+                Target {
+                    host: crate::routing::Host::Ip(std::net::IpAddr::from(ip)),
+                    port,
+                },
+                &tail[18..],
+            ))
+        }
+        3 => {
+            let (&len, tail) = tail.split_first().context("short SOCKS domain length")?;
+            let len = usize::from(len);
+            ensure!(tail.len() >= len + 2, "short SOCKS domain address");
+            let name = std::str::from_utf8(&tail[..len])?;
+            crate::routing::validate_domain(name)?;
+            let port = u16::from_be_bytes([tail[len], tail[len + 1]]);
+            Ok((
+                Target {
+                    host: crate::routing::Host::Name(name.to_ascii_lowercase()),
+                    port,
+                },
+                &tail[len + 2..],
+            ))
+        }
+        _ => bail!("invalid SOCKS address"),
+    }
+}
+
+/// Validates and skips a SOCKS5 address prefix in place without allocating a domain `String`.
+pub(crate) fn skip_socks_target(rest: &[u8]) -> Result<&[u8]> {
+    let (&atyp, tail) = rest.split_first().context("short SOCKS address")?;
+    match atyp {
+        1 => {
+            ensure!(tail.len() >= 6, "short SOCKS IPv4 address");
+            Ok(&tail[6..])
+        }
+        4 => {
+            ensure!(tail.len() >= 18, "short SOCKS IPv6 address");
+            Ok(&tail[18..])
+        }
+        3 => {
+            let (&len, tail) = tail.split_first().context("short SOCKS domain length")?;
+            let len = usize::from(len);
+            ensure!(tail.len() >= len + 2, "short SOCKS domain address");
+            let name = std::str::from_utf8(&tail[..len])?;
+            crate::routing::validate_domain(name)?;
+            Ok(&tail[len + 2..])
+        }
+        _ => bail!("invalid SOCKS address"),
+    }
+}
+
+/// Opens and validates a request's fixed header (nonce 0), returning the variable body length.
+pub(crate) fn parse_request_fixed(key: &aead::LessSafeKey, fixed: &mut [u8]) -> Result<usize> {
     ensure!(
         open(key, 0, fixed)? == FIXED_REQUEST && fixed[0] == CLIENT,
         "not a Shadowsocks 2022 request"
@@ -167,11 +308,16 @@ pub async fn request_body(
     fresh(&fixed[1..9])?;
     let length = usize::from(u16::from_be_bytes([fixed[9], fixed[10]]));
     ensure!(length != 0, "empty Shadowsocks 2022 request");
-    let mut body = vec![0; length + TAG];
-    reader.read_exact(&mut body).await?;
-    let size = open(key, 1, &mut body)?;
-    let mut rest = &body[..size];
-    let target = read_socks_target(&mut rest).await?;
+    Ok(length)
+}
+
+/// Opens and parses a request's variable header (nonce 1) in place.
+pub(crate) fn parse_request_body(
+    key: &aead::LessSafeKey,
+    body: &mut [u8],
+) -> Result<(Target, Vec<u8>)> {
+    let size = open(key, 1, body)?;
+    let (target, rest) = parse_socks_target(&body[..size])?;
     ensure!(rest.len() >= 2, "short Shadowsocks 2022 request");
     let padding = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
     ensure!(rest.len() >= 2 + padding, "short Shadowsocks 2022 padding");
@@ -183,57 +329,28 @@ pub async fn request_body(
     Ok((target, payload.to_vec()))
 }
 
-/// Length-prefixed chunks from `sequence` on, until the stream ends cleanly.
-pub async fn decrypt_chunks(
-    mut reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
-    key: aead::LessSafeKey,
-    mut sequence: u64,
-) -> Result<()> {
-    let mut data = vec![0u8; MAX_CHUNK + TAG];
-    loop {
-        let mut length = [0; 2 + TAG];
-        let n = reader.read(&mut length).await?;
-        if n == 0 {
-            break;
-        }
-        if n < length.len() {
-            reader.read_exact(&mut length[n..]).await?;
-        }
-        open(&key, sequence, &mut length)?;
-        let size = usize::from(u16::from_be_bytes([length[0], length[1]]));
-        ensure!(size <= MAX_CHUNK, "oversize Shadowsocks 2022 chunk");
-        let frame = &mut data[..size + TAG];
-        reader.read_exact(frame).await?;
-        let size = open(&key, sequence + 1, frame)?;
-        writer.write_all(&frame[..size]).await?;
-        sequence += 2;
-    }
-    writer.shutdown().await?;
-    Ok(())
+/// What follows a request's fixed header: where to, and the first payload.
+pub async fn request_body(
+    reader: &mut (impl AsyncRead + Unpin),
+    key: &aead::LessSafeKey,
+    fixed: &mut [u8],
+) -> Result<(Target, Vec<u8>)> {
+    let length = parse_request_fixed(key, fixed)?;
+    let mut body = vec![0; length + TAG];
+    reader.read_exact(&mut body).await?;
+    parse_request_body(key, &mut body)
 }
 
-async fn encrypt_chunks(
-    mut reader: impl AsyncRead + Unpin,
+/// Length-prefixed chunks from `sequence` on, until the stream ends cleanly.
+pub async fn decrypt_chunks(
+    reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     key: aead::LessSafeKey,
-    mut sequence: u64,
-    mut wire: Vec<u8>,
+    sequence: u64,
 ) -> Result<()> {
-    let mut payload = vec![0; MAX_CHUNK];
-    loop {
-        if !wire.is_empty() {
-            writer.write_all(&wire).await?;
-            wire.clear();
-        }
-        let size = reader.read(&mut payload).await?;
-        if size == 0 {
-            break;
-        }
-        append_sealed(&key, sequence, &(size as u16).to_be_bytes(), &mut wire)?;
-        append_sealed(&key, sequence + 1, &payload[..size], &mut wire)?;
-        sequence += 2;
-    }
+    let mut reader = crate::shadowsocks::SsChunkReader::modern_at(reader, key, sequence);
+    crate::half_close::copy_with_capacity(&mut reader, &mut writer, crate::shadowsocks::BATCH)
+        .await?;
     writer.shutdown().await?;
     Ok(())
 }
@@ -265,8 +382,14 @@ pub fn encode_response_header(
 pub struct Keys {
     pub method: Method,
     chain: Vec<Vec<u8>>,
-    /// Cached derived AEAD keys per UDP session ID (AES methods only).
+    /// Pre-expanded AES-ECB schedules for each key in `chain` (empty for ChaCha20).
+    chain_ecb: Arc<[AesEcbKey]>,
+    /// Precomputed `key_hash` for each key in `chain`.
+    chain_hashes: Arc<[[u8; BLOCK]]>,
+    /// Cached derived AEAD keys per client UDP session ID (AES methods only).
     udp_session_cache: Arc<Mutex<Vec<(u64, Arc<aead::LessSafeKey>)>>>,
+    /// Cached derived AEAD keys per server UDP session ID on RX (AES methods only).
+    rx_session_cache: Arc<Mutex<Vec<(u64, Arc<aead::LessSafeKey>)>>>,
 }
 
 impl Keys {
@@ -280,32 +403,154 @@ impl Keys {
             !method.is_chacha() || chain.len() == 1,
             "2022-blake3-chacha20-poly1305 does not support multiple keys"
         );
+        let chain_ecb: Arc<[AesEcbKey]> = if method.is_chacha() {
+            Arc::from(Vec::new())
+        } else {
+            chain
+                .iter()
+                .map(|key| AesEcbKey::new(method, key))
+                .collect::<Result<Vec<_>>>()?
+                .into()
+        };
+        let chain_hashes: Arc<[[u8; BLOCK]]> = chain
+            .iter()
+            .map(|key| key_hash(key))
+            .collect::<Vec<_>>()
+            .into();
         Ok(Self {
             method,
             chain,
+            chain_ecb,
+            chain_hashes,
             udp_session_cache: Arc::new(Mutex::new(Vec::new())),
+            rx_session_cache: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
+    const MAX_CACHED_SESSIONS: usize = 64;
+
     fn udp_session_key(&self, session: u64, salt: &[u8]) -> Arc<aead::LessSafeKey> {
-        const MAX_CACHED_SESSIONS: usize = 16;
+        {
+            let mut cache = self
+                .udp_session_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = cache.iter().rposition(|(id, _)| *id == session) {
+                if pos + 1 < cache.len() {
+                    cache[pos..].rotate_left(1);
+                }
+                return Arc::clone(&cache.last().unwrap().1);
+            }
+        }
+        // Derive outside the mutex so cache misses do not stall other flows.
+        let derived = Arc::new(self.method.session(self.user(), salt));
         let mut cache = self
             .udp_session_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some((_, key)) = cache.iter().find(|(id, _)| *id == session) {
-            return Arc::clone(key);
+        if let Some(pos) = cache.iter().rposition(|(id, _)| *id == session) {
+            if pos + 1 < cache.len() {
+                cache[pos..].rotate_left(1);
+            }
+            return Arc::clone(&cache.last().unwrap().1);
         }
-        let key = Arc::new(self.method.session(self.user(), salt));
-        if cache.len() >= MAX_CACHED_SESSIONS {
+        if cache.len() >= Self::MAX_CACHED_SESSIONS {
             cache.remove(0);
         }
-        cache.push((session, Arc::clone(&key)));
-        key
+        cache.push((session, Arc::clone(&derived)));
+        derived
+    }
+
+    fn cached_rx_session_key(&self, server_session: u64) -> Option<Arc<aead::LessSafeKey>> {
+        let mut cache = self
+            .rx_session_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let pos = cache.iter().rposition(|(id, _)| *id == server_session)?;
+        if pos + 1 < cache.len() {
+            cache[pos..].rotate_left(1);
+        }
+        Some(Arc::clone(&cache.last().unwrap().1))
+    }
+
+    fn cache_rx_session_key(&self, server_session: u64, key: aead::LessSafeKey) {
+        let mut cache = self
+            .rx_session_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = cache.iter().rposition(|(id, _)| *id == server_session) {
+            if pos + 1 < cache.len() {
+                cache[pos..].rotate_left(1);
+            }
+            return;
+        }
+        if cache.len() >= Self::MAX_CACHED_SESSIONS {
+            cache.remove(0);
+        }
+        cache.push((server_session, Arc::new(key)));
     }
 
     fn user(&self) -> &[u8] {
         self.chain.last().expect("split yields at least one part")
+    }
+
+    /// Writes the salt, identity headers and header chunks that open a connection
+    /// directly into `wire`, carrying `payload`; the stream continues at nonce 2.
+    pub(crate) fn request_into(
+        &self,
+        target: &Target,
+        payload: &[u8],
+        wire: &mut Vec<u8>,
+    ) -> Result<(Vec<u8>, aead::LessSafeKey)> {
+        let method = self.method;
+        let salt_len = method.key_length();
+        let mut salt = [0u8; 32];
+        random(&mut salt[..salt_len])?;
+        let mut target_buf = Vec::with_capacity(32);
+        put_socks_target(&mut target_buf, target)?;
+        let padding = if payload.len() < MAX_PADDING {
+            padding_length(MAX_PADDING)
+        } else {
+            0
+        };
+        let body_len = target_buf.len() + 2 + padding + payload.len();
+        let body_len_u16 = u16::try_from(body_len)?;
+        wire.clear();
+        wire.reserve(
+            salt_len
+                + self.chain.len().saturating_sub(1) * BLOCK
+                + FIXED_REQUEST
+                + TAG
+                + body_len
+                + TAG,
+        );
+        wire.extend_from_slice(&salt[..salt_len]);
+        for (i, pair) in self.chain.windows(2).enumerate() {
+            let (subkey, len) = method.derive(
+                "shadowsocks 2022 identity subkey",
+                &pair[0],
+                &salt[..salt_len],
+            );
+            let mut header = self.chain_hashes[i + 1];
+            method.encrypt_block(&subkey[..len], &mut header)?;
+            wire.extend_from_slice(&header);
+        }
+        let key = method.session(self.user(), &salt[..salt_len]);
+        let mut fixed = [0u8; FIXED_REQUEST];
+        fixed[0] = CLIENT;
+        fixed[1..9].copy_from_slice(&now().to_be_bytes());
+        fixed[9..11].copy_from_slice(&body_len_u16.to_be_bytes());
+        append_sealed(&key, 0, &fixed, wire)?;
+        let body_start = wire.len();
+        wire.extend_from_slice(&target_buf);
+        wire.extend_from_slice(&(padding as u16).to_be_bytes());
+        wire.resize(wire.len() + padding, 0);
+        wire.extend_from_slice(payload);
+        let tag = key
+            .seal_in_place_separate_tag(aead_nonce(1), aead::Aad::empty(), &mut wire[body_start..])
+            .map_err(|_| anyhow::anyhow!("Shadowsocks AEAD encryption failed"))?;
+        wire.extend_from_slice(tag.as_ref());
+        Ok((salt[..salt_len].to_vec(), key))
     }
 
     /// The salt, identity headers and header chunks that open a connection,
@@ -315,81 +560,88 @@ impl Keys {
         target: &Target,
         payload: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>, aead::LessSafeKey)> {
-        let method = self.method;
-        let mut salt = vec![0; method.key_length()];
-        random(&mut salt)?;
-        let mut wire = salt.clone();
-        for pair in self.chain.windows(2) {
-            let subkey = method.derive("shadowsocks 2022 identity subkey", &pair[0], &salt);
-            let mut header = key_hash(&pair[1]);
-            method.encrypt_block(&subkey, &mut header)?;
-            wire.extend_from_slice(&header);
-        }
-        let mut body = Vec::new();
-        put_socks_target(&mut body, target)?;
-        let padding = if payload.len() < MAX_PADDING {
-            padding_length(MAX_PADDING)
-        } else {
-            0
-        };
-        body.extend_from_slice(&(padding as u16).to_be_bytes());
-        body.resize(body.len() + padding, 0);
-        body.extend_from_slice(payload);
-        let key = method.session(self.user(), &salt);
-        let mut fixed = vec![CLIENT];
-        fixed.extend_from_slice(&now().to_be_bytes());
-        fixed.extend_from_slice(&u16::try_from(body.len())?.to_be_bytes());
-        append_sealed(&key, 0, &fixed, &mut wire)?;
-        append_sealed(&key, 1, &body, &mut wire)?;
+        let mut wire = Vec::new();
+        let (salt, key) = self.request_into(target, payload, &mut wire)?;
         Ok((salt, wire, key))
+    }
+
+    /// Validates a server response's salt + fixed header (nonce 0) in place,
+    /// returning `(session_key, first_chunk_len)`.
+    pub(crate) fn open_response_header(
+        &self,
+        request_salt: &[u8],
+        header: &mut [u8],
+    ) -> Result<(aead::LessSafeKey, usize)> {
+        let length = self.method.key_length();
+        ensure!(
+            header.len() == length + 1 + 8 + length + 2 + TAG,
+            "short Shadowsocks 2022 response header"
+        );
+        let (resp_salt, fixed) = header.split_at_mut(length);
+        let key = self.method.session(self.user(), resp_salt);
+        let size = open(&key, 0, fixed)?;
+        ensure!(
+            size == 1 + 8 + length + 2 && fixed[0] == SERVER,
+            "not a Shadowsocks 2022 response"
+        );
+        fresh(&fixed[1..9])?;
+        ensure!(
+            fixed[9..9 + length] == request_salt[..],
+            "Shadowsocks 2022 response to another request"
+        );
+        let first = usize::from(u16::from_be_bytes([fixed[9 + length], fixed[10 + length]]));
+        Ok((key, first))
     }
 
     /// Runs a connection's two directions after `request` has been prepared.
     pub async fn relay(
         &self,
-        mut server: impl AsyncRead + Unpin,
+        server: impl AsyncRead + Unpin,
         send: impl AsyncWrite + Unpin,
-        from_app: impl AsyncRead + Unpin,
+        mut from_app: impl AsyncRead + Unpin,
         mut to_app: impl AsyncWrite + Unpin,
         request: (Vec<u8>, Vec<u8>, aead::LessSafeKey),
     ) -> Result<()> {
         let (salt, wire, key) = request;
-        let uplink = encrypt_chunks(from_app, send, key, 2, wire);
+        let uplink = async {
+            let mut writer =
+                crate::shadowsocks::SsChunkWriter::modern_client_started(send, key, 2, wire);
+            writer.flush().await?;
+            crate::half_close::copy_with_capacity(
+                &mut from_app,
+                &mut writer,
+                crate::shadowsocks::BATCH,
+            )
+            .await?;
+            writer.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
         let downlink = async {
-            let length = self.method.key_length();
-            let mut header = vec![0; length + 1 + 8 + length + 2 + TAG];
-            server.read_exact(&mut header).await?;
-            let key = self.method.session(self.user(), &header[..length]);
-            let fixed = &mut header[length..];
-            let size = open(&key, 0, fixed)?;
-            ensure!(
-                size == 1 + 8 + length + 2 && fixed[0] == SERVER,
-                "not a Shadowsocks 2022 response"
-            );
-            fresh(&fixed[1..9])?;
-            ensure!(
-                fixed[9..9 + length] == salt[..],
-                "Shadowsocks 2022 response to another request"
-            );
-            let first = usize::from(u16::from_be_bytes([fixed[9 + length], fixed[10 + length]]));
-            let mut data = vec![0; first + TAG];
-            server.read_exact(&mut data).await?;
-            let size = open(&key, 1, &mut data)?;
-            to_app.write_all(&data[..size]).await?;
-            decrypt_chunks(&mut server, &mut to_app, key, 2).await
+            let mut reader =
+                crate::shadowsocks::SsChunkReader::modern_client(server, self.clone(), salt);
+            crate::half_close::copy_with_capacity(
+                &mut reader,
+                &mut to_app,
+                crate::shadowsocks::BATCH,
+            )
+            .await?;
+            to_app.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
         };
         tokio::try_join!(uplink, downlink)?;
         Ok(())
     }
 
-    /// A client UDP packet of session `session`, number `packet`.
-    pub fn seal_datagram(
+    /// Builds and seals a client UDP packet of session `session`, number `packet`
+    /// directly into `wire`, reusing its allocation.
+    pub(crate) fn seal_datagram_into(
         &self,
         session: u64,
         packet: u64,
         target: &Target,
         data: &[u8],
-    ) -> Result<Vec<u8>> {
+        wire: &mut Vec<u8>,
+    ) -> Result<()> {
         let method = self.method;
         // As Xray, DNS queries are padded so their size says less.
         let padding = if target.port == 53 && data.len() < MAX_PADDING {
@@ -397,11 +649,11 @@ impl Keys {
         } else {
             0
         };
+        wire.clear();
         if method.is_chacha() {
             let mut nonce = [0u8; CHACHA_UDP_NONCE];
             random(&mut nonce)?;
-            let mut wire =
-                Vec::with_capacity(CHACHA_UDP_NONCE + 16 + 11 + padding + 260 + data.len() + TAG);
+            wire.reserve(CHACHA_UDP_NONCE + 16 + 11 + padding + 260 + data.len() + TAG);
             wire.extend_from_slice(&nonce);
             wire.extend_from_slice(&session.to_be_bytes());
             wire.extend_from_slice(&packet.to_be_bytes());
@@ -409,7 +661,7 @@ impl Keys {
             wire.extend_from_slice(&now().to_be_bytes());
             wire.extend_from_slice(&(padding as u16).to_be_bytes());
             wire.resize(wire.len() + padding, 0);
-            put_socks_target(&mut wire, target)?;
+            put_socks_target(wire, target)?;
             wire.extend_from_slice(data);
             let (aead_key, ietf_nonce) = xchacha20_subkey_and_nonce(self.user(), &nonce)?;
             let tag = aead_key
@@ -422,27 +674,27 @@ impl Keys {
                     anyhow::anyhow!("Shadowsocks 2022 XChaCha20-Poly1305 encryption failed")
                 })?;
             wire.extend_from_slice(tag.as_ref());
-            return Ok(wire);
+            return Ok(());
         }
         let header = udp_header(session, packet);
         let prefix_len = BLOCK * self.chain.len();
-        let mut wire = Vec::with_capacity(prefix_len + 11 + padding + 260 + data.len() + TAG);
+        wire.reserve(prefix_len + 11 + padding + 260 + data.len() + TAG);
         let mut sealed = header;
-        method.encrypt_block(&self.chain[0], &mut sealed)?;
+        self.chain_ecb[0].encrypt_block(&mut sealed);
         wire.extend_from_slice(&sealed);
-        for pair in self.chain.windows(2) {
-            let mut identity = key_hash(&pair[1]);
+        for (ecb, &hash) in self.chain_ecb.iter().zip(self.chain_hashes.iter().skip(1)) {
+            let mut identity = hash;
             for (byte, mask) in identity.iter_mut().zip(header) {
                 *byte ^= mask;
             }
-            method.encrypt_block(&pair[0], &mut identity)?;
+            ecb.encrypt_block(&mut identity);
             wire.extend_from_slice(&identity);
         }
         wire.push(CLIENT);
         wire.extend_from_slice(&now().to_be_bytes());
         wire.extend_from_slice(&(padding as u16).to_be_bytes());
         wire.resize(wire.len() + padding, 0);
-        put_socks_target(&mut wire, target)?;
+        put_socks_target(wire, target)?;
         wire.extend_from_slice(data);
         let key = self.udp_session_key(session, &header[..8]);
         let tag = key
@@ -453,11 +705,29 @@ impl Keys {
             )
             .map_err(|_| anyhow::anyhow!("Shadowsocks 2022 encryption failed"))?;
         wire.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
+    /// A client UDP packet of session `session`, number `packet`.
+    pub fn seal_datagram(
+        &self,
+        session: u64,
+        packet: u64,
+        target: &Target,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut wire = Vec::new();
+        self.seal_datagram_into(session, packet, target, data, &mut wire)?;
         Ok(wire)
     }
 
-    /// The payload of a server's UDP packet answering session `session`.
-    pub async fn open_datagram(&self, session: u64, packet: &mut [u8]) -> Result<Vec<u8>> {
+    /// Decrypts a server UDP packet answering session `session` in place,
+    /// returning a slice of the decrypted payload inside `packet`.
+    pub(crate) fn open_datagram_in_place<'a>(
+        &self,
+        session: u64,
+        packet: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
         if self.method.is_chacha() {
             ensure!(
                 packet.len() > CHACHA_UDP_NONCE + TAG,
@@ -477,16 +747,25 @@ impl Keys {
                 "Shadowsocks 2022 packet for another session"
             );
             let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
-            let mut rest = body.get(19 + padding..).context("short padding")?;
-            read_socks_target(&mut rest).await?;
-            return Ok(rest.to_vec());
+            let rest = body.get(19 + padding..).context("short padding")?;
+            return skip_socks_target(rest);
         }
         ensure!(packet.len() > BLOCK + TAG, "short Shadowsocks 2022 packet");
         let (header, body) = packet.split_at_mut(BLOCK);
         let mut header: [u8; BLOCK] = (&*header).try_into()?;
-        self.method.decrypt_block(self.user(), &mut header)?;
-        let key = self.method.session(self.user(), &header[..8]);
-        let body = open_packet(&key, &header, body)?;
+        self.chain_ecb
+            .last()
+            .expect("AES method has ECB keys")
+            .decrypt_block(&mut header);
+        let server_session = u64::from_be_bytes(header[..8].try_into().unwrap());
+        let body = if let Some(key) = self.cached_rx_session_key(server_session) {
+            open_packet(&key, &header, body)?
+        } else {
+            let key = self.method.session(self.user(), &header[..8]);
+            let opened = open_packet(&key, &header, body)?;
+            self.cache_rx_session_key(server_session, key);
+            opened
+        };
         ensure!(
             body.len() >= 19 && body[0] == SERVER,
             "not a Shadowsocks 2022 response packet"
@@ -497,9 +776,13 @@ impl Keys {
             "Shadowsocks 2022 packet for another session"
         );
         let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
-        let mut rest = body.get(19 + padding..).context("short padding")?;
-        read_socks_target(&mut rest).await?;
-        Ok(rest.to_vec())
+        let rest = body.get(19 + padding..).context("short padding")?;
+        skip_socks_target(rest)
+    }
+
+    /// The payload of a server's UDP packet answering session `session`.
+    pub async fn open_datagram(&self, session: u64, packet: &mut [u8]) -> Result<Vec<u8>> {
+        Ok(self.open_datagram_in_place(session, packet)?.to_vec())
     }
 }
 
@@ -634,6 +917,27 @@ pub async fn open_chacha_client_packet(
     Ok((session, number, target, rest.to_vec()))
 }
 
+/// A server's first look at a client packet using a pre-expanded AES-ECB key.
+pub fn packet_identity_with_ecb(
+    ecb: &AesEcbKey,
+    packet: &[u8],
+    many: bool,
+) -> Result<([u8; BLOCK], Option<[u8; BLOCK]>)> {
+    let least = if many { 2 * BLOCK } else { BLOCK };
+    ensure!(packet.len() > least + TAG, "short Shadowsocks 2022 packet");
+    let mut header: [u8; BLOCK] = packet[..BLOCK].try_into()?;
+    ecb.decrypt_block(&mut header);
+    if !many {
+        return Ok((header, None));
+    }
+    let mut identity: [u8; BLOCK] = packet[BLOCK..2 * BLOCK].try_into()?;
+    ecb.decrypt_block(&mut identity);
+    for (byte, mask) in identity.iter_mut().zip(header) {
+        *byte ^= mask;
+    }
+    Ok((header, Some(identity)))
+}
+
 /// A server's first look at a client packet: its decrypted header and, on a
 /// many-user server, the user it names.
 pub fn packet_identity(
@@ -642,19 +946,8 @@ pub fn packet_identity(
     packet: &[u8],
     many: bool,
 ) -> Result<([u8; BLOCK], Option<[u8; BLOCK]>)> {
-    let least = if many { 2 * BLOCK } else { BLOCK };
-    ensure!(packet.len() > least + TAG, "short Shadowsocks 2022 packet");
-    let mut header: [u8; BLOCK] = packet[..BLOCK].try_into()?;
-    method.decrypt_block(server, &mut header)?;
-    if !many {
-        return Ok((header, None));
-    }
-    let mut identity: [u8; BLOCK] = packet[BLOCK..2 * BLOCK].try_into()?;
-    method.decrypt_block(server, &mut identity)?;
-    for (byte, mask) in identity.iter_mut().zip(header) {
-        *byte ^= mask;
-    }
-    Ok((header, Some(identity)))
+    let ecb = AesEcbKey::new(method, server)?;
+    packet_identity_with_ecb(&ecb, packet, many)
 }
 
 /// A relay server's view of a client's first TCP bytes (`salt | identity
@@ -678,6 +971,18 @@ pub fn relay_request(method: Method, server: &[u8], head: &[u8]) -> Result<([u8;
     Ok((identity, forwarded))
 }
 
+/// A relay server's view of a client UDP packet using a pre-expanded AES-ECB key.
+pub fn relay_identity_with_ecb(
+    ecb: &AesEcbKey,
+    packet: &[u8],
+) -> Result<([u8; BLOCK], [u8; BLOCK])> {
+    let (header, identity) = packet_identity_with_ecb(ecb, packet, true)?;
+    Ok((
+        header,
+        identity.context("relay packet without identity header")?,
+    ))
+}
+
 /// A relay server's view of a client UDP packet: the session and the user it
 /// names. `relay_packet` turns it into the packet for that user's server.
 pub fn relay_identity(
@@ -696,11 +1001,9 @@ pub fn relay_identity(
     ))
 }
 
-/// The packet the destination server expects: its own encrypted packet header
-/// in place of the relay's two blocks, the body untouched.
-pub fn relay_packet(
-    method: Method,
-    destination: &[u8],
+/// The packet the destination server expects using a pre-expanded AES-ECB key.
+pub fn relay_packet_with_ecb(
+    ecb: &AesEcbKey,
     header: &[u8; BLOCK],
     packet: &[u8],
 ) -> Result<Vec<u8>> {
@@ -709,21 +1012,32 @@ pub fn relay_packet(
         "short Shadowsocks 2022 relay packet"
     );
     let mut sealed = *header;
-    method.encrypt_block(destination, &mut sealed)?;
-    let mut forwarded = sealed.to_vec();
+    ecb.encrypt_block(&mut sealed);
+    let mut forwarded = Vec::with_capacity(packet.len() - BLOCK);
+    forwarded.extend_from_slice(&sealed);
     forwarded.extend_from_slice(&packet[2 * BLOCK..]);
     Ok(forwarded)
 }
 
-/// The target and payload of a client packet, once its user is known.
-pub async fn packet_payload(
+/// The packet the destination server expects: its own encrypted packet header
+/// in place of the relay's two blocks, the body untouched.
+pub fn relay_packet(
     method: Method,
-    user: &[u8],
+    destination: &[u8],
+    header: &[u8; BLOCK],
+    packet: &[u8],
+) -> Result<Vec<u8>> {
+    let ecb = AesEcbKey::new(method, destination)?;
+    relay_packet_with_ecb(&ecb, header, packet)
+}
+
+/// The target and payload of a client packet, using a pre-derived session AEAD key.
+pub async fn packet_payload_with_key(
+    key: &aead::LessSafeKey,
     header: &[u8; BLOCK],
     body: &mut [u8],
 ) -> Result<(Target, Vec<u8>)> {
-    let key = method.session(user, &header[..8]);
-    let body = open_packet(&key, header, body)?;
+    let body = open_packet(key, header, body)?;
     ensure!(
         body.len() >= 11 && body[0] == CLIENT,
         "not a Shadowsocks 2022 request packet"
@@ -735,10 +1049,22 @@ pub async fn packet_payload(
     Ok((target, rest.to_vec()))
 }
 
+/// The target and payload of a client packet, once its user is known.
+pub async fn packet_payload(
+    method: Method,
+    user: &[u8],
+    header: &[u8; BLOCK],
+    body: &mut [u8],
+) -> Result<(Target, Vec<u8>)> {
+    let key = method.session(user, &header[..8]);
+    packet_payload_with_key(&key, header, body).await
+}
+
 /// A server's side of one UDP session.
 pub struct Replies {
     method: Method,
     user: Vec<u8>,
+    ecb: Option<Arc<AesEcbKey>>,
     key: aead::LessSafeKey,
     client_session: u64,
     session: u64,
@@ -747,11 +1073,34 @@ pub struct Replies {
 
 impl Replies {
     pub fn new(method: Method, user: &[u8], client_session: u64) -> Result<Self> {
+        let ecb = if method.is_chacha() {
+            None
+        } else {
+            Some(Arc::new(AesEcbKey::new(method, user)?))
+        };
+        Self::with_ecb(method, user, ecb, client_session)
+    }
+
+    pub fn with_ecb(
+        method: Method,
+        user: &[u8],
+        ecb: Option<Arc<AesEcbKey>>,
+        client_session: u64,
+    ) -> Result<Self> {
+        let ecb = if method.is_chacha() {
+            None
+        } else {
+            match ecb {
+                Some(ecb) => Some(ecb),
+                None => Some(Arc::new(AesEcbKey::new(method, user)?)),
+            }
+        };
         let mut session = [0; 8];
         random(&mut session)?;
         Ok(Self {
             method,
             user: user.to_vec(),
+            ecb,
             key: method.session(user, &session),
             client_session,
             session: u64::from_be_bytes(session),
@@ -759,31 +1108,35 @@ impl Replies {
         })
     }
 
-    /// The reply datagram, built and sealed in one buffer.
-    pub fn seal(&mut self, from: &Target, data: &[u8]) -> Result<Vec<u8>> {
+    /// Builds and seals a reply datagram in place into `wire`, reusing its allocation.
+    pub fn seal_into(&mut self, from: &Target, data: &[u8], wire: &mut Vec<u8>) -> Result<()> {
         let packet_id = self.packet;
         self.packet = self.packet.checked_add(1).context("packet numbers spent")?;
+        wire.clear();
         // Nonce or encrypted header, then the body sealed in place.
-        let (prefix, mut wire) = if self.method.is_chacha() {
-            let mut wire = Vec::with_capacity(CHACHA_UDP_NONCE + 16 + 19 + 260 + data.len() + TAG);
+        let prefix = if self.method.is_chacha() {
+            wire.reserve(CHACHA_UDP_NONCE + 16 + 19 + 260 + data.len() + TAG);
             let mut nonce = [0u8; CHACHA_UDP_NONCE];
             random(&mut nonce)?;
             wire.extend_from_slice(&nonce);
             wire.extend_from_slice(&self.session.to_be_bytes());
             wire.extend_from_slice(&packet_id.to_be_bytes());
-            (CHACHA_UDP_NONCE, wire)
+            CHACHA_UDP_NONCE
         } else {
-            let mut wire = Vec::with_capacity(BLOCK + 19 + 260 + data.len() + TAG);
+            wire.reserve(BLOCK + 19 + 260 + data.len() + TAG);
             let mut header = udp_header(self.session, packet_id);
-            self.method.encrypt_block(&self.user, &mut header)?;
+            self.ecb
+                .as_ref()
+                .expect("AES method has ECB key")
+                .encrypt_block(&mut header);
             wire.extend_from_slice(&header);
-            (BLOCK, wire)
+            BLOCK
         };
         wire.push(SERVER);
         wire.extend_from_slice(&now().to_be_bytes());
         wire.extend_from_slice(&self.client_session.to_be_bytes());
         wire.extend_from_slice(&[0, 0]);
-        put_socks_target(&mut wire, from)?;
+        put_socks_target(wire, from)?;
         wire.extend_from_slice(data);
         let (head, body) = wire.split_at_mut(prefix);
         let tag = if self.method.is_chacha() {
@@ -800,6 +1153,13 @@ impl Replies {
                 .map_err(|_| anyhow::anyhow!("Shadowsocks 2022 encryption failed"))?
         };
         wire.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
+    /// The reply datagram, built and sealed in one buffer.
+    pub fn seal(&mut self, from: &Target, data: &[u8]) -> Result<Vec<u8>> {
+        let mut wire = Vec::new();
+        self.seal_into(from, data, &mut wire)?;
         Ok(wire)
     }
 }
@@ -1091,5 +1451,64 @@ mod tests {
             keys.open_datagram(sid, &mut answer).await.unwrap(),
             b"dns-a"
         );
+    }
+
+    #[test]
+    fn udp_session_caches_promote_hot_flows_and_hold_64_entries() {
+        let method = Method::Aes256;
+        let keys = Keys::parse(method, USER_KEY).unwrap();
+        // Insert 64 TX sessions; touch session 0 so it becomes MRU.
+        for id in 0..64u64 {
+            let _ = keys.udp_session_key(id, &id.to_be_bytes());
+        }
+        let hot = keys.udp_session_key(0, &0u64.to_be_bytes());
+        // Insert a 65th session: session 1 (LRU) is evicted, session 0 stays cached.
+        let _ = keys.udp_session_key(64, &64u64.to_be_bytes());
+        let after = keys.udp_session_key(0, &0u64.to_be_bytes());
+        assert!(Arc::ptr_eq(&hot, &after));
+        assert_eq!(keys.udp_session_cache.lock().unwrap().len(), 64);
+
+        // Same for RX session cache.
+        for id in 0..64u64 {
+            let k = method.session(keys.user(), &id.to_be_bytes());
+            keys.cache_rx_session_key(id, k);
+        }
+        let hot_rx = keys.cached_rx_session_key(0).expect("session 0 cached");
+        let k64 = method.session(keys.user(), &64u64.to_be_bytes());
+        keys.cache_rx_session_key(64, k64);
+        assert!(keys.cached_rx_session_key(1).is_none());
+        let after_rx = keys.cached_rx_session_key(0).expect("hot session retained");
+        assert!(Arc::ptr_eq(&hot_rx, &after_rx));
+        assert_eq!(keys.rx_session_cache.lock().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn seal_datagram_into_and_open_datagram_in_place_reuse_buffers() {
+        for (name, len) in [
+            ("2022-blake3-aes-128-gcm", 16),
+            ("2022-blake3-aes-256-gcm", 32),
+            ("2022-blake3-chacha20-poly1305", 32),
+        ] {
+            let method = Method::parse(name).unwrap();
+            let psk = vec![0x5au8; len];
+            let psk_b64 = base64::engine::general_purpose::STANDARD.encode(&psk);
+            let keys = Keys::parse(method, &psk_b64).unwrap();
+            let target = Target {
+                host: crate::routing::Host::Name("example.test".into()),
+                port: 443,
+            };
+            let mut wire = Vec::new();
+            keys.seal_datagram_into(99, 0, &target, b"first", &mut wire)
+                .unwrap();
+            let cap = wire.capacity();
+            keys.seal_datagram_into(99, 1, &target, b"second", &mut wire)
+                .unwrap();
+            assert!(wire.capacity() >= cap);
+
+            let mut replies = Replies::new(method, &psk, 99).unwrap();
+            let mut reply = replies.seal(&target, b"zero-copy-reply").unwrap();
+            let payload = keys.open_datagram_in_place(99, &mut reply).unwrap();
+            assert_eq!(payload, b"zero-copy-reply");
+        }
     }
 }

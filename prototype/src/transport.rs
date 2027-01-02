@@ -2,13 +2,17 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU64, AtomicUsize,
+    Ordering::{Relaxed, Release},
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use h2::client::SendRequest;
-use http::Request;
+use http::header::{CONTENT_TYPE, HeaderValue, TE, USER_AGENT as HTTP_USER_AGENT};
+use http::{Method, Request, Uri};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, OnceCell, watch};
@@ -53,6 +57,9 @@ pub struct WsSettings {
 
 pub use crate::grpc::Settings as GrpcSettings;
 
+/// Shared gRPC H2 connection state: `(generation_epoch, conn_id, sender, received)`.
+pub type GrpcSharedConn = (u64, u64, SendRequest<Bytes>, Arc<bdp::Received>);
+
 #[derive(Clone)]
 pub enum Transport {
     Raw,
@@ -66,14 +73,16 @@ pub enum Transport {
         host: String,
     },
     Grpc {
-        path: String,
+        http_uri: Uri,
+        https_uri: Uri,
         multi: bool,
-        authority: String,
-        user_agent: String,
+        user_agent: HeaderValue,
         keepalive: Option<bdp::Keepalive>,
         initial_window: Option<u32>,
         generation: Arc<AtomicU64>,
-        shared: Arc<Mutex<Option<(u64, SendRequest<Bytes>, Arc<bdp::Received>)>>>,
+        next_conn_id: Arc<AtomicU64>,
+        shared: Arc<std::sync::RwLock<Option<GrpcSharedConn>>>,
+        dial_lock: Arc<Mutex<()>>,
     },
     Xhttp {
         config: Arc<xhttp_config::Config>,
@@ -176,6 +185,9 @@ impl Drop for Lease {
 }
 
 fn pick(count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
     let top = u32::try_from(count - 1).unwrap_or(u32::MAX);
     xhttp_config::Range { from: 0, to: top }.random()
 }
@@ -287,6 +299,10 @@ impl Pool {
         *self.0.redial.lock().unwrap() = Some(dial);
     }
 
+    pub fn cached_dial(&self) -> Option<xhttp_link::Dial> {
+        self.0.redial.lock().unwrap().clone()
+    }
+
     /// A connection that can take a request, dialled by `dial` where needed.
     pub async fn get<F>(&self, dial: impl Fn() -> F) -> Result<(xhttp_link::Link, Lease)>
     where
@@ -327,9 +343,7 @@ impl Transport {
                 shared, generation, ..
             } => {
                 generation.fetch_add(1, Relaxed);
-                if let Ok(mut guard) = shared.try_lock() {
-                    *guard = None;
-                }
+                *shared.write().unwrap() = None;
             }
             _ => {}
         }
@@ -347,9 +361,7 @@ impl Transport {
                 shared, generation, ..
             } => {
                 generation.fetch_add(1, Relaxed);
-                if let Ok(mut guard) = shared.try_lock() {
-                    *guard = None;
-                }
+                *shared.write().unwrap() = None;
             }
             _ => {}
         }
@@ -429,19 +441,31 @@ impl Transport {
                 let (single, multi) = grpc::paths(&settings.service_name);
                 let keepalive = settings.client_keepalive();
                 let initial_window = settings.initial_window_size();
+                let path = if settings.multi_mode { multi } else { single };
+                let authority = grpc::format_authority(&or_default(settings.authority));
+                let http_uri: Uri = format!("http://{authority}{path}")
+                    .parse()
+                    .context("invalid gRPC HTTP URI")?;
+                let https_uri: Uri = format!("https://{authority}{path}")
+                    .parse()
+                    .context("invalid gRPC HTTPS URI")?;
+                let user_agent = if settings.user_agent.is_empty() {
+                    HeaderValue::from_static("grpc-go/1.76.0")
+                } else {
+                    HeaderValue::from_str(&settings.user_agent)
+                        .context("invalid gRPC user_agent")?
+                };
                 Self::Grpc {
-                    path: if settings.multi_mode { multi } else { single },
+                    http_uri,
+                    https_uri,
                     multi: settings.multi_mode,
-                    authority: grpc::format_authority(&or_default(settings.authority)),
-                    user_agent: if settings.user_agent.is_empty() {
-                        "grpc-go/1.76.0".into()
-                    } else {
-                        settings.user_agent
-                    },
+                    user_agent,
                     keepalive,
                     initial_window,
                     generation: Arc::new(AtomicU64::new(0)),
-                    shared: Arc::default(),
+                    next_conn_id: Arc::new(AtomicU64::new(0)),
+                    shared: Arc::new(std::sync::RwLock::new(None)),
+                    dial_lock: Arc::new(Mutex::new(())),
                 }
             }
             "xhttp" | "splithttp" => {
@@ -518,8 +542,8 @@ where
         request.headers_mut().insert(header_name, header_val);
     }
     let config = WebSocketConfig::default()
-        .read_buffer_size(8 * 1024)
-        .write_buffer_size(0)
+        .read_buffer_size(64 * 1024)
+        .write_buffer_size(16 * 1024)
         .max_write_buffer_size(256 * 1024)
         .max_message_size(Some(2 * 1024 * 1024))
         .max_frame_size(Some(2 * 1024 * 1024));
@@ -540,7 +564,7 @@ pub(crate) async fn connect_h2_with_budget<S>(
     io: S,
     keep_alive: Option<Duration>,
     budget: Arc<bdp::WindowBudget>,
-) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>, Arc<AtomicBool>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -588,9 +612,10 @@ where
     builder
         .initial_window_size(base)
         .initial_connection_window_size(H2_CONNECTION_WINDOW.max(base))
+        .max_frame_size(64 * 1024)
         .max_send_buffer_size(grpc::SEND_BUFFER)
         .enable_push(false);
-    connect_adaptive(
+    let (sender, received, _) = connect_adaptive(
         io,
         builder,
         base,
@@ -599,7 +624,8 @@ where
         adaptive,
         budget,
     )
-    .await
+    .await?;
+    Ok((sender, received))
 }
 
 /// A client connection whose per-stream receive window starts at `base` and
@@ -612,18 +638,27 @@ async fn connect_adaptive<S>(
     keepalive: Option<bdp::Keepalive>,
     adaptive: bool,
     budget: Arc<bdp::WindowBudget>,
-) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>)>
+) -> Result<(SendRequest<Bytes>, Arc<bdp::Received>, Arc<AtomicBool>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await?;
     let received = Arc::new(bdp::Received::with_budget(budget));
+    let alive = Arc::new(AtomicBool::new(true));
     // Streams take up a new window as they read (`bdp::StreamWindow`); the receiver
     // only keeps the estimator running.
     let (grown, window) = watch::channel(base);
     let ping_pong = connection.ping_pong();
     let measured = received.clone();
+    let alive_driver = alive.clone();
     tokio::spawn(async move {
+        struct AliveGuard(Arc<AtomicBool>);
+        impl Drop for AliveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Release);
+            }
+        }
+        let _alive_guard = AliveGuard(alive_driver);
         let _window = window;
         let estimate = async {
             match ping_pong {
@@ -654,10 +689,30 @@ where
             }
         }
     });
-    Ok((sender, received))
+    Ok((sender, received, alive))
+}
+
+/// Opens a gRPC `Tun` or `TunMulti` call directly over the HTTP/2 stream using
+/// pre-parsed [`Uri`] and [`HeaderValue`] metadata (zero per-stream parsing).
+pub async fn grpc_tunnel_prepared(
+    sender: SendRequest<Bytes>,
+    arrived: Arc<bdp::Received>,
+    uri: Uri,
+    user_agent: HeaderValue,
+    multi: bool,
+) -> Result<grpc::Stream> {
+    let mut request = Request::builder().method(Method::POST).uri(uri).body(())?;
+    let headers = request.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+    headers.insert(TE, HeaderValue::from_static("trailers"));
+    headers.insert(HTTP_USER_AGENT, user_agent);
+    let mut sender = sender.ready().await?;
+    let (response, send) = sender.send_request(request, false)?;
+    Ok(grpc::Stream::client(response, send, arrived, multi))
 }
 
 /// Opens a gRPC `Tun` or `TunMulti` call directly over the HTTP/2 stream.
+#[allow(dead_code)]
 pub async fn grpc_tunnel(
     sender: SendRequest<Bytes>,
     arrived: Arc<bdp::Received>,
@@ -667,15 +722,14 @@ pub async fn grpc_tunnel(
     user_agent: &str,
     multi: bool,
 ) -> Result<grpc::Stream> {
-    let authority = grpc::format_authority(authority);
-    let request = Request::post(format!("{scheme}://{authority}{path}"))
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .header("user-agent", user_agent)
-        .body(())?;
-    let mut sender = sender.ready().await?;
-    let (response, send) = sender.send_request(request, false)?;
-    Ok(grpc::Stream::client(response, send, arrived, multi))
+    let formatted = grpc::format_authority(authority);
+    let uri: Uri = format!("{scheme}://{formatted}{path}").parse()?;
+    let ua = if user_agent == "grpc-go/1.76.0" {
+        HeaderValue::from_static("grpc-go/1.76.0")
+    } else {
+        HeaderValue::from_str(user_agent)?
+    };
+    grpc_tunnel_prepared(sender, arrived, uri, ua, multi).await
 }
 
 pub fn xhttp_builder() -> h2::client::Builder {
@@ -684,6 +738,7 @@ pub fn xhttp_builder() -> h2::client::Builder {
         .initial_window_size(XHTTP_WINDOW)
         .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .initial_max_send_streams(xhttp_link::H2_INITIAL_STREAMS)
+        .max_frame_size(64 * 1024)
         .enable_push(false);
     builder
 }
@@ -1154,15 +1209,17 @@ mod tests {
         assert!(matches!(
             transport,
             Transport::Grpc {
-                path,
+                http_uri,
+                https_uri,
                 multi: true,
-                authority,
                 user_agent,
                 keepalive: Some(keepalive),
                 initial_window: Some(262_144),
                 ..
-            } if path == "/s/TunMulti"
-                && authority == "auth.test"
+            } if http_uri.path() == "/s/TunMulti"
+                && http_uri.authority().map(|a| a.as_str()) == Some("auth.test")
+                && https_uri.scheme_str() == Some("https")
+                && https_uri.path() == "/s/TunMulti"
                 && user_agent == "x"
                 && keepalive.idle == Duration::from_secs(60)
                 && keepalive.timeout == Duration::from_secs(20)
@@ -1318,13 +1375,13 @@ mod tests {
         });
         let (sender, received) = connect_grpc(client_io, None, None).await.unwrap();
         let gen_before = generation.load(Relaxed);
-        *shared.lock().await = Some((gen_before, sender, received));
-        assert!(shared.lock().await.is_some());
+        *shared.write().unwrap() = Some((gen_before, 1, sender, received));
+        assert!(shared.read().unwrap().is_some());
 
         grpc_transport.on_network_changed();
         assert_eq!(generation.load(Relaxed), gen_before + 1);
         assert!(
-            shared.lock().await.is_none(),
+            shared.read().unwrap().is_none(),
             "gRPC shared h2 connection must be evicted immediately"
         );
         server_task.abort();

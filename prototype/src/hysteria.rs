@@ -42,6 +42,14 @@ pub(crate) const MAX_PADDING: u64 = 4096;
 const MAX_UDP_SESSIONS: usize = 1024;
 const UDP_HEADER: usize = 8;
 
+const HYSTERIA_QUIC_DEFAULTS: quic::Defaults = quic::Defaults {
+    stream_window: 8 << 20,
+    connection_window: 20 << 20,
+    idle: 30,
+    keep_alive: 0,
+    streams: 1024,
+};
+
 /// Accounts by their `auth`; a UUID is found without its route bytes.
 pub type Users = RwLock<crate::state::UserMap<String, Client>>;
 
@@ -201,6 +209,7 @@ pub struct Inbound {
     /// One password for everybody, used while there are no accounts.
     auth: String,
     pub(crate) sniffing: Sniffing,
+    #[cfg(test)]
     certificates: Arc<Certificates>,
     udp_idle: Duration,
     masquerade: Arc<Masquerade>,
@@ -210,6 +219,13 @@ pub struct Inbound {
     up: u64,
     down: u64,
     quic: Params,
+    /// Cached base QUIC `ServerConfig` holding the shared `QuicServerConfig`
+    /// (with `Certificates` for dynamic reload) and handshake token key.
+    base_server_config: Arc<quinn::ServerConfig>,
+    /// Full cached `ServerConfig` when congestion control does not depend on
+    /// per-connection client bandwidth (Reno, BBR, `ignoreClientBandwidth`,
+    /// or Brutal with `brutalUp == 0`).
+    static_server_config: Option<Arc<quinn::ServerConfig>>,
     udp_mask: UdpMask,
     /// Shared by all QUIC connections of this inbound.
     defrag: Arc<DefragBudget>,
@@ -225,7 +241,7 @@ impl Inbound {
     pub(crate) fn bind_endpoint(&self, address: SocketAddr) -> Result<quinn::Endpoint> {
         quic::listen_with(
             address,
-            self.server_config(Arc::default())?,
+            (*self.base_server_config).clone(),
             &self.udp_mask,
             self.socket_options.mark as u32,
             &self.socket_options.interface,
@@ -369,7 +385,28 @@ impl Inbound {
             !certificates.is_empty(),
             "expected at least one inbound TLS certificate"
         );
-        let certificates = Certificates::new(certificates, stream.tls_settings.reject_unknown_sni)?;
+        let certificates = Arc::new(Certificates::new(
+            certificates,
+            stream.tls_settings.reject_unknown_sni,
+        )?);
+        let quic_crypto = quic::server_crypto(certificates.clone(), b"h3")?;
+        let per_connection_brutal = matches!(congestion, Congestion::ForceBrutal)
+            || (matches!(congestion, Congestion::Brutal)
+                && up != 0
+                && !settings.ignore_client_bandwidth);
+        let base_congestion = if !per_connection_brutal && matches!(congestion, Congestion::Brutal)
+        {
+            Congestion::Bbr
+        } else {
+            congestion
+        };
+        let mut base_config = quinn::ServerConfig::with_crypto(quic_crypto);
+        let base_transport =
+            quic.transport(&HYSTERIA_QUIC_DEFAULTS, base_congestion, Arc::default())?;
+        base_config.transport_config(Arc::new(base_transport));
+        let base_server_config = Arc::new(base_config);
+        let static_server_config =
+            (!per_connection_brutal).then(|| Arc::clone(&base_server_config));
         let listen =
             crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
                 .context("invalid Hysteria listen address")?;
@@ -386,7 +423,8 @@ impl Inbound {
             users: Arc::new(RwLock::new(users.into())),
             auth: settings.auth,
             sniffing: profile.sniffing.unwrap_or_default(),
-            certificates: Arc::new(certificates),
+            #[cfg(test)]
+            certificates,
             udp_idle: Duration::from_secs(match settings.udp_idle_timeout {
                 0 => 60,
                 seconds => seconds,
@@ -397,6 +435,8 @@ impl Inbound {
             up,
             down,
             quic,
+            base_server_config,
+            static_server_config,
             udp_mask,
             defrag: Arc::new(DefragBudget::default()),
         })
@@ -440,16 +480,14 @@ impl Inbound {
     }
 
     /// The transport settings of one connection; `rate` is Brutal's, 0 for BBR.
+    /// Reuses the cached `QuicServerConfig` and handshake token key from `base_server_config`.
     fn server_config(&self, rate: Arc<AtomicU64>) -> Result<quinn::ServerConfig> {
-        let defaults = quic::Defaults {
-            stream_window: 8 << 20,
-            connection_window: 20 << 20,
-            idle: 30,
-            keep_alive: 0,
-            streams: 1024,
-        };
-        let transport = self.quic.transport(&defaults, self.congestion, rate)?;
-        quic::server_config(self.certificates.clone(), b"h3", transport)
+        let transport = self
+            .quic
+            .transport(&HYSTERIA_QUIC_DEFAULTS, self.congestion, rate)?;
+        let mut config = (*self.base_server_config).clone();
+        config.transport_config(Arc::new(transport));
+        Ok(config)
     }
 
     #[cfg(test)]
@@ -487,16 +525,41 @@ impl Inbound {
     }
 }
 
-pub(crate) fn padding(min: usize, max: usize) -> String {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut seed = [0; 2];
-    let _ = aws_lc_rs::rand::fill(&mut seed);
-    let mut bytes = vec![0; min + usize::from(u16::from_ne_bytes(seed)) % (max - min)];
-    let _ = aws_lc_rs::rand::fill(&mut bytes);
-    for byte in &mut bytes {
-        *byte = ALPHABET[usize::from(*byte) % ALPHABET.len()];
+const PADDING_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+fn random_padding_len(min: usize, max: usize) -> usize {
+    let mut seed = [0u8; 2];
+    let _ = crate::shadowsocks::fill_random(&mut seed);
+    min + usize::from(u16::from_ne_bytes(seed)) % (max - min)
+}
+
+fn fill_padding_bytes(out: &mut [u8]) {
+    // Fill in <= 256-byte chunks so shadowsocks::fill_random stays on its
+    // thread-local pool fast path instead of issuing a CSPRNG call per stream.
+    for chunk in out.chunks_mut(256) {
+        let _ = crate::shadowsocks::fill_random(chunk);
+        for byte in chunk {
+            *byte = PADDING_ALPHABET[usize::from(*byte) % PADDING_ALPHABET.len()];
+        }
     }
+}
+
+pub(crate) fn padding(min: usize, max: usize) -> String {
+    let len = random_padding_len(min, max);
+    let mut bytes = vec![0u8; len];
+    fill_padding_bytes(&mut bytes);
     String::from_utf8(bytes).expect("ASCII padding")
+}
+
+/// Appends `[varint(len), len alphanumeric ASCII padding bytes]` directly into `buf`
+/// without allocating a temporary `String`.
+pub(crate) fn put_padding(buf: &mut BytesMut, min: usize, max: usize) {
+    let len = random_padding_len(min, max);
+    buf.reserve(varint_len(len as u64) + len);
+    put_varint(buf, len as u64);
+    let start = buf.len();
+    buf.resize(start + len, 0);
+    fill_padding_bytes(&mut buf[start..]);
 }
 
 /// An authenticated connection.
@@ -560,7 +623,7 @@ async fn visit(
 async fn authenticate(
     http: &mut H3,
     inbound: &Inbound,
-    rate: &AtomicU64,
+    rate: Option<&AtomicU64>,
     peer: IpAddr,
 ) -> Result<Option<(Client, u16)>> {
     let mut visits = JoinSet::new();
@@ -599,12 +662,14 @@ async fn authenticate(
             continue;
         };
         // What the client can receive caps what Brutal may send.
-        let receive: u64 = request
-            .headers()
-            .get("hysteria-cc-rx")
-            .and_then(|value| value.to_str().ok()?.parse().ok())
-            .unwrap_or(0);
-        rate.store(inbound.brutal_rate(receive), Relaxed);
+        if let Some(rate) = rate {
+            let receive: u64 = request
+                .headers()
+                .get("hysteria-cc-rx")
+                .and_then(|value| value.to_str().ok()?.parse().ok())
+                .unwrap_or(0);
+            rate.store(inbound.brutal_rate(receive), Relaxed);
+        }
         let response = http::Response::builder()
             .status(STATUS_AUTH_OK)
             .header("hysteria-udp", "true")
@@ -627,8 +692,14 @@ async fn connection(
     backend: Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
-    let rate = Arc::new(AtomicU64::new(0));
-    let config = Arc::new(inbound.server_config(rate.clone())?);
+    let (rate, config) = match &inbound.static_server_config {
+        Some(config) => (None, Arc::clone(config)),
+        None => {
+            let rate = Arc::new(AtomicU64::new(0));
+            let config = Arc::new(inbound.server_config(rate.clone())?);
+            (Some(rate), config)
+        }
+    };
     let connection = timeout(CONNECT_TIMEOUT, incoming.accept_with(config)?).await??;
     let peer = canonical_address(connection.remote_address());
     // Held for the connection's life: dropping it would close the connection.
@@ -636,7 +707,9 @@ async fn connection(
         .send_grease(false)
         .build(h3_quinn::Connection::new(connection.clone()))
         .await?;
-    let Some((client, route)) = authenticate(&mut http, &inbound, &rate, peer.ip()).await? else {
+    let Some((client, route)) =
+        authenticate(&mut http, &inbound, rate.as_deref(), peer.ip()).await?
+    else {
         return Ok(());
     };
     let session = Arc::new(Session {
@@ -813,12 +886,10 @@ async fn tcp_stream(
     })
     .await??;
     // Answered before connecting, as Xray does.
-    let filler = padding(128, 1024);
-    let mut response = BytesMut::with_capacity(4 + filler.len());
+    let mut response = BytesMut::with_capacity(4 + 1024);
     response.put_u8(0);
     put_varint(&mut response, 0);
-    put_varint(&mut response, filler.len() as u64);
-    response.put_slice(filler.as_bytes());
+    put_padding(&mut response, 128, 1024);
     send.write_all(&response).await?;
 
     let sniffing = &session.inbound.sniffing;
@@ -1142,13 +1213,17 @@ impl Defragmenter {
         count: u8,
         data: Bytes,
     ) -> Option<Bytes> {
-        let now = tokio::time::Instant::now();
-        self.expire(now);
         if count <= 1 {
+            // Fast path: skip `Instant::now()` whenever no partial packet is in flight.
+            if self.started.is_some() {
+                self.expire(tokio::time::Instant::now());
+            }
             // A whole datagram is not part of the packet being assembled;
             // dropping the partial packet here would lose it for good.
             return Some(data);
         }
+        let now = tokio::time::Instant::now();
+        self.expire(now);
         if fragment >= count {
             return None;
         }
@@ -1209,19 +1284,21 @@ struct Uplink {
     fragments: Defragmenter,
     activity: Arc<Activity>,
     /// The last destination as sent and as parsed: a session mostly talks to one.
-    last: Option<(Bytes, Target)>,
+    /// Stored as an owned `Box<[u8]>` so the first ~1.2-1.5 KiB QUIC datagram
+    /// backing buffer is not pinned for the lifetime of the UDP session.
+    last: Option<(Box<[u8]>, Target)>,
 }
 
 impl Uplink {
     /// The destination of `address`, parsed only when it changed.
-    fn target(&mut self, address: Bytes) -> Option<Target> {
+    fn target(&mut self, address: &[u8]) -> Option<Target> {
         if let Some((raw, target)) = &self.last
-            && *raw == address
+            && raw.as_ref() == address
         {
             return Some(target.clone());
         }
-        let target = parse_target(std::str::from_utf8(&address).ok()?).ok()?;
-        self.last = Some((address, target.clone()));
+        let target = parse_target(std::str::from_utf8(address).ok()?).ok()?;
+        self.last = Some((Box::from(address), target.clone()));
         Some(target)
     }
 }
@@ -1318,15 +1395,12 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
         let Some(data) = uplink.fragments.push_part(packet, fragment, count, data) else {
             continue;
         };
-        let Some(target) = uplink.target(address) else {
+        let Some(target) = uplink.target(&address) else {
             continue;
         };
         uplink.activity.touch();
-        // The datagram's own buffer becomes the packet when nothing else holds it.
-        let _ = uplink.packets.try_send(Packet {
-            target,
-            data: data.into(),
-        });
+        // Zero-copy: pass the QUIC datagram's `Bytes` payload directly.
+        let _ = uplink.packets.try_send(Packet { target, data });
     }
 }
 
@@ -1385,7 +1459,7 @@ impl Replies {
                     fragment: 0,
                     count: 1,
                     address: address.to_string(),
-                    data: reply.data.into(),
+                    data: reply.data,
                 };
                 datagram
                     .fragments(limit, next)
@@ -1652,6 +1726,27 @@ mod tests {
         .unwrap();
         // 100 mbps = 100 * 1000^2 / 8 (Go `Bandwidth.Bps`: decimal multiples, bits to bytes).
         assert_eq!(forced.brutal_rate(0), 12_500_000);
+
+        // Verify ServerConfig caching: static when rate cannot vary per connection,
+        // per-connection transport reusing cached QuicServerConfig otherwise.
+        assert!(honour.static_server_config.is_none());
+        assert!(ignore.static_server_config.is_some());
+        assert!(forced.static_server_config.is_none());
+        let bbr = Inbound::parse(inbound_json(
+            serde_json::json!({}),
+            serde_json::json!({"congestion": "bbr"}),
+        ))
+        .unwrap();
+        assert!(bbr.static_server_config.is_some());
+        let default_no_up =
+            Inbound::parse(inbound_json(serde_json::json!({}), serde_json::json!({}))).unwrap();
+        assert!(default_no_up.static_server_config.is_some());
+        let cfg1 = honour.server_config(Arc::new(AtomicU64::new(0))).unwrap();
+        let cfg2 = honour.server_config(Arc::new(AtomicU64::new(0))).unwrap();
+        assert!(std::ptr::eq(
+            Arc::as_ptr(&cfg1.crypto) as *const (),
+            Arc::as_ptr(&cfg2.crypto) as *const ()
+        ));
     }
 
     #[test]
@@ -1872,18 +1967,15 @@ mod tests {
             activity: Arc::new(Activity::new()),
             last: None,
         };
-        let a = uplink.target(Bytes::from_static(b"192.0.2.1:53")).unwrap();
+        let a = uplink.target(b"192.0.2.1:53").unwrap();
         assert_eq!(a.port, 53);
-        assert_eq!(
-            uplink.target(Bytes::from_static(b"192.0.2.1:53")).unwrap(),
-            a
-        );
-        let b = uplink.target(Bytes::from_static(b"a.test:443")).unwrap();
+        assert_eq!(uplink.target(b"192.0.2.1:53").unwrap(), a);
+        let b = uplink.target(b"a.test:443").unwrap();
         assert!(matches!(b.host, Host::Name(_)));
-        assert!(uplink.target(Bytes::from_static(b"\xff:1")).is_none());
-        assert!(uplink.target(Bytes::from_static(b"a.test")).is_none());
+        assert!(uplink.target(b"\xff:1").is_none());
+        assert!(uplink.target(b"a.test").is_none());
         // A bad address does not replace the cached one.
-        assert_eq!(uplink.target(Bytes::from_static(b"a.test:443")).unwrap(), b);
+        assert_eq!(uplink.target(b"a.test:443").unwrap(), b);
     }
 
     #[tokio::test]
@@ -2163,10 +2255,10 @@ mod tests {
         udp_sess
             .send(&Target::socket(udp_echo_addr), udp_payload)
             .await?;
-        let (_addr, reply) = timeout(Duration::from_secs(3), udp_rx.recv())
+        let reply = timeout(Duration::from_secs(3), udp_rx.recv())
             .await?
             .context("expected UDP reply")?;
-        assert_eq!(reply.as_slice(), udp_payload);
+        assert_eq!(reply.as_ref(), udp_payload);
 
         services.abort_all();
         tcp_task.abort();

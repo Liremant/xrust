@@ -1,7 +1,8 @@
 use crate::address::Strategy;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -9,7 +10,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail, ensure};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use regex::RegexSet;
 use serde::Deserialize;
 use tokio::net::lookup_host;
@@ -272,7 +273,7 @@ impl Domains {
                 let lower = lower.as_ref();
                 if is_indexable(lower) {
                     if let Some((idx_trie, rule_idx)) = self.index.as_mut() {
-                        idx_trie.insert_exact(lower, *rule_idx);
+                        idx_trie.insert_exact_multi(lower, *rule_idx);
                     } else {
                         self.trie.insert_exact(lower, ());
                     }
@@ -288,7 +289,7 @@ impl Domains {
                 let lower = lower.as_ref();
                 if is_indexable(lower) {
                     if let Some((idx_trie, rule_idx)) = self.index.as_mut() {
-                        idx_trie.insert_suffix(lower, *rule_idx);
+                        idx_trie.insert_suffix_multi(lower, *rule_idx);
                     } else {
                         self.trie.insert_suffix(lower, ());
                     }
@@ -465,6 +466,276 @@ impl UsersMatcher {
     }
 }
 
+#[inline]
+fn push_merging_range<A: Copy + Ord>(
+    pending: &mut Vec<(A, A)>,
+    start: A,
+    end: A,
+    next: impl Fn(A) -> Option<A>,
+) {
+    if let Some(last) = pending.last_mut() {
+        let touches = start >= last.0 && (start <= last.1 || next(last.1) == Some(start));
+        if touches {
+            if end > last.1 {
+                last.1 = end;
+            }
+            return;
+        }
+    }
+    pending.push((start, end));
+}
+
+fn add_v4_range_to_builder(builder: &mut IpRangeSetBuilder, mut cur: u32, end_u: u32) {
+    loop {
+        let trailing = cur.trailing_zeros();
+        let max_span = end_u - cur;
+        let mut prefix = 32 - trailing;
+        while prefix < 32 {
+            let span = (1u32 << (32 - prefix)) - 1;
+            if span <= max_span {
+                break;
+            }
+            prefix += 1;
+        }
+        builder.add_v4(Ipv4Net::new(Ipv4Addr::from(cur), prefix as u8).unwrap());
+        let step = if prefix == 0 {
+            u32::MAX
+        } else {
+            (1u32 << (32 - prefix)) - 1
+        };
+        if cur.saturating_add(step) >= end_u {
+            break;
+        }
+        cur = cur + step + 1;
+    }
+}
+
+fn add_v6_range_to_builder(builder: &mut IpRangeSetBuilder, mut cur: u128, end_u: u128) {
+    loop {
+        let trailing = cur.trailing_zeros();
+        let max_span = end_u - cur;
+        let mut prefix = 128 - trailing;
+        while prefix < 128 {
+            let span = (1u128 << (128 - prefix)) - 1;
+            if span <= max_span {
+                break;
+            }
+            prefix += 1;
+        }
+        builder.add_v6(Ipv6Net::new(Ipv6Addr::from(cur), prefix as u8).unwrap());
+        let step = if prefix == 0 {
+            u128::MAX
+        } else {
+            (1u128 << (128 - prefix)) - 1
+        };
+        if cur.saturating_add(step) >= end_u {
+            break;
+        }
+        cur = cur + step + 1;
+    }
+}
+
+/// Policy-wide first-match-wins IP interval index for anonymous pure-IP rules.
+/// Flat sorted disjoint intervals `(start, end) -> min_rule_idx`, with an optional
+/// 256-entry `/8` bucket table for large IPv4 tables.
+#[derive(Default)]
+struct IpIntervalIndex {
+    v4_starts: Box<[u32]>,
+    v4_ends: Box<[u32]>,
+    v4_rules: Box<[u32]>,
+    v4_buckets: Option<Box<[(u32, u32); 256]>>,
+    v6_starts: Box<[u128]>,
+    v6_ends: Box<[u128]>,
+    v6_rules: Box<[u32]>,
+    min_rule: Option<u32>,
+}
+
+impl IpIntervalIndex {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.v4_starts.is_empty() && self.v6_starts.is_empty()
+    }
+
+    #[inline]
+    fn min_rule_idx(&self) -> Option<usize> {
+        self.min_rule.map(|r| r as usize)
+    }
+
+    #[inline]
+    fn search_v4(&self, addr: u32) -> Option<usize> {
+        if self.v4_starts.is_empty() {
+            return None;
+        }
+        let (lo, hi) = if let Some(buckets) = &self.v4_buckets {
+            let (l, h) = buckets[(addr >> 24) as usize];
+            (l as usize, h as usize)
+        } else {
+            (0, self.v4_starts.len())
+        };
+        let rel = self.v4_starts[lo..hi].partition_point(|&s| s <= addr);
+        if rel > 0 {
+            let idx = lo + rel - 1;
+            if addr <= self.v4_ends[idx] {
+                return Some(self.v4_rules[idx] as usize);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn search_v6(&self, addr: u128) -> Option<usize> {
+        if self.v6_starts.is_empty() {
+            return None;
+        }
+        let idx = self.v6_starts.partition_point(|&s| s <= addr);
+        if idx > 0 && addr <= self.v6_ends[idx - 1] {
+            return Some(self.v6_rules[idx - 1] as usize);
+        }
+        None
+    }
+
+    #[inline]
+    fn search(&self, ip: IpAddr) -> Option<usize> {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => self.search_v4(u32::from(v4)),
+            IpAddr::V6(v6) => self.search_v6(u128::from(v6)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct IpIntervalIndexBuilder {
+    v4: Vec<(u32, u32, u32)>,
+    v6: Vec<(u128, u128, u32)>,
+    min_rule: Option<u32>,
+}
+
+impl IpIntervalIndexBuilder {
+    fn add_v4_ranges(&mut self, ranges: &[(u32, u32)], rule_idx: u32) {
+        if ranges.is_empty() {
+            return;
+        }
+        self.min_rule = Some(self.min_rule.map_or(rule_idx, |m| m.min(rule_idx)));
+        self.v4.reserve(ranges.len());
+        for &(start, end) in ranges {
+            self.v4.push((start, end, rule_idx));
+        }
+    }
+
+    fn add_v6_ranges(&mut self, ranges: &[(u128, u128)], rule_idx: u32) {
+        if ranges.is_empty() {
+            return;
+        }
+        self.min_rule = Some(self.min_rule.map_or(rule_idx, |m| m.min(rule_idx)));
+        self.v6.reserve(ranges.len());
+        for &(start, end) in ranges {
+            self.v6.push((start, end, rule_idx));
+        }
+    }
+
+    fn sweep<A>(
+        mut input: Vec<(A, A, u32)>,
+        sub_one: impl Fn(A) -> A,
+        add_one: impl Fn(A) -> Option<A>,
+        zero: A,
+    ) -> (Box<[A]>, Box<[A]>, Box<[u32]>)
+    where
+        A: Copy + Ord,
+    {
+        if input.is_empty() {
+            return (Box::default(), Box::default(), Box::default());
+        }
+        input.sort_unstable_by_key(|&(start, _, rule)| (start, rule));
+        let mut starts: Vec<A> = Vec::with_capacity(input.len());
+        let mut ends: Vec<A> = Vec::with_capacity(input.len());
+        let mut rules: Vec<u32> = Vec::with_capacity(input.len());
+        let mut active: BinaryHeap<Reverse<(u32, A)>> = BinaryHeap::new();
+        let mut i = 0usize;
+        let mut pos = zero;
+
+        while i < input.len() || !active.is_empty() {
+            while let Some(&Reverse((_, end))) = active.peek() {
+                if end < pos {
+                    active.pop();
+                } else {
+                    break;
+                }
+            }
+            if active.is_empty() {
+                if i >= input.len() {
+                    break;
+                }
+                pos = input[i].0;
+            }
+            while i < input.len() && input[i].0 <= pos {
+                active.push(Reverse((input[i].2, input[i].1)));
+                i += 1;
+            }
+            let Some(&Reverse((best_rule, best_end))) = active.peek() else {
+                continue;
+            };
+            if best_end < pos {
+                active.pop();
+                continue;
+            }
+            let seg_end = if i < input.len() && input[i].0 <= best_end {
+                sub_one(input[i].0)
+            } else {
+                best_end
+            };
+            if let (Some(&last_rule), Some(last_end)) = (rules.last(), ends.last_mut())
+                && last_rule == best_rule
+                && add_one(*last_end) == Some(pos)
+            {
+                *last_end = seg_end;
+            } else {
+                starts.push(pos);
+                ends.push(seg_end);
+                rules.push(best_rule);
+            }
+            match add_one(seg_end) {
+                Some(next_pos) => pos = next_pos,
+                None => break,
+            }
+        }
+        (
+            starts.into_boxed_slice(),
+            ends.into_boxed_slice(),
+            rules.into_boxed_slice(),
+        )
+    }
+
+    fn build(self) -> IpIntervalIndex {
+        let (v4_starts, v4_ends, v4_rules) =
+            Self::sweep(self.v4, |x| x - 1, |x| x.checked_add(1), 0u32);
+        let (v6_starts, v6_ends, v6_rules) =
+            Self::sweep(self.v6, |x| x - 1, |x| x.checked_add(1), 0u128);
+        let v4_buckets = if v4_starts.len() >= 256 {
+            let mut buckets = [(0u32, 0u32); 256];
+            for (b, slot) in buckets.iter_mut().enumerate() {
+                let b_lo = (b as u32) << 24;
+                let b_hi = b_lo | 0x00FF_FFFF;
+                let lo = v4_ends.partition_point(|&e| e < b_lo) as u32;
+                let hi = v4_starts.partition_point(|&s| s <= b_hi) as u32;
+                *slot = (lo, hi);
+            }
+            Some(Box::new(buckets))
+        } else {
+            None
+        };
+        IpIntervalIndex {
+            v4_starts,
+            v4_ends,
+            v4_rules,
+            v4_buckets,
+            v6_starts,
+            v6_ends,
+            v6_rules,
+            min_rule: self.min_rule,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct IpGroups {
     pos: IpRangeSet,
@@ -473,15 +744,49 @@ pub(crate) struct IpGroups {
 
 impl IpGroups {
     pub(crate) fn compile(items: Vec<String>, geodata: &mut Geodata) -> Result<Self> {
-        let mut pos = IpRangeSetBuilder::default();
-        let mut neg = IpRangeSetBuilder::default();
-        let mut tmp = Vec::new();
+        let (groups, _) = Self::compile_with_index(items, geodata, None)?;
+        Ok(groups)
+    }
+
+    fn compile_with_index(
+        items: Vec<String>,
+        geodata: &mut Geodata,
+        ip_index: Option<(&mut IpIntervalIndexBuilder, u32)>,
+    ) -> Result<(Self, bool)> {
+        let mut pos_v4: Vec<(u32, u32)> = Vec::new();
+        let mut pos_v6: Vec<(u128, u128)> = Vec::new();
+        let mut neg_v4: Vec<(u32, u32)> = Vec::new();
+        let mut neg_v6: Vec<(u128, u128)> = Vec::new();
+        let mut tmp_v4: Vec<(u32, u32)> = Vec::new();
+        let mut tmp_v6: Vec<(u128, u128)> = Vec::new();
+
         for item in items {
-            tmp.clear();
-            if let Some(inverse) = geodata.visit_cidrs(&item, |net| tmp.push(net))? {
-                let target = if inverse { &mut neg } else { &mut pos };
-                for net in tmp.drain(..) {
-                    target.add(net);
+            tmp_v4.clear();
+            tmp_v6.clear();
+            if let Some(inverse) = geodata.visit_cidrs(&item, |net| match net {
+                IpNet::V4(v4) => push_merging_range(
+                    &mut tmp_v4,
+                    u32::from(v4.network()),
+                    u32::from(v4.broadcast()),
+                    |a| a.checked_add(1),
+                ),
+                IpNet::V6(v6) => push_merging_range(
+                    &mut tmp_v6,
+                    u128::from(v6.network()),
+                    u128::from(v6.broadcast()),
+                    |a| a.checked_add(1),
+                ),
+            })? {
+                let (dst_v4, dst_v6) = if inverse {
+                    (&mut neg_v4, &mut neg_v6)
+                } else {
+                    (&mut pos_v4, &mut pos_v6)
+                };
+                for (s, e) in tmp_v4.drain(..) {
+                    push_merging_range(dst_v4, s, e, |a| a.checked_add(1));
+                }
+                for (s, e) in tmp_v6.drain(..) {
+                    push_merging_range(dst_v6, s, e, |a| a.checked_add(1));
                 }
             } else {
                 let (stripped, inverse) = crate::geodata::strip_negation(&item);
@@ -489,17 +794,59 @@ impl IpGroups {
                     .parse::<IpNet>()
                     .or_else(|_| stripped.parse::<IpAddr>().map(IpNet::from))
                     .context("unsupported IP matcher")?;
-                if inverse {
-                    neg.add(net);
+                let (dst_v4, dst_v6) = if inverse {
+                    (&mut neg_v4, &mut neg_v6)
                 } else {
-                    pos.add(net);
+                    (&mut pos_v4, &mut pos_v6)
+                };
+                match net {
+                    IpNet::V4(v4) => push_merging_range(
+                        dst_v4,
+                        u32::from(v4.network()),
+                        u32::from(v4.broadcast()),
+                        |a| a.checked_add(1),
+                    ),
+                    IpNet::V6(v6) => push_merging_range(
+                        dst_v6,
+                        u128::from(v6.network()),
+                        u128::from(v6.broadcast()),
+                        |a| a.checked_add(1),
+                    ),
                 }
             }
         }
-        Ok(Self {
-            pos: pos.build(),
-            neg: neg.build(),
-        })
+
+        if let Some((builder, rule_idx)) = ip_index
+            && neg_v4.is_empty()
+            && neg_v6.is_empty()
+            && (!pos_v4.is_empty() || !pos_v6.is_empty())
+        {
+            builder.add_v4_ranges(&pos_v4, rule_idx);
+            builder.add_v6_ranges(&pos_v6, rule_idx);
+            return Ok((Self::default(), true));
+        }
+
+        let mut pos = IpRangeSetBuilder::default();
+        let mut neg = IpRangeSetBuilder::default();
+        for (s, e) in pos_v4 {
+            add_v4_range_to_builder(&mut pos, s, e);
+        }
+        for (s, e) in pos_v6 {
+            add_v6_range_to_builder(&mut pos, s, e);
+        }
+        for (s, e) in neg_v4 {
+            add_v4_range_to_builder(&mut neg, s, e);
+        }
+        for (s, e) in neg_v6 {
+            add_v6_range_to_builder(&mut neg, s, e);
+        }
+        Ok((
+            Self {
+                pos: pos.build(),
+                neg: neg.build(),
+            },
+            false,
+        ))
     }
 
     fn is_empty(&self) -> bool {
@@ -588,7 +935,14 @@ impl PortMatcher {
             Self::Any => true,
             Self::Single(p) => port == *p,
             Self::Range(lo, hi) => port >= *lo && port <= *hi,
-            Self::Many(ranges) => ranges.iter().any(|&(lo, hi)| port >= lo && port <= hi),
+            Self::Many(ranges) => {
+                if ranges.len() <= 8 {
+                    ranges.iter().any(|&(lo, hi)| port >= lo && port <= hi)
+                } else {
+                    let idx = ranges.partition_point(|&(lo, _)| lo <= port);
+                    idx > 0 && port <= ranges[idx - 1].1
+                }
+            }
         }
     }
 }
@@ -630,7 +984,7 @@ struct Rule {
     rule_tag: String,
     present_mask: u16,
     network_mask: u8,
-    removed: bool,
+    in_domain_index: bool,
     ports: PortMatcher,
     source_ports: PortMatcher,
     local_ports: PortMatcher,
@@ -643,7 +997,7 @@ struct Rule {
     locals: IpGroups,
     ips: IpGroups,
     domains: Domains,
-    rule_sets: Box<[Box<str>]>,
+    rule_sets: Box<[Arc<crate::srs::RuleSetEntry>]>,
     process: crate::process_match::ProcessMatcher,
     webhook: Option<Webhook>,
     action: Option<RuleAction>,
@@ -653,19 +1007,28 @@ struct Rule {
 }
 
 enum Destination {
-    Outbound(String),
-    Balancer(String),
+    Outbound(Arc<str>),
+    Balancer(Arc<str>),
     Block,
 }
 
+struct RuleCompileOutcome {
+    rule: Rule,
+    fully_trie_owned: bool,
+    fully_ip_indexed: bool,
+}
+
 impl Rule {
-    /// Compiles a rule. Returns `(rule, absorbed_into_domain_index)`.
+    /// Compiles a rule, optionally absorbing pure-domain patterns into
+    /// `domain_index` and anonymous pure-IP patterns into `ip_index`.
     fn compile(
         config: RuleConfig,
         rule_idx: u32,
         geodata: &mut Geodata,
         domain_index: Option<&mut DomainTrie<u32>>,
-    ) -> Result<(Self, bool)> {
+        ip_index: Option<&mut IpIntervalIndexBuilder>,
+        rule_set_mgr: &crate::srs::RuleSetManager,
+    ) -> Result<RuleCompileOutcome> {
         ensure!(
             matches!(config.kind.as_str(), "" | "field"),
             "unsupported routing rule type"
@@ -680,7 +1043,6 @@ impl Rule {
             }),
             "routing rule attrs is not supported"
         );
-        let ips = IpGroups::compile(config.ip.into(), geodata)?;
         let sources = IpGroups::compile(config.source.into(), geodata)?;
         let locals = IpGroups::compile(config.local_ip.into(), geodata)?;
         let ports = PortMatcher::compile(config.port)?;
@@ -712,10 +1074,12 @@ impl Rule {
             .filter(|p| !p.is_empty())
             .map(Box::<str>::from)
             .collect();
-        let rule_sets: Box<[Box<str>]> = Vec::from(config.rule_set)
+        let raw_rule_sets: Vec<String> = Vec::from(config.rule_set);
+        let has_rule_set_input = raw_rule_sets.iter().any(|s| !s.is_empty());
+        let rule_sets: Box<[Arc<crate::srs::RuleSetEntry>]> = raw_rule_sets
             .into_iter()
             .filter(|s| !s.is_empty())
-            .map(Box::<str>::from)
+            .filter_map(|tag| rule_set_mgr.entry(&tag))
             .collect();
         let process = crate::process_match::ProcessMatcher::compile(
             config.process_name.into(),
@@ -739,16 +1103,13 @@ impl Rule {
         )?;
         // As Xray, a balancer is used only when no outbound is named.
         let tag = match (config.outbound_tag, config.balancer_tag) {
-            (outbound, _) if !outbound.is_empty() => Destination::Outbound(outbound),
-            (_, balancer) if !balancer.is_empty() => Destination::Balancer(balancer),
+            (outbound, _) if !outbound.is_empty() => Destination::Outbound(Arc::from(outbound)),
+            (_, balancer) if !balancer.is_empty() => Destination::Balancer(Arc::from(balancer)),
             _ if action.as_ref().is_some_and(|a| a.block_traffic) => Destination::Block,
             _ => bail!("routing rule names no outbound"),
         };
 
         let mut present_mask = 0u16;
-        if !ips.is_empty() {
-            present_mask |= FIELD_IP;
-        }
         if !sources.is_empty() {
             present_mask |= FIELD_SOURCE;
         }
@@ -782,7 +1143,7 @@ impl Rule {
         if !user_levels.is_any() && !user_levels.matches(0) {
             present_mask |= FIELD_USER_LEVEL;
         }
-        if !rule_sets.is_empty() {
+        if has_rule_set_input {
             present_mask |= FIELD_RULE_SET;
         }
         if !process.is_empty() {
@@ -791,35 +1152,61 @@ impl Rule {
 
         let raw_domains: Vec<String> = config.domain.into();
         let has_domain_input = !raw_domains.is_empty();
-        // Pure-domain rules that cannot be dynamically removed (anonymous & no webhook)
-        // absorb their exact/suffix patterns directly into the policy-wide DomainIndex,
-        // avoiding duplicate RAM and turning O(R) scans into one trie probe.
-        let absorb = domain_index.is_some()
+        let raw_ips: Vec<String> = config.ip.into();
+        let has_ip_input = !raw_ips.is_empty();
+
+        // Anonymous pure-IP rules without webhooks absorb directly into the policy-wide
+        // IpIntervalIndex, turning O(R_ip * log M) scans into one O(log M) lookup.
+        let absorb_ip = ip_index.is_some()
             && present_mask == 0
-            && has_domain_input
+            && user_levels.is_any()
+            && !has_domain_input
+            && has_ip_input
             && config.rule_tag.is_empty()
             && webhook.is_none()
             && global_ban.is_none();
-        let domains = if absorb {
+        let (ips, fully_ip_indexed) = IpGroups::compile_with_index(
+            raw_ips,
+            geodata,
+            if absorb_ip {
+                ip_index.map(|i| (i, rule_idx))
+            } else {
+                None
+            },
+        )?;
+        if fully_ip_indexed || !ips.is_empty() {
+            present_mask |= FIELD_IP;
+        }
+
+        // Pure-domain rules (including tagged rules; dynamic removal is handled via
+        // `removed_rules` + slot overflow in DomainTrie) absorb their exact/suffix
+        // patterns directly into the policy-wide DomainIndex.
+        let absorb_domain = domain_index.is_some()
+            && present_mask == 0
+            && user_levels.is_any()
+            && has_domain_input
+            && webhook.is_none()
+            && global_ban.is_none();
+        let domains = if absorb_domain {
             Domains::compile_with_index(raw_domains, geodata, domain_index.map(|i| (i, rule_idx)))?
         } else {
             Domains::compile(raw_domains, geodata)?
         };
-        if has_domain_input && (absorb || !domains.is_empty()) {
+        if has_domain_input && (absorb_domain || !domains.is_empty()) {
             present_mask |= FIELD_DOMAIN;
         }
         ensure!(
             present_mask != 0 || !user_levels.is_any(),
             "this rule has no effective fields"
         );
-        let fully_trie_owned = absorb && domains.is_empty();
+        let fully_trie_owned = absorb_domain && domains.is_empty();
 
-        Ok((
-            Self {
+        Ok(RuleCompileOutcome {
+            rule: Self {
                 rule_tag: config.rule_tag,
                 present_mask,
                 network_mask,
-                removed: false,
+                in_domain_index: absorb_domain,
                 ports,
                 source_ports,
                 local_ports,
@@ -841,7 +1228,8 @@ impl Rule {
                 tag,
             },
             fully_trie_owned,
-        ))
+            fully_ip_indexed,
+        })
     }
 
     #[inline]
@@ -942,9 +1330,61 @@ enum Pending {
     OnMiss { gen_before: u64 },
 }
 
+enum RouteStep {
+    Done {
+        tag: Arc<str>,
+        egress: Arc<Egress>,
+        action: Option<crate::tblocker::RuleAction>,
+        balancer: Option<Arc<str>>,
+        open: bool,
+        system_dns: bool,
+    },
+    Loopback(String),
+    NeedsDns {
+        pending: Pending,
+        dns: Option<Arc<Resolver>>,
+    },
+}
+
+enum TagRef<'a> {
+    Borrowed(&'a str),
+    Shared(Arc<str>),
+}
+
+impl AsRef<str> for TagRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(s) => s.as_ref(),
+        }
+    }
+}
+
+impl TagRef<'_> {
+    #[inline]
+    fn into_string(self) -> String {
+        self.as_ref().to_owned()
+    }
+}
+
+static NEXT_ROUTER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct CachedPolicy {
+    router_id: u64,
+    generation: u64,
+    policy: Arc<Policy>,
+}
+
+thread_local! {
+    static POLICY_CACHE: std::cell::RefCell<Option<CachedPolicy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub struct Router {
-    policy: RwLock<Policy>,
-    /// Monotonically incremented whenever `policy.rules` or the `Policy` snapshot changes.
+    router_id: u64,
+    policy: RwLock<Arc<Policy>>,
+    /// Monotonically incremented whenever `policy` is replaced or mutated.
     rules_gen: AtomicU64,
     allow: Option<Vec<SocketAddr>>,
     routing_events: tokio::sync::broadcast::Sender<RoutingEvent>,
@@ -956,27 +1396,44 @@ pub struct Router {
     system_dns: dns::SystemCache,
 }
 
+impl Drop for Router {
+    fn drop(&mut self) {
+        let id = self.router_id;
+        let _ = POLICY_CACHE.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.as_ref().is_some_and(|c| c.router_id == id)
+            {
+                *slot = None;
+            }
+        });
+    }
+}
+
 pub struct PreparedRouterPolicy(Policy);
 
+#[derive(Clone)]
 struct Policy {
     /// Tags of the inbounds that serve applications on this host.
     local: HashSet<String>,
-    default: String,
+    default: Arc<str>,
     resolve_before: bool,
     resolve_on_miss: bool,
     dns: Option<Arc<Resolver>>,
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
     observer: Option<Arc<Observer>>,
     has_portals: bool,
-    balancers: HashMap<String, Balancer>,
-    rules: Vec<Rule>,
-    domain_index: DomainTrie<u32>,
-    /// Indices into `rules` of active rules not fully owned by `domain_index`.
+    balancers: Arc<HashMap<Arc<str>, Balancer>>,
+    rules: Vec<Arc<Rule>>,
+    removed_rules: Vec<bool>,
+    domain_index: Arc<DomainTrie<u32>>,
+    has_removed_trie_rules: bool,
+    ip_index: Arc<IpIntervalIndex>,
+    /// Indices into `rules` of active rules not fully owned by `domain_index` or `ip_index`.
     non_trie_rules: Vec<u32>,
-    /// Indices into `rules` of active rules that carry a destination `ip` condition.
+    /// Indices into `rules` of active non-indexed rules that carry a destination `ip` condition.
     ip_rules: Vec<u32>,
     rule_sets: Arc<crate::srs::RuleSetManager>,
-    outbounds: HashMap<String, Arc<Egress>>,
+    outbounds: HashMap<Arc<str>, Arc<Egress>>,
 }
 
 impl Policy {
@@ -985,6 +1442,11 @@ impl Policy {
             dns.set_fakedns(fakedns.clone());
         }
         self.fakedns = Some(fakedns);
+    }
+
+    #[inline]
+    fn has_ip_rules(&self) -> bool {
+        !self.ip_rules.is_empty() || !self.ip_index.is_empty()
     }
 
     #[inline]
@@ -1015,22 +1477,36 @@ impl Policy {
                 .as_ref()
                 .and_then(|p| p.package_name.as_deref()),
         };
-        rule.rule_sets
-            .iter()
-            .any(|tag| self.rule_sets.matches(tag, &srs_query))
+        rule.rule_sets.iter().any(|entry| entry.matches(&srs_query))
     }
 
     #[inline]
     fn trie_hit(&self, query: &Query<'_>) -> Option<usize> {
-        query
-            .domain_lower
-            .and_then(|d| self.domain_index.search_min_normalized(d))
-            .map(|i| i as usize)
+        let d = query.domain_lower?;
+        if !self.has_removed_trie_rules {
+            self.domain_index
+                .search_min_normalized(d)
+                .map(|i| i as usize)
+        } else {
+            self.domain_index
+                .search_min_filtered(d, |idx| !self.removed_rules[idx as usize])
+                .map(|i| i as usize)
+        }
+    }
+
+    #[inline]
+    fn min_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
     }
 
     fn match_direct(&self, query: &Query<'_>, ip: Option<IpAddr>) -> Option<usize> {
-        let trie_hit = self.trie_hit(query);
-        let ceiling = trie_hit.unwrap_or(usize::MAX);
+        let domain_hit = self.trie_hit(query);
+        let ip_hit = ip.and_then(|addr| self.ip_index.search(addr));
+        let indexed_hit = Self::min_opt(domain_hit, ip_hit);
+        let ceiling = indexed_hit.unwrap_or(usize::MAX);
         for &idx in &self.non_trie_rules {
             let idx = idx as usize;
             if idx >= ceiling {
@@ -1048,25 +1524,34 @@ impl Policy {
                 return Some(idx);
             }
         }
-        trie_hit
+        indexed_hit
     }
 
-    fn match_ip_pass(&self, query: &Query<'_>, addrs: &[SocketAddr]) -> Option<usize> {
-        if addrs.is_empty() || self.ip_rules.is_empty() {
+    fn match_ip_pass(&self, query: &Query<'_>, ips: &[IpAddr]) -> Option<usize> {
+        if ips.is_empty() || !self.has_ip_rules() {
             return None;
         }
+        let ip_index_hit = if self.ip_index.is_empty() {
+            None
+        } else {
+            ips.iter().filter_map(|&ip| self.ip_index.search(ip)).min()
+        };
+        let ceiling = ip_index_hit.unwrap_or(usize::MAX);
         for &idx in &self.ip_rules {
             let idx = idx as usize;
+            if idx >= ceiling {
+                break;
+            }
             let rule = &self.rules[idx];
             if rule.matches_metadata(query)
-                && addrs.iter().any(|a| {
-                    rule.ips.matches(a.ip()) && self.matches_rule_sets(rule, query, Some(a.ip()))
+                && ips.iter().any(|&ip| {
+                    rule.ips.matches(ip) && self.matches_rule_sets(rule, query, Some(ip))
                 })
             {
                 return Some(idx);
             }
         }
-        None
+        ip_index_hit
     }
 
     fn match_on_demand_pass(
@@ -1076,59 +1561,161 @@ impl Policy {
         trie_hit: Option<usize>,
         resolved_ips: Option<&[IpAddr]>,
     ) -> OnDemandStep {
-        let ceiling = trie_hit.unwrap_or(usize::MAX);
         let start = self
             .non_trie_rules
             .partition_point(|&i| (i as usize) < resume_rule_idx);
-        for &idx in &self.non_trie_rules[start..] {
-            let idx = idx as usize;
-            if idx >= ceiling {
-                break;
-            }
-            let rule = &self.rules[idx];
-            if !rule.matches_metadata(query) {
-                continue;
-            }
-            if rule.present_mask & FIELD_IP == 0 {
-                if self.matches_rule_sets(rule, query, None) {
-                    return OnDemandStep::Matched(Some(idx));
+        if let Some(ips) = resolved_ips {
+            let ip_index_hit = if self.ip_index.is_empty() {
+                None
+            } else {
+                ips.iter().filter_map(|&ip| self.ip_index.search(ip)).min()
+            };
+            let indexed_hit = Self::min_opt(trie_hit, ip_index_hit);
+            let ceiling = indexed_hit.unwrap_or(usize::MAX);
+            for &idx in &self.non_trie_rules[start..] {
+                let idx = idx as usize;
+                if idx >= ceiling {
+                    break;
                 }
-                continue;
-            }
-            if let Some(ips) = resolved_ips {
+                let rule = &self.rules[idx];
+                if !rule.matches_metadata(query) {
+                    continue;
+                }
+                if rule.present_mask & FIELD_IP == 0 {
+                    if self.matches_rule_sets(rule, query, None) {
+                        return OnDemandStep::Matched(Some(idx));
+                    }
+                    continue;
+                }
                 if ips.iter().any(|&ip| {
                     rule.ips.matches(ip) && self.matches_rule_sets(rule, query, Some(ip))
                 }) {
                     return OnDemandStep::Matched(Some(idx));
                 }
-            } else {
+            }
+            OnDemandStep::Matched(indexed_hit)
+        } else {
+            let first_indexed_ip = self.ip_index.min_rule_idx();
+            let scan_limit = Self::min_opt(trie_hit, first_indexed_ip).unwrap_or(usize::MAX);
+            for &idx in &self.non_trie_rules[start..] {
+                let idx = idx as usize;
+                if idx >= scan_limit {
+                    break;
+                }
+                let rule = &self.rules[idx];
+                if !rule.matches_metadata(query) {
+                    continue;
+                }
+                if rule.present_mask & FIELD_IP == 0 {
+                    if self.matches_rule_sets(rule, query, None) {
+                        return OnDemandStep::Matched(Some(idx));
+                    }
+                    continue;
+                }
                 return OnDemandStep::NeedsDns {
                     resume_rule_idx: idx,
                 };
             }
+            if let Some(ip_idx) = first_indexed_ip
+                && ip_idx < trie_hit.unwrap_or(usize::MAX)
+            {
+                return OnDemandStep::NeedsDns {
+                    resume_rule_idx: ip_idx,
+                };
+            }
+            OnDemandStep::Matched(trie_hit)
         }
-        OnDemandStep::Matched(trie_hit)
     }
 }
 
 pub struct Route {
-    pub tag: String,
+    pub tag: Arc<str>,
     pub target: Target,
     pub egress: Arc<Egress>,
     pub addresses: Vec<SocketAddr>,
     /// Balancer tag that selected this route, if any (used for reactive failover).
-    pub balancer: Option<String>,
+    pub balancer: Option<Arc<str>>,
 }
 
 impl Router {
+    /// Lock-free borrowed view of the current `Policy` validated by `rules_gen`.
+    /// Borrows `&cached.policy` directly from `POLICY_CACHE` without cloning
+    /// `Arc<Policy>` on the hot path; falls back to a single `RwLock::read` only
+    /// when `rules_gen` changes.
+    #[inline]
+    fn with_policy<R>(&self, f: impl FnOnce(u64, &Policy) -> R) -> R {
+        let generation = self.rules_gen.load(Acquire);
+        let id = self.router_id;
+        POLICY_CACHE.with(|cell| {
+            if let Ok(borrow) = cell.try_borrow()
+                && let Some(cached) = borrow.as_ref()
+                && cached.router_id == id
+                && cached.generation == generation
+            {
+                return f(generation, &cached.policy);
+            }
+            let (fresh_gen, fresh_policy) = {
+                let guard = self.policy.read().unwrap();
+                let g = self.rules_gen.load(Acquire);
+                (g, Arc::clone(&*guard))
+            };
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                *borrow = Some(CachedPolicy {
+                    router_id: id,
+                    generation: fresh_gen,
+                    policy: Arc::clone(&fresh_policy),
+                });
+            }
+            f(fresh_gen, &fresh_policy)
+        })
+    }
+
+    /// Lock-free owned snapshot of the current `Policy` (test helper).
+    #[cfg(test)]
+    #[inline]
+    fn load_policy(&self) -> (u64, Arc<Policy>) {
+        let generation = self.rules_gen.load(Acquire);
+        let id = self.router_id;
+        POLICY_CACHE.with(|cell| {
+            if let Ok(borrow) = cell.try_borrow()
+                && let Some(cached) = borrow.as_ref()
+                && cached.router_id == id
+                && cached.generation == generation
+            {
+                return (generation, Arc::clone(&cached.policy));
+            }
+            let (fresh_gen, fresh_policy) = {
+                let guard = self.policy.read().unwrap();
+                let g = self.rules_gen.load(Acquire);
+                (g, Arc::clone(&*guard))
+            };
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                *borrow = Some(CachedPolicy {
+                    router_id: id,
+                    generation: fresh_gen,
+                    policy: Arc::clone(&fresh_policy),
+                });
+            }
+            (fresh_gen, fresh_policy)
+        })
+    }
+
+    fn mutate_policy<R>(&self, f: impl FnOnce(&mut Policy) -> R) -> R {
+        let mut guard = self.policy.write().unwrap();
+        let res = f(Arc::make_mut(&mut *guard));
+        self.rules_gen.fetch_add(1, Release);
+        res
+    }
+
     pub fn reset_connections(&self) {
-        let policy = self.policy.read().unwrap();
-        for egress in policy.outbounds.values() {
-            egress.reset_connections();
-        }
-        if let Some(dns) = &policy.dns {
-            dns.reset_pools();
-        }
+        self.with_policy(|_, policy| {
+            for egress in policy.outbounds.values() {
+                egress.reset_connections();
+            }
+            if let Some(dns) = &policy.dns {
+                dns.reset_pools();
+            }
+        });
     }
 
     /// Fast Rebind handler triggered on OS network / route / IP changes or
@@ -1136,43 +1723,44 @@ impl Router {
     pub fn on_network_changed(&self) {
         // Another network may well have another resolver and other answers.
         self.system_dns.clear();
-        let policy = self.policy.read().unwrap();
-        for egress in policy.outbounds.values() {
-            egress.on_network_changed();
-        }
-        if let Some(dns) = &policy.dns {
-            dns.on_network_changed();
-        }
+        self.with_policy(|_, policy| {
+            for egress in policy.outbounds.values() {
+                egress.on_network_changed();
+            }
+            if let Some(dns) = &policy.dns {
+                dns.on_network_changed();
+            }
+        });
     }
 
     pub fn has_reverse_portals(&self) -> bool {
-        self.policy.read().unwrap().has_portals
+        self.with_policy(|_, policy| policy.has_portals)
     }
 
     pub fn reverse_portal(&self, tag: &str) -> Option<Arc<crate::reverse::Portal>> {
-        let policy = self.policy.read().unwrap();
-        match policy.outbounds.get(tag)?.as_ref() {
+        self.with_policy(|_, policy| match policy.outbounds.get(tag)?.as_ref() {
             Egress::ReversePortal(portal) => Some(portal.clone()),
             _ => None,
-        }
+        })
     }
 
     pub(crate) fn add_vless_portal(&self, tag: &str) -> Result<()> {
-        let mut policy = self.policy.write().unwrap();
-        if let Some(egress) = policy.outbounds.get(tag) {
-            ensure!(
-                matches!(egress.as_ref(), Egress::ReversePortal(p) if p.is_vless()),
-                "reverse tag conflicts with outbound"
-            );
-        } else {
-            policy.outbounds.insert(
-                tag.to_owned(),
-                Arc::new(Egress::ReversePortal(crate::reverse::Portal::vless(
-                    tag.to_owned(),
-                ))),
-            );
-        }
-        Ok(())
+        self.mutate_policy(|policy| {
+            if let Some(egress) = policy.outbounds.get(tag) {
+                ensure!(
+                    matches!(egress.as_ref(), Egress::ReversePortal(p) if p.is_vless()),
+                    "reverse tag conflicts with outbound"
+                );
+            } else {
+                policy.outbounds.insert(
+                    Arc::from(tag),
+                    Arc::new(Egress::ReversePortal(crate::reverse::Portal::vless(
+                        tag.to_owned(),
+                    ))),
+                );
+            }
+            Ok(())
+        })
     }
 
     /// Called under State::mutations after removing an account or listener.
@@ -1191,21 +1779,30 @@ impl Router {
                 );
             }
         }
-        self.policy.write().unwrap().outbounds.retain(|tag, e| {
-            !matches!(e.as_ref(), Egress::ReversePortal(p) if p.is_vless()) || live.contains(tag)
+        self.mutate_policy(|policy| {
+            policy.outbounds.retain(|tag, e| {
+                !matches!(e.as_ref(), Egress::ReversePortal(p) if p.is_vless())
+                    || live.contains(tag.as_ref())
+            });
         });
     }
 
     pub fn insert_local(&self, tag: String) {
-        self.policy.write().unwrap().local.insert(tag);
+        self.mutate_policy(|policy| {
+            policy.local.insert(tag);
+        });
     }
 
     pub fn remove_local(&self, tag: &str) {
-        self.policy.write().unwrap().local.remove(tag);
+        self.mutate_policy(|policy| {
+            policy.local.remove(tag);
+        });
     }
 
     pub fn set_local(&self, local: HashSet<String>) {
-        self.policy.write().unwrap().local = local;
+        self.mutate_policy(|policy| {
+            policy.local = local;
+        });
     }
 
     pub fn observer_changed(&self) -> Arc<tokio::sync::Notify> {
@@ -1234,19 +1831,19 @@ impl Router {
     ) -> Result<Policy> {
         let has_portals = portals.iter().any(|p| !p.is_vless());
         // As Xray: with no outbound there is no default handler and traffic is dropped.
-        let default = outbounds
+        let default: Arc<str> = outbounds
             .first()
-            .map(|o| o.tag.clone())
+            .map(|o| Arc::from(o.tag.as_str()))
             .or_else(|| {
                 portals
                     .iter()
                     .find(|p| !p.is_vless())
-                    .map(|p| p.tag().to_string())
+                    .map(|p| Arc::from(p.tag()))
             })
-            .unwrap_or_default();
-        let mut handlers = HashMap::new();
+            .unwrap_or_else(|| Arc::from(""));
+        let mut handlers: HashMap<Arc<str>, Arc<Egress>> = HashMap::new();
         for outbound in outbounds {
-            let tag = outbound.tag.clone();
+            let tag: Arc<str> = Arc::from(outbound.tag.as_str());
             let egress = Arc::new(
                 Egress::compile(outbound).with_context(|| format!("configure outbound {tag}"))?,
             );
@@ -1256,7 +1853,7 @@ impl Router {
             );
         }
         for portal in portals {
-            let tag = portal.tag().to_string();
+            let tag: Arc<str> = Arc::from(portal.tag());
             ensure!(
                 handlers
                     .insert(tag, Arc::new(Egress::ReversePortal(portal)))
@@ -1280,7 +1877,9 @@ impl Router {
         };
         let dns = dns.map(Arc::new);
         let mut domain_index = DomainTrie::new();
-        let mut rules = Vec::new();
+        let mut ip_index_builder = IpIntervalIndexBuilder::default();
+        let mut rules: Vec<Arc<Rule>> = Vec::new();
+        let mut removed_rules: Vec<bool> = Vec::new();
         let mut non_trie_rules = Vec::new();
         let mut ip_rules = Vec::new();
         for rule_cfg in config
@@ -1290,40 +1889,50 @@ impl Router {
             .filter(|rule| rule.enabled.unwrap_or(true))
         {
             let rule_idx = u32::try_from(rules.len()).context("routing rule count overflow")?;
-            let (rule, fully_trie_owned) =
-                Rule::compile(rule_cfg, rule_idx, &mut geodata, Some(&mut domain_index))?;
-            if !fully_trie_owned {
+            let outcome = Rule::compile(
+                rule_cfg,
+                rule_idx,
+                &mut geodata,
+                Some(&mut domain_index),
+                Some(&mut ip_index_builder),
+                &rule_sets,
+            )?;
+            if !outcome.fully_trie_owned && !outcome.fully_ip_indexed {
                 non_trie_rules.push(rule_idx);
             }
-            if rule.present_mask & FIELD_IP != 0 {
+            if (outcome.rule.present_mask & FIELD_IP != 0) && !outcome.fully_ip_indexed {
                 ip_rules.push(rule_idx);
             }
-            rules.push(rule);
+            rules.push(Arc::new(outcome.rule));
+            removed_rules.push(false);
         }
         domain_index.seal();
-        let mut balancers = HashMap::new();
+        let ip_index = Arc::new(ip_index_builder.build());
+        let mut balancers: HashMap<Arc<str>, Balancer> = HashMap::new();
+        let handler_tags: Vec<String> = handlers.keys().map(|k| k.to_string()).collect();
         for balancer in config.balancers {
-            let (tag, balancer) = Balancer::compile(balancer, handlers.keys())?;
+            let (tag, balancer) = Balancer::compile(balancer, handler_tags.iter())?;
             ensure!(
-                balancers.insert(tag, balancer).is_none(),
+                balancers.insert(Arc::from(tag), balancer).is_none(),
                 "duplicate balancer tag"
             );
         }
         for rule in &rules {
             match &rule.tag {
                 Destination::Outbound(tag) => ensure!(
-                    handlers.contains_key(tag),
+                    handlers.contains_key(tag.as_ref()),
                     "rule references an unknown outbound or balancer"
                 ),
-                Destination::Balancer(tag) => {
-                    ensure!(balancers.contains_key(tag), "balancer {tag:?} not found")
-                }
+                Destination::Balancer(tag) => ensure!(
+                    balancers.contains_key(tag.as_ref()),
+                    "balancer {tag:?} not found"
+                ),
                 Destination::Block => {}
             }
         }
         for tag in handlers.keys() {
             let mut seen = HashSet::new();
-            let mut current = tag.as_str();
+            let mut current = tag.as_ref();
             while let Some(next) = handlers.get(current).and_then(|e| e.dialer_proxy()) {
                 ensure!(
                     handlers.contains_key(next),
@@ -1343,18 +1952,17 @@ impl Router {
                 "ipondemand" => (true, false),
                 _ => (false, false),
             };
-        let observer_tags: Vec<String> = handlers.keys().cloned().collect();
         let observer = match (observatory, burst_observatory) {
             (Some(obs), Some(burst)) => Some(Arc::new(Observer::both(
-                Observatory::new(obs, &observer_tags),
-                crate::balancer::BurstObservatory::new(burst, &observer_tags)?,
+                Observatory::new(obs, &handler_tags),
+                crate::balancer::BurstObservatory::new(burst, &handler_tags)?,
             ))),
             (Some(obs), None) => Some(Arc::new(Observer::Observatory(Observatory::new(
                 obs,
-                &observer_tags,
+                &handler_tags,
             )))),
             (None, Some(burst)) => Some(Arc::new(Observer::Burst(
-                crate::balancer::BurstObservatory::new(burst, &observer_tags)?,
+                crate::balancer::BurstObservatory::new(burst, &handler_tags)?,
             ))),
             (None, None) => None,
         };
@@ -1367,9 +1975,12 @@ impl Router {
             fakedns,
             observer,
             has_portals,
-            balancers,
+            balancers: Arc::new(balancers),
             rules,
-            domain_index,
+            removed_rules,
+            domain_index: Arc::new(domain_index),
+            has_removed_trie_rules: false,
+            ip_index,
             non_trie_rules,
             ip_rules,
             rule_sets,
@@ -1396,7 +2007,8 @@ impl Router {
         )?;
         let (routing_events, _) = tokio::sync::broadcast::channel(256);
         Ok(Self {
-            policy: RwLock::new(policy),
+            router_id: NEXT_ROUTER_ID.fetch_add(1, Relaxed),
+            policy: RwLock::new(Arc::new(policy)),
             rules_gen: AtomicU64::new(0),
             allow,
             routing_events,
@@ -1437,8 +2049,8 @@ impl Router {
     /// Atomically swaps in a prepared policy snapshot and wakes the observatory supervisor.
     pub fn apply_reload(&self, prepared: PreparedRouterPolicy) {
         let mut next = prepared.0;
-        let mut policy = self.policy.write().unwrap();
-        if let Some(live) = &policy.fakedns {
+        let mut guard = self.policy.write().unwrap();
+        if let Some(live) = &guard.fakedns {
             let replacement = next.fakedns.take().map(|fresh| {
                 // Rebind the unpublished resolver before taking its pool table.
                 next.set_fakedns(live.clone());
@@ -1450,20 +2062,20 @@ impl Router {
         // independently tears down workers for removed/retagged accounts.
         for (tag, egress) in &mut next.outbounds {
             if matches!(egress.as_ref(), Egress::ReversePortal(p) if p.is_vless())
-                && let Some(old) = policy.outbounds.get(tag)
+                && let Some(old) = guard.outbounds.get(tag.as_ref())
                 && matches!(old.as_ref(), Egress::ReversePortal(p) if p.is_vless())
             {
                 *egress = old.clone();
             }
         }
-        *policy = next;
+        *guard = Arc::new(next);
         self.rules_gen.fetch_add(1, Release);
-        drop(policy);
+        drop(guard);
         self.observer_changed.notify_waiters();
     }
 
     pub fn dns_resolver(&self) -> Option<Arc<Resolver>> {
-        self.policy.read().unwrap().dns.clone()
+        self.with_policy(|_, policy| policy.dns.clone())
     }
 
     pub fn rule_sets(&self) -> Arc<crate::srs::RuleSetManager> {
@@ -1471,16 +2083,16 @@ impl Router {
     }
 
     pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
-        self.policy.write().unwrap().set_fakedns(fakedns);
+        self.mutate_policy(|policy| policy.set_fakedns(fakedns));
     }
 
     #[cfg(test)]
     pub fn fakedns(&self) -> Option<Arc<crate::fakedns::FakeDns>> {
-        self.policy.read().unwrap().fakedns.clone()
+        self.with_policy(|_, policy| policy.fakedns.clone())
     }
 
     pub fn fakedns_lookup(&self, ip: IpAddr) -> Option<String> {
-        self.policy.read().unwrap().fakedns.as_ref()?.lookup(ip)
+        self.with_policy(|_, policy| policy.fakedns.as_ref()?.lookup(ip))
     }
 
     pub async fn resolve(
@@ -1489,56 +2101,61 @@ impl Router {
         configured: bool,
         ipv4_only: bool,
     ) -> Result<Vec<SocketAddr>> {
-        if let Host::Name(name) = &target.host {
-            let dns = if configured {
-                self.policy.read().unwrap().dns.clone()
-            } else {
-                None
-            };
-            if let Some(dns) = dns {
-                let ips = dns
-                    .lookup(
-                        name,
-                        ipv4_only,
-                        |tag, address| self.direct_dns(tag, address, "udp"),
-                        |tag, address| self.direct_dns(tag, address, "tcp"),
-                    )
-                    .await?;
-                return Ok(ips
+        match &target.host {
+            Host::Ip(ip) => {
+                if ipv4_only && !ip.is_ipv4() {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![SocketAddr::new(*ip, target.port)])
+            }
+            Host::Name(name) => {
+                let dns = if configured {
+                    self.with_policy(|_, policy| policy.dns.clone())
+                } else {
+                    None
+                };
+                let ips = self.resolve_ips_with_dns(name, dns, ipv4_only).await?;
+                Ok(ips
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, target.port))
-                    .collect());
+                    .collect())
             }
         }
-        let mut addresses = match &target.host {
-            Host::Name(name) => self.system_lookup(name, target.port).await?,
-            Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
-        };
-        if ipv4_only {
-            addresses.retain(SocketAddr::is_ipv4);
-        }
-        Ok(addresses)
     }
 
-    /// `getaddrinfo` through [`dns::SystemCache`]: a burst of connections to one
-    /// name costs one lookup, failures included.
-    async fn system_lookup(&self, name: &str, port: u16) -> Result<Vec<SocketAddr>> {
-        if let Some(ips) = self.system_dns.get(name) {
-            ensure!(!ips.is_empty(), "failed to resolve {name} (cached)");
-            return Ok(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
+    /// Resolves a hostname directly to `Vec<IpAddr>` without an intermediate
+    /// `Vec<SocketAddr>` round-trip.
+    async fn resolve_ips_with_dns(
+        &self,
+        name: &str,
+        dns: Option<Arc<Resolver>>,
+        ipv4_only: bool,
+    ) -> Result<Vec<IpAddr>> {
+        if let Some(dns) = dns {
+            return dns
+                .lookup(
+                    name,
+                    ipv4_only,
+                    |tag, address| self.direct_dns(tag, address, "udp"),
+                    |tag, address| self.direct_dns(tag, address, "tcp"),
+                )
+                .await;
         }
-        match lookup_host((name, port)).await {
-            Ok(addresses) => {
-                let addresses: Vec<SocketAddr> = addresses.collect();
-                let ips: Vec<IpAddr> = addresses.iter().map(SocketAddr::ip).collect();
-                self.system_dns.insert(name, Some(&ips));
-                Ok(addresses)
-            }
-            Err(error) => {
-                self.system_dns.insert(name, None);
-                Err(error.into())
-            }
+        let mut ips = self.system_lookup_ips(name).await?;
+        if ipv4_only {
+            ips.retain(IpAddr::is_ipv4);
         }
+        Ok(ips)
+    }
+
+    /// `getaddrinfo` through [`dns::SystemCache`]: singleflight-deduplicated,
+    /// concurrency-bounded, and timeout-bounded; failures are cached briefly too.
+    async fn system_lookup_ips(&self, name: &str) -> Result<Vec<IpAddr>> {
+        let ips = self
+            .system_dns
+            .resolve(name, dns::SYSTEM_LOOKUP_TIMEOUT)
+            .await?;
+        Ok(ips.to_vec())
     }
 
     /// The addresses to dial a server at, as an outbound's `domainStrategy` says.
@@ -1547,7 +2164,7 @@ impl Router {
         if !strategy.resolves() || !matches!(target.host, Host::Name(_)) {
             return self.resolve(target, false, false).await;
         }
-        let has_dns = self.policy.read().unwrap().dns.is_some();
+        let has_dns = self.with_policy(|_, policy| policy.dns.is_some());
         match self
             .resolve(target, true, strategy.ipv4_only())
             .await
@@ -1567,46 +2184,65 @@ impl Router {
         address: SocketAddr,
         network: &str,
     ) -> Option<crate::address::Options> {
-        let policy = self.policy.read().unwrap();
-        let query = Query {
-            domain_lower: None,
-            dst_port: address.port(),
-            source: None,
-            source_port: 0,
-            local: None,
-            local_port: 0,
-            route: 0,
-            user_level: 0,
-            network_bit: network_bit(network),
-            inbound,
-            user: "",
-            protocol: "",
-            process: None,
-        };
-        let rule = policy
-            .match_direct(&query, Some(address.ip()))
-            .and_then(|idx| policy.rules.get(idx));
-        let tag = self.destination(&policy, rule);
-        match policy.outbounds.get(tag.as_ref()).map(Arc::as_ref) {
-            Some(Egress::Direct(direct)) => Some(direct.dial_options()),
-            _ => None,
-        }
+        self.with_policy(|_, policy| {
+            let query = Query {
+                domain_lower: None,
+                dst_port: address.port(),
+                source: None,
+                source_port: 0,
+                local: None,
+                local_port: 0,
+                route: 0,
+                user_level: 0,
+                network_bit: network_bit(network),
+                inbound,
+                user: "",
+                protocol: "",
+                process: None,
+            };
+            let rule = policy
+                .match_direct(&query, Some(address.ip()))
+                .and_then(|idx| policy.rules.get(idx).map(Arc::as_ref));
+            let tag = self.destination(policy, rule);
+            match policy.outbounds.get(tag.as_ref()).map(Arc::as_ref) {
+                Some(Egress::Direct(direct)) => Some(direct.dial_options()),
+                _ => None,
+            }
+        })
     }
 
     /// The outbound a matched rule names; the default one without a rule, or
     /// when a balancer has nothing to offer.
-    fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> Cow<'a, str> {
+    fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> TagRef<'a> {
         match rule.map(|rule| &rule.tag) {
-            Some(Destination::Outbound(tag)) => Cow::Borrowed(tag.as_str()),
-            Some(Destination::Balancer(tag)) => match policy.balancers.get(tag) {
+            Some(Destination::Outbound(tag)) => TagRef::Borrowed(tag.as_ref()),
+            Some(Destination::Balancer(tag)) => match policy.balancers.get(tag.as_ref()) {
                 Some(balancer) => balancer
-                    .pick(policy.observer.as_deref(), self.active_hints())
-                    .map(Cow::Owned)
-                    .unwrap_or_else(|| Cow::Borrowed(policy.default.as_str())),
-                None => Cow::Borrowed("block"),
+                    .pick_arc(policy.observer.as_deref(), self.active_hints())
+                    .map(TagRef::Shared)
+                    .unwrap_or_else(|| TagRef::Borrowed(policy.default.as_ref())),
+                None => TagRef::Borrowed("block"),
             },
-            Some(Destination::Block) => Cow::Borrowed("block"),
-            None => Cow::Borrowed(policy.default.as_str()),
+            Some(Destination::Block) => TagRef::Borrowed("block"),
+            None => TagRef::Borrowed(policy.default.as_ref()),
+        }
+    }
+
+    /// Like [`Self::destination`], returning a shared `Arc<str>` with zero heap
+    /// allocation so tags can leave a `with_policy` closure cheaply.
+    fn destination_arc(&self, policy: &Policy, rule: Option<&Rule>) -> Arc<str> {
+        static BLOCK_TAG: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+        let block = || Arc::clone(BLOCK_TAG.get_or_init(|| Arc::from("block")));
+        match rule.map(|rule| &rule.tag) {
+            Some(Destination::Outbound(tag)) => Arc::clone(tag),
+            Some(Destination::Balancer(tag)) => match policy.balancers.get(tag.as_ref()) {
+                Some(balancer) => balancer
+                    .pick_arc(policy.observer.as_deref(), self.active_hints())
+                    .unwrap_or_else(|| Arc::clone(&policy.default)),
+                None => block(),
+            },
+            Some(Destination::Block) => block(),
+            None => Arc::clone(&policy.default),
         }
     }
 
@@ -1637,76 +2273,88 @@ impl Router {
             protocol: protocol.unwrap_or(""),
             process: None,
         };
-        let policy = self.policy.read().unwrap();
-        let matched = policy.match_direct(&query, ip);
-        let rule = matched.and_then(|idx| policy.rules.get(idx));
-        let is_blackhole = matches!(rule.map(|r| &r.tag), Some(Destination::Block))
-            || matches!(rule.map(|r| &r.tag), Some(Destination::Balancer(b)) if !policy.balancers.contains_key(b));
-        let tag = self.destination(&policy, rule).into_owned();
-        (tag, is_blackhole)
+        self.with_policy(|_, policy| {
+            let matched = policy.match_direct(&query, ip);
+            let rule = matched.and_then(|idx| policy.rules.get(idx).map(Arc::as_ref));
+            let is_blackhole = matches!(rule.map(|r| &r.tag), Some(Destination::Block))
+                || matches!(rule.map(|r| &r.tag), Some(Destination::Balancer(b)) if !policy.balancers.contains_key(b.as_ref()));
+            let tag = self.destination(policy, rule).into_string();
+            (tag, is_blackhole)
+        })
     }
 
     pub fn balancer_info(&self, tag: &str) -> Result<(Option<String>, Vec<String>)> {
-        let policy = self.policy.read().unwrap();
-        let balancer = policy
-            .balancers
-            .get(tag)
-            .with_context(|| format!("unknown balancer {tag:?}"))?;
-        Ok((
-            balancer.override_target(),
-            balancer.principle_targets(policy.observer.as_deref(), self.active_hints()),
-        ))
+        self.with_policy(|_, policy| {
+            let balancer = policy
+                .balancers
+                .get(tag)
+                .with_context(|| format!("unknown balancer {tag:?}"))?;
+            Ok((
+                balancer.override_target(),
+                balancer.principle_targets(policy.observer.as_deref(), self.active_hints()),
+            ))
+        })
     }
 
     pub fn override_balancer_target(&self, balancer_tag: &str, target: &str) -> Result<()> {
-        let policy = self.policy.read().unwrap();
-        let balancer = policy
-            .balancers
-            .get(balancer_tag)
-            .with_context(|| format!("unknown balancer {balancer_tag:?}"))?;
-        if !target.is_empty() {
-            ensure!(
-                policy.outbounds.contains_key(target),
-                "unknown outbound {target:?}"
-            );
-        }
-        balancer.set_override(if target.is_empty() {
-            None
-        } else {
-            Some(target.to_owned())
-        });
-        Ok(())
+        self.with_policy(|_, policy| {
+            let balancer = policy
+                .balancers
+                .get(balancer_tag)
+                .with_context(|| format!("unknown balancer {balancer_tag:?}"))?;
+            if !target.is_empty() {
+                ensure!(
+                    policy.outbounds.contains_key(target),
+                    "unknown outbound {target:?}"
+                );
+            }
+            balancer.set_override(if target.is_empty() {
+                None
+            } else {
+                Some(target.to_owned())
+            });
+            Ok(())
+        })
     }
 
     pub fn remove_rule(&self, rule_tag: &str) -> bool {
         if rule_tag.is_empty() {
             return false;
         }
-        let mut policy = self.policy.write().unwrap();
-        let policy = &mut *policy;
-        let mut removed_any = false;
-        for rule in &mut policy.rules {
-            if !rule.removed && rule.rule_tag == rule_tag {
-                rule.removed = true;
-                removed_any = true;
+        let mut guard = self.policy.write().unwrap();
+        let has_match = guard
+            .rules
+            .iter()
+            .enumerate()
+            .any(|(i, rule)| !guard.removed_rules[i] && rule.rule_tag == rule_tag);
+        if !has_match {
+            return false;
+        }
+        let policy = Arc::make_mut(&mut *guard);
+        for (i, rule) in policy.rules.iter().enumerate() {
+            if !policy.removed_rules[i] && rule.rule_tag == rule_tag {
+                policy.removed_rules[i] = true;
+                if rule.in_domain_index {
+                    policy.has_removed_trie_rules = true;
+                }
             }
         }
-        if removed_any {
-            let rules = &policy.rules;
-            policy
-                .non_trie_rules
-                .retain(|&idx| !rules[idx as usize].removed);
-            policy.ip_rules.retain(|&idx| !rules[idx as usize].removed);
-            self.rules_gen.fetch_add(1, Release);
-        }
-        removed_any
+        let removed_flags = &policy.removed_rules;
+        policy
+            .non_trie_rules
+            .retain(|&idx| !removed_flags[idx as usize]);
+        policy.ip_rules.retain(|&idx| !removed_flags[idx as usize]);
+        self.rules_gen.fetch_add(1, Release);
+        true
     }
 
     pub(crate) fn add_rules(&self, configs: Vec<RuleConfig>, should_append: bool) -> Result<()> {
         // Compile before locking: reading geodata takes long enough that holding
         // the write lock would stall routing on every worker thread.
+        let rule_sets = self.with_policy(|_, policy| policy.rule_sets.clone());
         let mut geodata = Geodata::shared();
         let mut domain_index = DomainTrie::new();
+        let mut ip_index_builder = IpIntervalIndexBuilder::default();
         let mut compiled = Vec::new();
         for cfg in configs
             .into_iter()
@@ -1714,21 +2362,28 @@ impl Router {
             .filter(|r| r.enabled.unwrap_or(true))
         {
             let rule_idx = u32::try_from(compiled.len()).context("routing rule count overflow")?;
-            // Only a replaced policy gets a fresh domain index to absorb into.
-            let index = (!should_append).then_some(&mut domain_index);
-            compiled.push(Rule::compile(cfg, rule_idx, &mut geodata, index)?);
+            // Only a replaced policy gets fresh policy-wide domain/IP indices to absorb into.
+            let dom_idx = (!should_append).then_some(&mut domain_index);
+            let ip_idx = (!should_append).then_some(&mut ip_index_builder);
+            compiled.push(Rule::compile(
+                cfg,
+                rule_idx,
+                &mut geodata,
+                dom_idx,
+                ip_idx,
+                &rule_sets,
+            )?);
         }
 
-        let mut policy = self.policy.write().unwrap();
-        let policy = &mut *policy;
-        for (rule, _) in &compiled {
-            match &rule.tag {
+        let mut guard = self.policy.write().unwrap();
+        for outcome in &compiled {
+            match &outcome.rule.tag {
                 Destination::Outbound(tag) => ensure!(
-                    policy.outbounds.contains_key(tag),
+                    guard.outbounds.contains_key(tag.as_ref()),
                     "rule references unknown outbound {tag:?}"
                 ),
                 Destination::Balancer(tag) => ensure!(
-                    policy.balancers.contains_key(tag),
+                    guard.balancers.contains_key(tag.as_ref()),
                     "balancer {tag:?} not found"
                 ),
                 Destination::Block => {}
@@ -1738,59 +2393,68 @@ impl Router {
         // within the batch itself.
         {
             let mut seen = std::collections::HashSet::new();
-            for (rule, _) in &compiled {
-                if rule.rule_tag.is_empty() {
+            for outcome in &compiled {
+                if outcome.rule.rule_tag.is_empty() {
                     continue;
                 }
                 ensure!(
-                    seen.insert(rule.rule_tag.as_str())
+                    seen.insert(outcome.rule.rule_tag.as_str())
                         && !(should_append
-                            && policy
+                            && guard
                                 .rules
                                 .iter()
-                                .any(|r| !r.removed && r.rule_tag == rule.rule_tag)),
+                                .enumerate()
+                                .any(|(i, r)| !guard.removed_rules[i]
+                                    && r.rule_tag == outcome.rule.rule_tag)),
                     "duplicate ruleTag {:?}",
-                    rule.rule_tag
+                    outcome.rule.rule_tag
                 );
             }
         }
-        let base = if should_append { policy.rules.len() } else { 0 };
+        let base = if should_append { guard.rules.len() } else { 0 };
         u32::try_from(base + compiled.len()).context("routing rule count overflow")?;
+        let policy = Arc::make_mut(&mut *guard);
         if !should_append {
             domain_index.seal();
-            policy.domain_index = domain_index;
+            policy.domain_index = Arc::new(domain_index);
+            policy.has_removed_trie_rules = false;
+            policy.ip_index = Arc::new(ip_index_builder.build());
             policy.rules.clear();
+            policy.removed_rules.clear();
             policy.non_trie_rules.clear();
             policy.ip_rules.clear();
         }
-        for (rule, fully_trie_owned) in compiled {
+        for outcome in compiled {
             let rule_idx = policy.rules.len() as u32;
-            if !fully_trie_owned {
+            if !outcome.fully_trie_owned && !outcome.fully_ip_indexed {
                 policy.non_trie_rules.push(rule_idx);
             }
-            if rule.present_mask & FIELD_IP != 0 {
+            if (outcome.rule.present_mask & FIELD_IP != 0) && !outcome.fully_ip_indexed {
                 policy.ip_rules.push(rule_idx);
             }
-            policy.rules.push(rule);
+            policy.rules.push(Arc::new(outcome.rule));
+            policy.removed_rules.push(false);
         }
         self.rules_gen.fetch_add(1, Release);
         Ok(())
     }
 
     pub fn list_rules(&self) -> Vec<(String, String)> {
-        let policy = self.policy.read().unwrap();
-        policy
-            .rules
-            .iter()
-            .filter(|rule| !rule.removed)
-            .map(|rule| {
-                let tag = match &rule.tag {
-                    Destination::Outbound(t) | Destination::Balancer(t) => t.clone(),
-                    Destination::Block => "block".to_owned(),
-                };
-                (tag, rule.rule_tag.clone())
-            })
-            .collect()
+        self.with_policy(|_, policy| {
+            policy
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !policy.removed_rules[i])
+                .map(|(_, rule)| {
+                    let tag = match &rule.tag {
+                        Destination::Outbound(t) | Destination::Balancer(t) => t.to_string(),
+                        Destination::Block => "block".to_owned(),
+                    };
+                    (tag, rule.rule_tag.clone())
+                })
+                .collect()
+        })
     }
 
     pub fn add_outbound(&self, outbound: Outbound) -> Result<()> {
@@ -1799,32 +2463,40 @@ impl Router {
         let egress = Arc::new(
             Egress::compile(outbound).with_context(|| format!("configure outbound {tag}"))?,
         );
-        let mut policy = self.policy.write().unwrap();
+        let mut guard = self.policy.write().unwrap();
         ensure!(
-            !policy.outbounds.contains_key(&tag),
+            !guard.outbounds.contains_key(tag.as_str()),
             "outbound {tag:?} already exists"
         );
-        policy.outbounds.insert(tag, egress);
+        Arc::make_mut(&mut *guard)
+            .outbounds
+            .insert(Arc::from(tag), egress);
+        self.rules_gen.fetch_add(1, Release);
         Ok(())
     }
 
     pub fn remove_outbound(&self, tag: &str) -> bool {
-        let removed = self.policy.write().unwrap().outbounds.remove(tag).is_some();
-        if removed {
-            self.hints.clear(tag);
+        let mut guard = self.policy.write().unwrap();
+        if !guard.outbounds.contains_key(tag) {
+            return false;
         }
-        removed
+        Arc::make_mut(&mut *guard).outbounds.remove(tag);
+        self.rules_gen.fetch_add(1, Release);
+        drop(guard);
+        self.hints.clear(tag);
+        true
     }
 
     pub fn list_outbounds(&self) -> Vec<(String, String)> {
-        let policy = self.policy.read().unwrap();
-        let mut list: Vec<(String, String)> = policy
-            .outbounds
-            .iter()
-            .map(|(tag, egress)| (tag.clone(), egress.protocol_type().to_owned()))
-            .collect();
-        list.sort_by(|a, b| a.0.cmp(&b.0));
-        list
+        self.with_policy(|_, policy| {
+            let mut list: Vec<(String, String)> = policy
+                .outbounds
+                .iter()
+                .map(|(tag, egress)| (tag.to_string(), egress.protocol_type().to_owned()))
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list
+        })
     }
 
     pub fn subscribe_routing_events(&self) -> tokio::sync::broadcast::Receiver<RoutingEvent> {
@@ -1861,47 +2533,49 @@ impl Router {
         let local = event.local_ips.first().copied();
         let mut current_inbound = Cow::Borrowed(event.inbound_tag.as_str());
         let mut loopback_hops = 0u8;
-        let (tag, group_tags) = loop {
-            let query = Query {
-                inbound: current_inbound.as_ref(),
-                network_bit: net_bit,
-                protocol: event.protocol.as_str(),
-                domain_lower: domain_lower.as_deref(),
-                dst_port: event.target_port,
-                source,
-                source_port: event.source_port,
-                local,
-                local_port: event.local_port,
-                user: event.user.as_str(),
-                route: event.vless_route,
-                user_level: event.user_level,
-                process: None,
-            };
-            let (tag, group_tags, loopback_next) = {
-                let policy = self.policy.read().unwrap();
+        let (tag, group_tags) = self.with_policy(|_, policy| -> Result<(String, Vec<String>)> {
+            loop {
+                let query = Query {
+                    inbound: current_inbound.as_ref(),
+                    network_bit: net_bit,
+                    protocol: event.protocol.as_str(),
+                    domain_lower: domain_lower.as_deref(),
+                    dst_port: event.target_port,
+                    source,
+                    source_port: event.source_port,
+                    local,
+                    local_port: event.local_port,
+                    user: event.user.as_str(),
+                    route: event.vless_route,
+                    user_level: event.user_level,
+                    process: None,
+                };
                 let matched_idx = policy.match_direct(&query, initial_ip);
-                let matched_rule = matched_idx.map(|i| &policy.rules[i]);
+                let matched_rule = matched_idx.map(|i| policy.rules[i].as_ref());
                 let mut groups = Vec::new();
                 if let Some(rule) = matched_rule
                     && let Destination::Balancer(btag) = &rule.tag
                 {
-                    groups.push(btag.clone());
+                    groups.push(btag.to_string());
                 }
-                let tag = self.destination(&policy, matched_rule).into_owned();
-                let loopback = policy.outbounds.get(&tag).and_then(|e| match e.as_ref() {
-                    Egress::Loopback(next) => Some(next.clone()),
-                    _ => None,
-                });
-                (tag, groups, loopback)
-            };
-            if let Some(next_inbound) = loopback_next {
-                loopback_hops += 1;
-                ensure!(loopback_hops <= 4, "loopback routing cycle detected");
-                current_inbound = Cow::Owned(next_inbound);
-                continue;
+                let tag = self.destination(policy, matched_rule);
+                let loopback_next =
+                    policy
+                        .outbounds
+                        .get(tag.as_ref())
+                        .and_then(|e| match e.as_ref() {
+                            Egress::Loopback(next) => Some(next.clone()),
+                            _ => None,
+                        });
+                if let Some(next_inbound) = loopback_next {
+                    loopback_hops += 1;
+                    ensure!(loopback_hops <= 4, "loopback routing cycle detected");
+                    current_inbound = Cow::Owned(next_inbound);
+                    continue;
+                }
+                return Ok((tag.into_string(), groups));
             }
-            break (tag, group_tags);
-        };
+        })?;
         event.outbound_tag = tag;
         event.outbound_group_tags = group_tags;
         if publish {
@@ -1911,37 +2585,39 @@ impl Router {
     }
 
     pub fn observe(&mut self, config: ObservatoryConfig) {
-        let mut policy = self.policy.write().unwrap();
-        let tags: Vec<String> = policy.outbounds.keys().cloned().collect();
-        let obs = Observatory::new(config, &tags);
-        policy.observer = Some(Arc::new(
-            match policy.observer.take().and_then(Arc::into_inner) {
-                Some(Observer::Burst(burst)) | Some(Observer::Both { burst, .. }) => {
-                    Observer::both(obs, burst)
-                }
-                _ => Observer::Observatory(obs),
-            },
-        ));
+        self.mutate_policy(|policy| {
+            let tags: Vec<String> = policy.outbounds.keys().map(|k| k.to_string()).collect();
+            let obs = Observatory::new(config, &tags);
+            policy.observer = Some(Arc::new(
+                match policy.observer.take().and_then(Arc::into_inner) {
+                    Some(Observer::Burst(burst)) | Some(Observer::Both { burst, .. }) => {
+                        Observer::both(obs, burst)
+                    }
+                    _ => Observer::Observatory(obs),
+                },
+            ));
+        });
     }
 
     pub fn observe_burst(&mut self, config: BurstObservatoryConfig) -> Result<()> {
-        let mut policy = self.policy.write().unwrap();
-        let tags: Vec<String> = policy.outbounds.keys().cloned().collect();
-        let burst = crate::balancer::BurstObservatory::new(config, &tags)?;
-        policy.observer = Some(Arc::new(
-            match policy.observer.take().and_then(Arc::into_inner) {
-                Some(Observer::Observatory(obs))
-                | Some(Observer::Both {
-                    observatory: obs, ..
-                }) => Observer::both(obs, burst),
-                _ => Observer::Burst(burst),
-            },
-        ));
-        Ok(())
+        self.mutate_policy(|policy| {
+            let tags: Vec<String> = policy.outbounds.keys().map(|k| k.to_string()).collect();
+            let burst = crate::balancer::BurstObservatory::new(config, &tags)?;
+            policy.observer = Some(Arc::new(
+                match policy.observer.take().and_then(Arc::into_inner) {
+                    Some(Observer::Observatory(obs))
+                    | Some(Observer::Both {
+                        observatory: obs, ..
+                    }) => Observer::both(obs, burst),
+                    _ => Observer::Burst(burst),
+                },
+            ));
+            Ok(())
+        })
     }
 
     pub fn observer(&self) -> Option<Arc<Observer>> {
-        self.policy.read().unwrap().observer.clone()
+        self.with_policy(|_, policy| policy.observer.clone())
     }
 
     #[cfg(test)]
@@ -1958,10 +2634,14 @@ impl Router {
     }
 
     pub fn has_bittorrent_rule(&self) -> bool {
-        self.policy.read().unwrap().rules.iter().any(|rule| {
-            rule.protocols
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case("bittorrent"))
+        self.with_policy(|_, policy| {
+            policy.rules.iter().enumerate().any(|(i, rule)| {
+                !policy.removed_rules[i]
+                    && rule
+                        .protocols
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case("bittorrent"))
+            })
         })
     }
 
@@ -1974,7 +2654,7 @@ impl Router {
     }
 
     pub fn egress(&self, tag: &str) -> Option<Arc<Egress>> {
-        self.policy.read().unwrap().outbounds.get(tag).cloned()
+        self.with_policy(|_, policy| policy.outbounds.get(tag).cloned())
     }
 
     fn is_proxy_egress(egress: &Egress) -> bool {
@@ -1995,12 +2675,13 @@ impl Router {
         if !Self::is_proxy_egress(egress) {
             return;
         }
-        let observer = self.policy.read().unwrap().observer.clone();
-        if let Some(observer) = observer
-            && observer.tracks(tag)
-        {
-            observer.record_dial_failure(tag);
-        }
+        self.with_policy(|_, policy| {
+            if let Some(observer) = &policy.observer
+                && observer.tracks(tag)
+            {
+                observer.record_dial_failure(tag);
+            }
+        });
     }
 
     /// Reports a successful proxy dial/handshake duration for adaptive RTT spike detection.
@@ -2008,21 +2689,23 @@ impl Router {
         if !Self::is_proxy_egress(egress) {
             return;
         }
-        let observer = self.policy.read().unwrap().observer.clone();
-        if let Some(observer) = observer
-            && observer.tracks(tag)
-        {
-            observer.record_dial_success(tag, elapsed);
-        }
+        self.with_policy(|_, policy| {
+            if let Some(observer) = &policy.observer
+                && observer.tracks(tag)
+            {
+                observer.record_dial_success(tag, elapsed);
+            }
+        });
     }
 
     /// Returns true if `balancer_tag` has at least one outbound outside `excluded`.
     pub fn has_balancer_alternative(&self, balancer_tag: &str, excluded: &[String]) -> bool {
-        let policy = self.policy.read().unwrap();
-        policy
-            .balancers
-            .get(balancer_tag)
-            .is_some_and(|b| b.has_alternative(excluded))
+        self.with_policy(|_, policy| {
+            policy
+                .balancers
+                .get(balancer_tag)
+                .is_some_and(|b| b.has_alternative(excluded))
+        })
     }
 
     /// Picks an alternative outbound from `balancer_tag`, excluding already-tried tags.
@@ -2032,22 +2715,21 @@ impl Router {
         target: &Target,
         inbound: &str,
         excluded: &[String],
-    ) -> Option<(String, Arc<Egress>, Vec<SocketAddr>)> {
-        let (tag, egress, open) = {
-            let policy = self.policy.read().unwrap();
+    ) -> Option<(Arc<str>, Arc<Egress>, Vec<SocketAddr>)> {
+        let (tag, egress, open) = self.with_policy(|_, policy| {
             let balancer = policy.balancers.get(balancer_tag)?;
-            let tag = balancer.pick_excluding(
+            let tag = balancer.pick_arc_excluding(
                 policy.observer.as_deref(),
                 self.active_hints(),
                 excluded,
             )?;
-            if excluded.iter().any(|e| e == &tag) {
+            if excluded.iter().any(|e| e.as_str() == tag.as_ref()) {
                 return None;
             }
-            let egress = policy.outbounds.get(&tag)?.clone();
+            let egress = policy.outbounds.get(tag.as_ref())?.clone();
             let open = self.allow.is_some() || policy.local.contains(inbound);
-            (tag, egress, open)
-        };
+            Some((tag, egress, open))
+        })?;
         let mut addresses = Vec::new();
         if let Egress::Direct(direct) = egress.as_ref()
             && direct.dialer_proxy().is_none()
@@ -2075,63 +2757,49 @@ impl Router {
     ) -> Result<Route> {
         let bans = crate::tblocker::registry();
         ensure!(
-            !bans.is_ip_banned(flow.peer.ip()) && !bans.is_user_banned(flow.email, flow.id),
+            !bans.is_banned(flow.peer.ip(), flow.email, flow.id),
             "client is temporarily banned"
         );
-        let faked = if sniffing.wants_fakedns() {
-            match target.host {
-                Host::Ip(ip) => self.fakedns_lookup(ip).map(|name| Target {
-                    host: Host::Name(name),
-                    port: target.port,
-                }),
-                Host::Name(_) => None,
-            }
+        let target_ip = match target.host {
+            Host::Ip(ip) => Some(ip),
+            Host::Name(_) => None,
+        };
+        let faked_name = if sniffing.wants_fakedns() {
+            target_ip.and_then(|ip| self.with_policy(|_, p| p.fakedns.as_ref()?.lookup_arc(ip)))
         } else {
             None
         };
-        let has_fake = faked.is_some();
-        let sniffed = sniffing
-            .routing_domain(
-                detected,
-                match target.host {
-                    Host::Ip(ip) => Some(ip),
-                    Host::Name(_) => None,
-                },
-            )
-            .map(|name| Target {
-                host: Host::Name(name.into()),
-                port: target.port,
-            })
-            .or(faked);
-        let route_target = sniffed.as_ref().unwrap_or(target);
+        let has_fake = faked_name.is_some();
+        let sniffed_name = sniffing.routing_domain(detected, target_ip);
+        let has_override = sniffed_name.is_some() || has_fake;
+        let route_domain: Option<&str> =
+            sniffed_name
+                .or(faked_name.as_deref())
+                .or_else(|| match &target.host {
+                    Host::Name(name) => Some(name.as_str()),
+                    Host::Ip(_) => None,
+                });
         // As Xray (dispatcher/default.go): routeOnly never applies to fake-IP targets.
         let route_only = route_only_applies(sniffing.route_only, has_fake, detected.protocol);
-        let connect_target = if route_only { target } else { route_target };
         // With routeOnly the real destination IP stays visible to `ip` rules.
-        let initial_ip = match (&target.host, &route_target.host) {
-            (Host::Ip(ip), _) if route_only => Some(*ip),
-            (_, Host::Ip(ip)) => Some(*ip),
-            _ => None,
+        let initial_ip = if route_only || !has_override {
+            target_ip
+        } else {
+            None
         };
         let mut domain_stack = [0u8; 256];
-        let domain_lower = match &route_target.host {
-            Host::Name(name) => Some(normalize_domain(name, &mut domain_stack)),
-            Host::Ip(_) => None,
-        };
+        let domain_lower = route_domain.map(|name| normalize_domain(name, &mut domain_stack));
         let net_bit = network_bit(network);
         let user_level = crate::udp::USER_LEVEL
             .try_with(|l| u16::try_from(*l).unwrap_or(u16::MAX))
             .unwrap_or(0);
         let mut current_inbound = Cow::Borrowed(flow.inbound);
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
-        // Set from the policy that picked the route.
-        let mut open: bool;
-        let mut system_dns: bool;
         let mut loopback_hops = 0u8;
-        let (tag, egress, action, balancer) = loop {
+        let (tag, egress, action, balancer, open, system_dns) = loop {
             let query = Query {
                 domain_lower: domain_lower.as_deref(),
-                dst_port: route_target.port,
+                dst_port: target.port,
                 source: Some(flow.peer.ip()),
                 source_port: flow.peer.port(),
                 local: Some(flow.listener.ip()),
@@ -2145,25 +2813,30 @@ impl Router {
                 process: None,
             };
             let resolve_matched = |policy: &Policy,
-                                   matched_rule_idx: Option<usize>|
-             -> Result<(
-                String,
-                Arc<Egress>,
-                Option<crate::tblocker::RuleAction>,
-                Option<String>,
-            )> {
-                let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx));
+                                   matched_rule_idx: Option<usize>,
+                                   open: bool,
+                                   system_dns: bool|
+             -> Result<RouteStep> {
+                let rule = matched_rule_idx.and_then(|idx| policy.rules.get(idx).map(Arc::as_ref));
                 let balancer_tag = match rule.map(|r| &r.tag) {
-                    Some(Destination::Balancer(b)) => Some(b.clone()),
+                    Some(Destination::Balancer(b)) => Some(Arc::clone(b)),
                     _ => None,
                 };
-                let tag = self.destination(policy, rule);
+                let tag = self.destination_arc(policy, rule);
                 let action = rule.and_then(|rule| rule.action.clone());
                 let ban_scope = rule.map(|r| r.ban_scope).unwrap_or_default();
                 let ban_duration_sec = action
                     .as_ref()
                     .map_or(0, RuleAction::effective_ban_duration_secs);
                 if let Some(webhook) = rule.and_then(|rule| rule.webhook.as_ref()) {
+                    let route_target_cow: Cow<'_, Target> = if has_override {
+                        Cow::Owned(Target {
+                            host: Host::Name(route_domain.unwrap_or_default().to_owned()),
+                            port: target.port,
+                        })
+                    } else {
+                        Cow::Borrowed(target)
+                    };
                     webhook.fire(
                         flow,
                         0,
@@ -2171,7 +2844,7 @@ impl Router {
                         detected.protocol,
                         network,
                         target,
-                        route_target,
+                        &route_target_cow,
                         tag.as_ref(),
                         ban_scope,
                         ban_duration_sec,
@@ -2192,23 +2865,35 @@ impl Router {
                         .context("outbound unavailable")?
                         .clone()
                 };
-                Ok((tag.into_owned(), egress, action, balancer_tag))
+                if let Egress::Loopback(next_inbound) = egress.as_ref() {
+                    return Ok(RouteStep::Loopback(next_inbound.clone()));
+                }
+                Ok(RouteStep::Done {
+                    tag,
+                    egress,
+                    action,
+                    balancer: balancer_tag,
+                    open,
+                    system_dns,
+                })
             };
-            // One read guard decides the route unless it needs a DNS answer first.
-            let step = {
-                let policy = self.policy.read().unwrap();
-                let gen_before = self.rules_gen.load(Acquire);
-                open = self.allow.is_some() || policy.local.contains(flow.inbound);
-                system_dns = policy.dns.is_none();
+            let step = self.with_policy(|gen_before, policy| -> Result<RouteStep> {
+                let open = self.allow.is_some() || policy.local.contains(flow.inbound);
+                let system_dns = policy.dns.is_none();
                 if policy.resolve_before && initial_ip.is_none() {
                     let trie_hit = policy.trie_hit(&query);
                     match policy.match_on_demand_pass(&query, 0, trie_hit, resolved_ips.as_deref())
                     {
-                        OnDemandStep::Matched(matched) => Ok(resolve_matched(&policy, matched)?),
-                        OnDemandStep::NeedsDns { resume_rule_idx } => Err(Pending::OnDemand {
-                            gen_before,
-                            resume_rule_idx,
-                            trie_hit,
+                        OnDemandStep::Matched(matched) => {
+                            resolve_matched(policy, matched, open, system_dns)
+                        }
+                        OnDemandStep::NeedsDns { resume_rule_idx } => Ok(RouteStep::NeedsDns {
+                            pending: Pending::OnDemand {
+                                gen_before,
+                                resume_rule_idx,
+                                trie_hit,
+                            },
+                            dns: policy.dns.clone(),
                         }),
                     }
                 } else {
@@ -2216,77 +2901,87 @@ impl Router {
                     if direct_hit.is_some()
                         || !(policy.resolve_on_miss
                             && initial_ip.is_none()
-                            && !policy.ip_rules.is_empty())
+                            && policy.has_ip_rules())
                     {
-                        Ok(resolve_matched(&policy, direct_hit)?)
+                        resolve_matched(policy, direct_hit, open, system_dns)
                     } else {
-                        Err(Pending::OnMiss { gen_before })
+                        Ok(RouteStep::NeedsDns {
+                            pending: Pending::OnMiss { gen_before },
+                            dns: policy.dns.clone(),
+                        })
                     }
                 }
-            };
-            let (tag, egress, action, balancer) = match step {
-                Ok(res) => res,
-                Err(Pending::OnDemand {
-                    gen_before,
-                    resume_rule_idx,
-                    trie_hit,
-                }) => {
-                    let addrs = self
-                        .resolve(route_target, true, false)
-                        .await
-                        .unwrap_or_default();
-                    let ips: Vec<IpAddr> = addrs.into_iter().map(|a| a.ip()).collect();
+            })?;
+            let step = match step {
+                RouteStep::NeedsDns { pending, dns } => {
+                    let ips = match route_domain {
+                        Some(name) => Box::pin(self.resolve_ips_with_dns(name, dns, false))
+                            .await
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
                     resolved_ips = Some(ips);
-                    let policy = self.policy.read().unwrap();
                     // Reload may have changed policy while DNS was pending.
                     // Re-evaluate every guard from the policy that now decides
                     // the route, before any private address is handed to the
                     // dialer.
-                    open = self.allow.is_some() || policy.local.contains(flow.inbound);
-                    system_dns = policy.dns.is_none();
-                    let (start_idx, effective_trie_hit) =
-                        if self.rules_gen.load(Acquire) == gen_before {
-                            (resume_rule_idx, trie_hit)
-                        } else {
-                            (0, policy.trie_hit(&query))
+                    self.with_policy(|cur_gen, policy| -> Result<RouteStep> {
+                        let open = self.allow.is_some() || policy.local.contains(flow.inbound);
+                        let system_dns = policy.dns.is_none();
+                        let matched = match pending {
+                            Pending::OnDemand {
+                                gen_before,
+                                resume_rule_idx,
+                                trie_hit,
+                            } => {
+                                let (start_idx, effective_trie_hit) = if cur_gen == gen_before {
+                                    (resume_rule_idx, trie_hit)
+                                } else {
+                                    (0, policy.trie_hit(&query))
+                                };
+                                match policy.match_on_demand_pass(
+                                    &query,
+                                    start_idx,
+                                    effective_trie_hit,
+                                    resolved_ips.as_deref(),
+                                ) {
+                                    OnDemandStep::Matched(matched) => matched,
+                                    OnDemandStep::NeedsDns { .. } => unreachable!(),
+                                }
+                            }
+                            Pending::OnMiss { gen_before } => {
+                                let ips_slice = resolved_ips.as_deref().unwrap_or(&[]);
+                                if cur_gen == gen_before {
+                                    policy.match_ip_pass(&query, ips_slice)
+                                } else {
+                                    policy
+                                        .match_direct(&query, initial_ip)
+                                        .or_else(|| policy.match_ip_pass(&query, ips_slice))
+                                }
+                            }
                         };
-                    let matched = match policy.match_on_demand_pass(
-                        &query,
-                        start_idx,
-                        effective_trie_hit,
-                        resolved_ips.as_deref(),
-                    ) {
-                        OnDemandStep::Matched(matched) => matched,
-                        OnDemandStep::NeedsDns { .. } => unreachable!(),
-                    };
-                    resolve_matched(&policy, matched)?
+                        resolve_matched(policy, matched, open, system_dns)
+                    })?
                 }
-                Err(Pending::OnMiss { gen_before }) => {
-                    let addrs = self
-                        .resolve(route_target, true, false)
-                        .await
-                        .unwrap_or_default();
-                    resolved_ips = Some(addrs.iter().map(SocketAddr::ip).collect());
-                    let policy = self.policy.read().unwrap();
-                    open = self.allow.is_some() || policy.local.contains(flow.inbound);
-                    system_dns = policy.dns.is_none();
-                    let matched_rule_idx = if self.rules_gen.load(Acquire) == gen_before {
-                        policy.match_ip_pass(&query, &addrs)
-                    } else {
-                        policy
-                            .match_direct(&query, initial_ip)
-                            .or_else(|| policy.match_ip_pass(&query, &addrs))
-                    };
-                    resolve_matched(&policy, matched_rule_idx)?
-                }
+                other => other,
             };
-            if let Egress::Loopback(next_inbound) = egress.as_ref() {
-                loopback_hops += 1;
-                ensure!(loopback_hops <= 4, "loopback routing cycle detected");
-                current_inbound = Cow::Owned(next_inbound.clone());
-                continue;
+            match step {
+                RouteStep::Done {
+                    tag,
+                    egress,
+                    action,
+                    balancer,
+                    open,
+                    system_dns,
+                } => break (tag, egress, action, balancer, open, system_dns),
+                RouteStep::Loopback(next_inbound) => {
+                    loopback_hops += 1;
+                    ensure!(loopback_hops <= 4, "loopback routing cycle detected");
+                    current_inbound = Cow::Owned(next_inbound);
+                    continue;
+                }
+                RouteStep::NeedsDns { .. } => unreachable!(),
             }
-            break (tag, egress, action, balancer);
         };
         let mut blocked = matches!(egress.as_ref(), Egress::Block)
             || (matches!(egress.as_ref(), Egress::BlockHttp) && network != "tcp");
@@ -2301,6 +2996,19 @@ impl Router {
                 blocked = true;
             }
         }
+        // Construct owned connect_target at most once (borrowed when route_only or no override).
+        let connect_target: Cow<'_, Target> = if has_override && !route_only {
+            let name = match sniffed_name {
+                Some(s) => s.to_owned(),
+                None => faked_name.as_deref().unwrap_or_default().to_owned(),
+            };
+            Cow::Owned(Target {
+                host: Host::Name(name),
+                port: target.port,
+            })
+        } else {
+            Cow::Borrowed(target)
+        };
         if self.routing_events.receiver_count() > 0 {
             let (target_domain, target_ips) = match &connect_target.host {
                 Host::Name(name) => (name.clone(), Vec::new()),
@@ -2318,7 +3026,7 @@ impl Router {
                 user: flow.email.to_owned(),
                 attributes: HashMap::new(),
                 outbound_group_tags: Vec::new(),
-                outbound_tag: tag.clone(),
+                outbound_tag: tag.to_string(),
                 local_ips: vec![flow.listener.ip()],
                 local_port: flow.listener.port(),
                 vless_route: flow.route,
@@ -2332,7 +3040,7 @@ impl Router {
                 network,
                 &connect_target.authority(),
                 flow.inbound,
-                &tag,
+                tag.as_ref(),
                 flow.email,
                 blocked,
             );
@@ -2347,11 +3055,17 @@ impl Router {
             //
             // Routing has just asked the system resolver for this very name (no
             // `dns` section); a freedom that would ask it again dials that answer.
-            let prefetched = resolved_ips.as_deref().filter(|ips| {
-                system_dns && !ips.is_empty() && std::ptr::eq(connect_target, route_target)
-            });
+            let prefetched = resolved_ips
+                .as_deref()
+                .filter(|ips| system_dns && !ips.is_empty() && (!route_only || !has_override));
             addresses = direct
-                .addresses_prefetched_for_network(self, connect_target, open, prefetched, network)
+                .addresses_prefetched_for_network(
+                    self,
+                    connect_target.as_ref(),
+                    open,
+                    prefetched,
+                    network,
+                )
                 .await?;
             addresses.retain(|address| {
                 self.allow
@@ -2360,14 +3074,9 @@ impl Router {
             });
             ensure!(!addresses.is_empty(), "destination not permitted");
         }
-        let route_target = if route_only {
-            target.clone()
-        } else {
-            sniffed.unwrap_or_else(|| target.clone())
-        };
         Ok(Route {
             tag,
-            target: route_target,
+            target: connect_target.into_owned(),
             egress,
             addresses,
             balancer,
@@ -2375,28 +3084,30 @@ impl Router {
     }
 
     pub fn disable_torrent(&self) {
-        let mut policy = self.policy.write().unwrap();
-        let policy = &mut *policy;
-        let tag = crate::go_router::TORRENT_OUTBOUND;
-        let mut removed_any = false;
-        for rule in &mut policy.rules {
-            if !rule.removed
-                && matches!(&rule.tag, Destination::Outbound(name) if name == tag)
-                && rule.webhook.is_some()
-            {
-                rule.removed = true;
-                removed_any = true;
+        self.mutate_policy(|policy| {
+            let tag = crate::go_router::TORRENT_OUTBOUND;
+            let mut removed_any = false;
+            for (i, rule) in policy.rules.iter().enumerate() {
+                if !policy.removed_rules[i]
+                    && matches!(&rule.tag, Destination::Outbound(name) if name.as_ref() == tag)
+                    && rule.webhook.is_some()
+                {
+                    policy.removed_rules[i] = true;
+                    if rule.in_domain_index {
+                        policy.has_removed_trie_rules = true;
+                    }
+                    removed_any = true;
+                }
             }
-        }
-        if removed_any {
-            let rules = &policy.rules;
-            policy
-                .non_trie_rules
-                .retain(|&idx| !rules[idx as usize].removed);
-            policy.ip_rules.retain(|&idx| !rules[idx as usize].removed);
-            self.rules_gen.fetch_add(1, Release);
-        }
-        policy.outbounds.remove(tag);
+            if removed_any {
+                let removed_flags = &policy.removed_rules;
+                policy
+                    .non_trie_rules
+                    .retain(|&idx| !removed_flags[idx as usize]);
+                policy.ip_rules.retain(|&idx| !removed_flags[idx as usize]);
+            }
+            policy.outbounds.remove(tag);
+        });
     }
 }
 
@@ -2623,7 +3334,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(route.tag, "EXIT");
+        assert_eq!(route.tag.as_ref(), "EXIT");
     }
 
     #[tokio::test]
@@ -2651,7 +3362,7 @@ mod tests {
                 .route(&t, "tcp", f, &Default::default(), &Default::default())
                 .await
                 .unwrap();
-            assert_eq!(route.tag, expected, "domain {domain}");
+            assert_eq!(route.tag.as_ref(), expected, "domain {domain}");
         }
     }
 
@@ -2683,7 +3394,7 @@ mod tests {
                 .route(&t, "tcp", f, &Default::default(), &Default::default())
                 .await
                 .unwrap();
-            assert_eq!(route.tag, expected, "domain {domain}");
+            assert_eq!(route.tag.as_ref(), expected, "domain {domain}");
         }
     }
 
@@ -2713,7 +3424,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(ok.tag, "EXIT");
+        assert_eq!(ok.tag.as_ref(), "EXIT");
         let wrong_port = router
             .route(
                 &target,
@@ -2724,7 +3435,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(wrong_port.tag, "DEFAULT");
+        assert_eq!(wrong_port.tag.as_ref(), "DEFAULT");
     }
 
     #[test]
@@ -2816,7 +3527,7 @@ mod tests {
         // lookup is still in flight. The fresh policy must govern both the
         // private-network guard and prefetched-address handling.
         router.set_local(std::collections::HashSet::new());
-        router.policy.write().unwrap().dns = None;
+        router.mutate_policy(|p| p.dns = None);
         release_tx.send(()).unwrap();
         let denied = match routing_future.await {
             Ok(route) => panic!(
@@ -2855,7 +3566,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(route.tag, "DIRECT");
+        assert_eq!(route.tag.as_ref(), "DIRECT");
     }
 
     #[tokio::test]
@@ -2904,6 +3615,7 @@ mod tests {
                     .await
                     .unwrap()
                     .tag
+                    .to_string()
             }
         };
         let dom = |host: &str, port: u16| Target {
@@ -3060,7 +3772,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(route.tag, "test-1");
+        assert_eq!(route.tag.as_ref(), "test-1");
     }
 
     #[tokio::test]
@@ -3147,7 +3859,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res1.tag, "test");
+        assert_eq!(res1.tag.as_ref(), "test");
         assert!(queries.load(Ordering::Relaxed) >= 1);
 
         // TestIPIfNonMatchDomain & TestIPIfNonMatchIP
@@ -3169,7 +3881,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res_ip.tag, "test");
+        assert_eq!(res_ip.tag.as_ref(), "test");
         assert_eq!(
             queries.load(Ordering::Relaxed),
             before,
@@ -3189,7 +3901,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res_dom.tag, "test");
+        assert_eq!(res_dom.tag.as_ref(), "test");
         assert!(queries.load(Ordering::Relaxed) > before);
         dns_task.abort();
     }
@@ -3274,6 +3986,7 @@ mod tests {
                     .await
                     .unwrap()
                     .tag
+                    .to_string()
             }
         };
 
@@ -3319,7 +4032,8 @@ mod tests {
                 .route(&t, "tcp", f, &Default::default(), &Default::default())
                 .await
                 .unwrap()
-                .tag,
+                .tag
+                .as_ref(),
             "DIRECT"
         );
         assert!(router.remove_rule("removable"));
@@ -3330,7 +4044,8 @@ mod tests {
                 .route(&t, "tcp", f, &Default::default(), &Default::default())
                 .await
                 .unwrap()
-                .tag,
+                .tag
+                .as_ref(),
             "EXIT"
         );
     }
@@ -3422,7 +4137,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r1.tag, "DIRECT");
+        assert_eq!(r1.tag.as_ref(), "DIRECT");
         assert_eq!(
             queries.load(Ordering::Relaxed),
             before,
@@ -3442,7 +4157,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r2.tag, "EXIT");
+        assert_eq!(r2.tag.as_ref(), "EXIT");
         assert!(
             queries.load(Ordering::Relaxed) > before,
             "IP rule before DomainIndex rule must trigger DNS"
@@ -3477,7 +4192,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r3.tag, "DEFAULT");
+        assert_eq!(r3.tag.as_ref(), "DEFAULT");
         assert_eq!(
             queries.load(Ordering::Relaxed),
             before2,
@@ -3772,12 +4487,15 @@ mod tests {
             OnDemandStep::NeedsDns { .. } => unreachable!(),
         };
         assert_eq!(matched, Some(0));
-        assert!(matches!(policy.rules[0].tag, Destination::Outbound(ref t) if t == "direct"));
+        assert!(
+            matches!(policy.rules[0].tag, Destination::Outbound(ref t) if t.as_ref() == "direct")
+        );
     }
 
     #[test]
     fn routing_user_level_matching_and_validation() {
         let mut geodata = Geodata::default();
+        let rule_sets = crate::srs::RuleSetManager::new();
         let mut make_rule = |val: serde_json::Value| -> Result<Rule> {
             let cfg: RuleConfig = serde_json::from_value(json!({
                 "type": "field",
@@ -3785,7 +4503,7 @@ mod tests {
                 "userLevel": val,
                 "outboundTag": "proxy"
             }))?;
-            Ok(Rule::compile(cfg, 0, &mut geodata, None)?.0)
+            Ok(Rule::compile(cfg, 0, &mut geodata, None, None, &rule_sets)?.rule)
         };
         let make_query = |level: u16| Query {
             domain_lower: None,
@@ -4092,5 +4810,127 @@ mod tests {
             msg.contains("this rule has no effective fields"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn ip_interval_index_sweep_first_match_wins_and_boundaries() {
+        let mut b = IpIntervalIndexBuilder::default();
+        // Rule 5: broad 10.0.0.0/8
+        b.add_v4_ranges(
+            &[(
+                u32::from(Ipv4Addr::new(10, 0, 0, 0)),
+                u32::from(Ipv4Addr::new(10, 255, 255, 255)),
+            )],
+            5,
+        );
+        // Rule 2: nested 10.1.0.0/16 (higher priority than rule 5)
+        b.add_v4_ranges(
+            &[(
+                u32::from(Ipv4Addr::new(10, 1, 0, 0)),
+                u32::from(Ipv4Addr::new(10, 1, 255, 255)),
+            )],
+            2,
+        );
+        // Rule 8: nested inside rule 2 (lower priority, shadowed)
+        b.add_v4_ranges(
+            &[(
+                u32::from(Ipv4Addr::new(10, 1, 2, 0)),
+                u32::from(Ipv4Addr::new(10, 1, 2, 255)),
+            )],
+            8,
+        );
+        // Boundary: 0.0.0.0 and 255.255.255.255 (u32::MAX)
+        b.add_v4_ranges(&[(0, 0), (u32::MAX - 1, u32::MAX)], 1);
+        // > 256 disjoint intervals to trigger /8 v4_buckets
+        for i in 0..300u32 {
+            let base = u32::from(Ipv4Addr::new(100, (i / 2) as u8, ((i % 2) * 10) as u8, 0));
+            b.add_v4_ranges(&[(base, base + 255)], 10 + (i % 3));
+        }
+        // IPv6 boundary: :: and ffff:..:ffff (u128::MAX)
+        b.add_v6_ranges(&[(0, 10), (u128::MAX - 5, u128::MAX)], 3);
+        let idx = b.build();
+        assert!(idx.v4_buckets.is_some());
+        assert_eq!(idx.min_rule_idx(), Some(1));
+
+        assert_eq!(idx.search(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))), Some(1));
+        assert_eq!(
+            idx.search(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255))),
+            Some(1)
+        );
+        assert_eq!(idx.search(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))), Some(5));
+        assert_eq!(idx.search(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))), Some(2));
+        assert_eq!(idx.search(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))), Some(5));
+        assert_eq!(idx.search(IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1))), None);
+        assert_eq!(
+            idx.search(IpAddr::V4(Ipv4Addr::new(100, 50, 0, 42))),
+            Some(10 + (100 % 3))
+        );
+        assert_eq!(idx.search(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), Some(3));
+        assert_eq!(idx.search(IpAddr::V6(Ipv6Addr::from(u128::MAX))), Some(3));
+        assert_eq!(idx.search(IpAddr::V6(Ipv6Addr::from(100u128))), None);
+    }
+
+    #[test]
+    fn tagged_pure_domain_rules_absorbed_and_removed_cleanly() {
+        let router = test_router(json!({
+            "rules": [
+                { "type": "field", "ruleTag": "r1", "domain": ["domain:example.com"], "outboundTag": "EXIT" },
+                { "type": "field", "ruleTag": "r2", "domain": ["domain:example.com"], "outboundTag": "DIRECT" },
+                { "type": "field", "ruleTag": "r3", "domain": ["full:sub.example.com"], "outboundTag": "EXIT" }
+            ]
+        }));
+        {
+            let (_, policy) = router.load_policy();
+            assert!(
+                policy.non_trie_rules.is_empty(),
+                "tagged pure-domain rules should be absorbed into domain_index"
+            );
+        }
+        assert_eq!(
+            router
+                .eval_route_sync(Some("sub.example.com"), None, 443, "tcp", "in", None)
+                .0,
+            "EXIT"
+        );
+        // Remove r1 -> shadowed tagged rule r2 ("DIRECT") takes over.
+        assert!(router.remove_rule("r1"));
+        assert_eq!(
+            router
+                .eval_route_sync(Some("sub.example.com"), None, 443, "tcp", "in", None)
+                .0,
+            "DIRECT"
+        );
+        // Remove r2 -> r3 ("EXIT") takes over for exact sub.example.com, DEFAULT for other subdomains.
+        assert!(router.remove_rule("r2"));
+        assert_eq!(
+            router
+                .eval_route_sync(Some("sub.example.com"), None, 443, "tcp", "in", None)
+                .0,
+            "EXIT"
+        );
+        assert_eq!(
+            router
+                .eval_route_sync(Some("other.example.com"), None, 443, "tcp", "in", None)
+                .0,
+            "DEFAULT"
+        );
+    }
+
+    #[test]
+    fn port_matcher_many_binary_search_above_threshold() {
+        let ports: Vec<String> = (1..=20)
+            .map(|i| format!("{}-{}", i * 100, i * 100 + 10))
+            .collect();
+        let matcher = PortMatcher::compile(serde_json::Value::String(ports.join(","))).unwrap();
+        assert!(matches!(matcher, PortMatcher::Many(ref s) if s.len() == 20));
+        for i in 1..=20u16 {
+            assert!(matcher.matches(i * 100));
+            assert!(matcher.matches(i * 100 + 5));
+            assert!(matcher.matches(i * 100 + 10));
+            assert!(!matcher.matches(i * 100 - 1));
+            assert!(!matcher.matches(i * 100 + 11));
+        }
+        assert!(!matcher.matches(0));
+        assert!(!matcher.matches(u16::MAX));
     }
 }

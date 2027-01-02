@@ -5,7 +5,7 @@ use std::any::Any;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,6 +13,8 @@ use quinn::congestion::{Controller, ControllerFactory, NewRenoConfig};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls as tls;
 use serde::Deserialize;
+use x509_parser::extensions::{GeneralName, ParsedExtension};
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::bbr::{BbrConfig, Profile};
 use crate::udpmask::UdpMask;
@@ -323,11 +325,119 @@ pub struct Certificate {
     pub one_time_loading: bool,
 }
 
+/// Pre-parsed Subject Alternative Names from a leaf X.509 certificate,
+/// validated once on load/reload so TLS/QUIC handshakes never re-parse
+/// the X.509 DER on the hot path.
+#[derive(Debug, Default)]
+struct CertNames {
+    exact_dns: Vec<Box<str>>,
+    /// Lowercase suffixes for `*.<suffix>` wildcard SANs (without the leading `*.`).
+    wildcard_dns: Vec<Box<str>>,
+    ips: Vec<tls::pki_types::IpAddr>,
+}
+
+impl CertNames {
+    fn parse(leaf_der: &CertificateDer<'_>) -> Self {
+        let Ok(parsed_leaf) = tls::server::ParsedCertificate::try_from(leaf_der) else {
+            return Self::default();
+        };
+        let Ok((_, cert)) = X509Certificate::from_der(leaf_der.as_ref()) else {
+            return Self::default();
+        };
+        let mut names = Self::default();
+        for ext in cert.extensions() {
+            let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() else {
+                continue;
+            };
+            for name in &san.general_names {
+                match name {
+                    GeneralName::DNSName(dns) => {
+                        let lower = dns.to_ascii_lowercase();
+                        if let Some(suffix) = lower.strip_prefix("*.") {
+                            let probe = format!("a.{suffix}");
+                            if let Ok(server_name) = ServerName::try_from(probe.as_str())
+                                && tls::client::verify_server_name(&parsed_leaf, &server_name)
+                                    .is_ok()
+                                && !names.wildcard_dns.iter().any(|s| s.as_ref() == suffix)
+                            {
+                                names.wildcard_dns.push(suffix.to_owned().into_boxed_str());
+                            }
+                        } else if let Ok(server_name) = ServerName::try_from(lower.as_str())
+                            && tls::client::verify_server_name(&parsed_leaf, &server_name).is_ok()
+                            && !names.exact_dns.iter().any(|s| s.as_ref() == lower)
+                        {
+                            names.exact_dns.push(lower.into_boxed_str());
+                        }
+                    }
+                    GeneralName::IPAddress(raw) => {
+                        let ip = if let Ok(v4) = <[u8; 4]>::try_from(*raw) {
+                            Some(tls::pki_types::IpAddr::from(std::net::IpAddr::V4(
+                                Ipv4Addr::from(v4),
+                            )))
+                        } else if let Ok(v6) = <[u8; 16]>::try_from(*raw) {
+                            Some(tls::pki_types::IpAddr::from(std::net::IpAddr::V6(
+                                Ipv6Addr::from(v6),
+                            )))
+                        } else {
+                            None
+                        };
+                        if let Some(ip) = ip {
+                            let server_name = ServerName::IpAddress(ip);
+                            if tls::client::verify_server_name(&parsed_leaf, &server_name).is_ok()
+                                && !names.ips.contains(&ip)
+                            {
+                                names.ips.push(ip);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        names
+    }
+
+    fn matches(&self, name: &ServerName<'_>) -> bool {
+        match name {
+            ServerName::DnsName(dns) => {
+                let host = dns.as_ref();
+                let host = host.strip_suffix('.').unwrap_or(host);
+                if self
+                    .exact_dns
+                    .iter()
+                    .any(|san| san.eq_ignore_ascii_case(host))
+                {
+                    return true;
+                }
+                if !self.wildcard_dns.is_empty()
+                    && let Some((label, rest)) = host.split_once('.')
+                    && !label.is_empty()
+                    && self
+                        .wildcard_dns
+                        .iter()
+                        .any(|suffix| suffix.eq_ignore_ascii_case(rest))
+                {
+                    return true;
+                }
+                false
+            }
+            ServerName::IpAddress(ip) => self.ips.contains(ip),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LoadedCert {
+    key: Arc<CertifiedKey>,
+    names: CertNames,
+}
+
 /// One certificate, reread from its files as a renewal replaces them.
 #[derive(Debug)]
 struct CertEntry {
     source: Certificate,
-    current: RwLock<(Instant, Arc<CertifiedKey>)>,
+    current: RwLock<(Instant, Arc<LoadedCert>)>,
     /// One handshake at a time rereads the files, outside of the `current` lock.
     reloading: std::sync::atomic::AtomicBool,
     /// After a failed reload the next attempt waits until then (not a whole period).
@@ -345,7 +455,7 @@ pub struct Certificates {
 const RELOAD_RETRY: Duration = Duration::from_secs(10);
 
 impl CertEntry {
-    fn load(source: &Certificate) -> Result<Arc<CertifiedKey>> {
+    fn load(source: &Certificate) -> Result<Arc<LoadedCert>> {
         let pem = |inline: &Option<Vec<String>>, path: &Option<PathBuf>| match (inline, path) {
             (Some(lines), None) => Ok(lines.join("\n").into_bytes()),
             (None, Some(path)) => std::fs::read(path).context("read inbound TLS PEM file"),
@@ -356,10 +466,14 @@ impl CertEntry {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .context("invalid inbound TLS certificate PEM")?;
         ensure!(!chain.is_empty(), "missing inbound TLS certificate");
+        let names = CertNames::parse(&chain[0]);
         let key = PrivateKeyDer::from_pem_slice(&pem(&source.key, &source.key_file)?)
             .context("invalid inbound TLS key PEM")?;
         let key = tls::crypto::aws_lc_rs::sign::any_supported_type(&key)?;
-        Ok(Arc::new(CertifiedKey::new(chain, key)))
+        Ok(Arc::new(LoadedCert {
+            key: Arc::new(CertifiedKey::new(chain, key)),
+            names,
+        }))
     }
 
     fn new(source: Certificate) -> Result<Self> {
@@ -372,23 +486,23 @@ impl CertEntry {
         })
     }
 
-    /// The certificate to serve, reread from its files when its period is up.
+    /// The certificate and its pre-parsed SANs, reread from disk when its period is up.
     /// Reloading runs on a blocking worker thread so TLS handshakes on the
     /// Tokio runtime never stall on disk I/O; a failed reload keeps the old
     /// certificate and is retried soon instead of a whole period later.
-    fn current_key(self: &Arc<Self>) -> Arc<CertifiedKey> {
+    fn current(self: &Arc<Self>) -> Arc<LoadedCert> {
         use std::sync::atomic::Ordering;
         let period = Duration::from_secs(match self.source.ocsp_stapling {
             0 => 3600,
             seconds => seconds,
         });
-        let (since, key) = self
+        let (since, loaded) = self
             .current
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if self.source.one_time_loading || since.elapsed() < period {
-            return key;
+            return loaded;
         }
         if self
             .retry_at
@@ -396,14 +510,14 @@ impl CertEntry {
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|at| Instant::now() < at)
         {
-            return key;
+            return loaded;
         }
         if self
             .reloading
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return key;
+            return loaded;
         }
         let entry = Arc::clone(self);
         let reload = move || {
@@ -426,7 +540,7 @@ impl CertEntry {
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(reload);
-            key
+            loaded
         } else {
             reload();
             self.current
@@ -435,6 +549,10 @@ impl CertEntry {
                 .1
                 .clone()
         }
+    }
+
+    fn current_key(self: &Arc<Self>) -> Arc<CertifiedKey> {
+        Arc::clone(&self.current().key)
     }
 }
 
@@ -455,14 +573,11 @@ impl Certificates {
     }
 
     pub(crate) fn resolve_for_sni(&self, sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
-        if let Some(name) = sni.and_then(|s| ServerName::try_from(s.to_owned()).ok()) {
+        if let Some(name) = sni.and_then(|s| ServerName::try_from(s).ok()) {
             for entry in &self.entries {
-                let key = entry.current_key();
-                if let Some(leaf_der) = key.cert.first()
-                    && let Ok(leaf) = tls::server::ParsedCertificate::try_from(leaf_der)
-                    && tls::client::verify_server_name(&leaf, &name).is_ok()
-                {
-                    return Some(key);
+                let loaded = entry.current();
+                if loaded.names.matches(&name) {
+                    return Some(Arc::clone(&loaded.key));
                 }
             }
         }
@@ -479,8 +594,27 @@ impl ResolvesServerCert for Certificates {
     }
 }
 
-fn provider() -> Arc<tls::crypto::CryptoProvider> {
-    Arc::new(tls::crypto::aws_lc_rs::default_provider())
+static PROVIDER: LazyLock<Arc<tls::crypto::CryptoProvider>> =
+    LazyLock::new(|| Arc::new(tls::crypto::aws_lc_rs::default_provider()));
+
+pub(crate) fn provider() -> Arc<tls::crypto::CryptoProvider> {
+    Arc::clone(&PROVIDER)
+}
+
+/// Build the reusable QUIC/TLS server crypto config for a certificate set and ALPN.
+/// Dynamic certificate reload continues to work because `certificates` implements
+/// `ResolvesServerCert` and refreshes expired entries on demand.
+pub(crate) fn server_crypto(
+    certificates: Arc<Certificates>,
+    alpn: &[u8],
+) -> Result<Arc<QuicServerConfig>> {
+    let mut crypto = tls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&tls::version::TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(certificates);
+    crypto.alpn_protocols = vec![alpn.to_vec()];
+    crypto.max_early_data_size = 0;
+    Ok(Arc::new(QuicServerConfig::try_from(crypto)?))
 }
 
 pub fn server_config(
@@ -488,14 +622,7 @@ pub fn server_config(
     alpn: &[u8],
     transport: quinn::TransportConfig,
 ) -> Result<quinn::ServerConfig> {
-    let mut crypto = tls::ServerConfig::builder_with_provider(provider())
-        .with_protocol_versions(&[&tls::version::TLS13])?
-        .with_no_client_auth()
-        .with_cert_resolver(certificates);
-    crypto.alpn_protocols = vec![alpn.to_vec()];
-    crypto.max_early_data_size = 0;
-    let mut config =
-        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto)?));
+    let mut config = quinn::ServerConfig::with_crypto(server_crypto(certificates, alpn)?);
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -604,6 +731,8 @@ pub fn socket_with_v6only(mut address: SocketAddr, v6only: bool) -> Result<std::
     // The kernel caps these at net.core.{r,w}mem_max.
     let _ = socket.set_recv_buffer_size(8 << 20);
     let _ = socket.set_send_buffer_size(8 << 20);
+    // quinn-udp manages per-message UDP GSO/GRO using the path MTU; do not pin
+    // socket-level UDP_SEGMENT here (which breaks PMTU discovery > 1200 B).
     socket.bind(&address.into())?;
     Ok(socket.into())
 }
@@ -1324,5 +1453,73 @@ mod tests {
                 .verify_server_cert(&pinned_intermediate, &[], &name, &[], now)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn provider_is_cached_and_preparsed_sans_match_wildcards_and_reload() {
+        assert!(Arc::ptr_eq(&provider(), &provider()));
+
+        let dir = std::env::temp_dir().join(format!("xrust-quic-san-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert_path, key_path) = (dir.join("c.pem"), dir.join("k.pem"));
+
+        let first_cert = rcgen::generate_simple_self_signed(vec![
+            "exact.example.test".to_owned(),
+            "*.wild.example.test".to_owned(),
+        ])
+        .unwrap();
+        std::fs::write(&cert_path, first_cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, first_cert.signing_key.serialize_pem()).unwrap();
+
+        let certs = Certificates::new(
+            vec![Certificate {
+                certificate: None,
+                certificate_file: Some(cert_path.clone()),
+                key: None,
+                key_file: Some(key_path.clone()),
+                ocsp_stapling: 1,
+                one_time_loading: false,
+            }],
+            true,
+        )
+        .unwrap();
+
+        // Exact (case-insensitive, trailing dot) and wildcard SANs.
+        assert!(certs.resolve_for_sni(Some("exact.example.test")).is_some());
+        assert!(certs.resolve_for_sni(Some("EXACT.EXAMPLE.TEST.")).is_some());
+        assert!(
+            certs
+                .resolve_for_sni(Some("sub.wild.example.test"))
+                .is_some()
+        );
+        assert!(
+            certs
+                .resolve_for_sni(Some("SUB.WILD.EXAMPLE.TEST"))
+                .is_some()
+        );
+        // Wildcard must not match apex or multi-level subdomain.
+        assert!(certs.resolve_for_sni(Some("wild.example.test")).is_none());
+        assert!(
+            certs
+                .resolve_for_sni(Some("a.b.wild.example.test"))
+                .is_none()
+        );
+        assert!(certs.resolve_for_sni(Some("other.example.test")).is_none());
+        assert!(certs.resolve_for_sni(None).is_none());
+
+        // Hot-reload replaces the file with a cert for a new domain and refreshes SANs.
+        let renewed =
+            rcgen::generate_simple_self_signed(vec!["renewed.example.test".to_owned()]).unwrap();
+        std::fs::write(&cert_path, renewed.cert.pem()).unwrap();
+        std::fs::write(&key_path, renewed.signing_key.serialize_pem()).unwrap();
+        certs.entries[0].current.write().unwrap().0 = Instant::now() - Duration::from_secs(5);
+
+        assert!(
+            certs
+                .resolve_for_sni(Some("renewed.example.test"))
+                .is_some()
+        );
+        assert!(certs.resolve_for_sni(Some("exact.example.test")).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -4,7 +4,10 @@
 //! doubles the window while a sample of bytes received during one ping fills most of it.
 
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -30,10 +33,20 @@ const ALPHA: f64 = 0.9;
 const BETA: f64 = 0.66;
 const GAMMA: u64 = 2;
 
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+struct CachedCeiling {
+    ceiling: AtomicU32,
+    bonus: AtomicU32,
+    growth_disabled: AtomicBool,
+}
+
 /// Process-wide budget limiting how far adaptive per-stream HTTP/2 receive windows may grow.
 pub struct WindowBudget {
     budget: usize,
-    active_streams: AtomicUsize,
+    active_streams: CachePadded<AtomicUsize>,
+    cached: CachePadded<CachedCeiling>,
     pressure: watch::Sender<u32>,
 }
 
@@ -47,21 +60,34 @@ impl WindowBudget {
 
     pub fn new(budget: usize) -> Arc<Self> {
         let initial = budget.min(STREAM_WINDOW_LIMIT as usize) as u32;
+        let initial_bonus = budget.min(u32::MAX as usize) as u32;
+        let initial_ceiling = H2_BASE_WINDOW
+            .saturating_add(initial_bonus)
+            .min(STREAM_WINDOW_LIMIT)
+            .max(H2_BASE_WINDOW);
         let (pressure, _) = watch::channel(initial);
         Arc::new(Self {
             budget,
-            active_streams: AtomicUsize::new(0),
+            active_streams: CachePadded(AtomicUsize::new(0)),
+            cached: CachePadded(CachedCeiling {
+                ceiling: AtomicU32::new(initial_ceiling),
+                bonus: AtomicU32::new(initial_bonus),
+                growth_disabled: AtomicBool::new(false),
+            }),
             pressure,
         })
     }
 
     /// Maximum per-stream receive window allowed right now, given active streams in the process.
+    #[inline]
     pub fn ceiling(&self, base: u32, limit: u32) -> u32 {
-        let streams = self.active_streams.load(Relaxed).max(1);
-        if streams >= GROWTH_STREAM_CUTOFF {
+        if base == H2_BASE_WINDOW && limit == STREAM_WINDOW_LIMIT {
+            return self.cached.0.ceiling.load(Acquire);
+        }
+        if self.cached.0.growth_disabled.load(Acquire) {
             return base.min(limit);
         }
-        let bonus = (self.budget / streams).min(u32::MAX as usize) as u32;
+        let bonus = self.cached.0.bonus.load(Acquire);
         base.saturating_add(bonus).min(limit).max(base)
     }
 
@@ -69,16 +95,49 @@ impl WindowBudget {
         self.pressure.subscribe()
     }
 
-    fn publish(&self, streams: usize) {
-        let cur = if streams >= GROWTH_STREAM_CUTOFF {
-            0
+    #[inline]
+    fn should_publish(last: u32, cur: u32) -> bool {
+        let delta = cur.abs_diff(last);
+        let step = (last / 8).max(4096);
+        delta >= step || ((cur == 0 || cur == STREAM_WINDOW_LIMIT) && last != cur)
+    }
+
+    #[inline]
+    fn compute_state(&self, streams: usize) -> (u32, u32, bool, u32) {
+        let disabled = streams >= GROWTH_STREAM_CUTOFF;
+        if disabled {
+            (0u32, H2_BASE_WINDOW, true, 0u32)
         } else {
-            (self.budget / streams.max(1)).min(STREAM_WINDOW_LIMIT as usize) as u32
-        };
+            let raw_bonus = self.budget / streams.max(1);
+            let bonus = raw_bonus.min(u32::MAX as usize) as u32;
+            let ceiling = H2_BASE_WINDOW
+                .saturating_add(bonus)
+                .min(STREAM_WINDOW_LIMIT)
+                .max(H2_BASE_WINDOW);
+            let cur = raw_bonus.min(STREAM_WINDOW_LIMIT as usize) as u32;
+            (bonus, ceiling, false, cur)
+        }
+    }
+
+    fn update_stream_state(&self, prev_streams: usize, next_streams: usize) {
+        if self.compute_state(prev_streams) == self.compute_state(next_streams) {
+            return;
+        }
+        // Re-read `active_streams` under `pressure`'s internal lock so concurrent
+        // stream open/close cannot overwrite `cached` or `pressure` with stale values.
         self.pressure.send_if_modified(|last| {
-            let delta = cur.abs_diff(*last);
-            let step = (*last / 8).max(4096);
-            if delta >= step || ((cur == 0 || cur == STREAM_WINDOW_LIMIT) && *last != cur) {
+            let streams = self.active_streams.0.load(Acquire);
+            let (bonus, ceiling, disabled, cur) = self.compute_state(streams);
+            if self.cached.0.ceiling.load(Relaxed) != ceiling {
+                self.cached.0.ceiling.store(ceiling, Release);
+            }
+            if self.cached.0.bonus.load(Relaxed) != bonus {
+                self.cached.0.bonus.store(bonus, Release);
+            }
+            if self.cached.0.growth_disabled.load(Relaxed) != disabled {
+                self.cached.0.growth_disabled.store(disabled, Release);
+            }
+            if Self::should_publish(*last, cur) {
                 *last = cur;
                 true
             } else {
@@ -88,13 +147,13 @@ impl WindowBudget {
     }
 
     fn add_stream(&self) {
-        let n = self.active_streams.fetch_add(1, Relaxed) + 1;
-        self.publish(n);
+        let prev = self.active_streams.0.fetch_add(1, AcqRel);
+        self.update_stream_state(prev, prev.saturating_add(1));
     }
 
     fn remove_stream(&self) {
-        let prev = self.active_streams.fetch_sub(1, Relaxed);
-        self.publish(prev.saturating_sub(1));
+        let prev = self.active_streams.0.fetch_sub(1, AcqRel);
+        self.update_stream_state(prev, prev.saturating_sub(1));
     }
 }
 
@@ -192,7 +251,7 @@ pub struct StreamGuard {
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        self.received.active_streams.fetch_sub(1, Relaxed);
+        self.received.active_streams.fetch_sub(1, Release);
         self.received.budget.remove_stream();
     }
 }
@@ -229,14 +288,14 @@ impl Received {
     }
 
     pub fn add(&self, bytes: usize) {
-        self.bytes.fetch_add(bytes as u64, Relaxed);
-        if self.waiting.swap(false, Relaxed) {
+        self.bytes.fetch_add(bytes as u64, SeqCst);
+        if self.waiting.load(SeqCst) && self.waiting.swap(false, SeqCst) {
             self.arrived.notify_one();
         }
     }
 
     pub fn track_stream(self: &Arc<Self>) -> Arc<StreamGuard> {
-        if self.active_streams.fetch_add(1, Relaxed) == 0 {
+        if self.active_streams.fetch_add(1, Release) == 0 {
             self.stream_activity.notify_waiters();
         }
         self.budget.add_stream();
@@ -349,7 +408,12 @@ pub async fn run(
     let mut estimator = Estimator::new(if adaptive { window } else { limit }, limit);
     let mut published = window;
     let mut pressure = received.budget().subscribe();
-    let mut seen = received.bytes.load(Relaxed);
+    let mut seen = received.bytes.load(Acquire);
+    enum QuietOutcome {
+        Activity(u64),
+        Ping,
+    }
+
     // Moved only by traffic or a ping, never by window pressure or stream churn, so a
     // dead peer is found however often streams open and close.
     let mut last_activity = Instant::now();
@@ -364,24 +428,29 @@ pub async fn run(
             }
         }
         let can_grow = adaptive && estimator.window < cap;
-        let watch_data = can_grow || keepalive.is_some();
-        // One ping at a time, and only after new data: an idle connection stays quiet
-        // unless it is to be checked.
+        let watch_data = can_grow;
+        if !watch_data && received.waiting.load(Relaxed) {
+            received.waiting.store(false, Release);
+        }
+        let seen_snapshot = seen;
+        let activity_snapshot = last_activity;
+        // One ping at a time, and only after new data while growing: an idle or
+        // steady-state connection stays quiet until the keepalive interval elapses.
         let arrived = async {
             if !watch_data {
                 return std::future::pending().await;
             }
             loop {
-                let cur = received.bytes.load(Relaxed);
-                if cur != seen {
-                    return cur;
+                if received.bytes.load(Acquire) != seen_snapshot {
+                    return;
                 }
                 let notified = received.arrived.notified();
-                received.waiting.store(true, Relaxed);
-                let cur = received.bytes.load(Relaxed);
-                if cur != seen {
-                    received.waiting.store(false, Relaxed);
-                    return cur;
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                received.waiting.store(true, SeqCst);
+                if received.bytes.load(SeqCst) != seen_snapshot {
+                    received.waiting.store(false, Release);
+                    return;
                 }
                 notified.await;
             }
@@ -390,21 +459,33 @@ pub async fn run(
             let Some(ka) = keepalive else {
                 return std::future::pending().await;
             };
-            let mut deadline = last_activity + ka.idle;
+            let mut deadline = activity_snapshot + ka.idle;
             loop {
-                if !ka.permit_without_stream && received.active_streams.load(Relaxed) == 0 {
+                if !ka.permit_without_stream && received.active_streams.load(Acquire) == 0 {
                     let notified = received.stream_activity.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if received.active_streams.load(Relaxed) == 0 {
+                    if received.active_streams.load(Acquire) == 0 {
                         notified.await;
+                        if !can_grow {
+                            let cur = received.bytes.load(Acquire);
+                            if cur != seen_snapshot {
+                                return QuietOutcome::Activity(cur);
+                            }
+                        }
                         deadline = Instant::now() + ka.idle;
                         continue;
                     }
                 }
                 tokio::time::sleep_until(deadline).await;
-                if ka.permit_without_stream || received.active_streams.load(Relaxed) > 0 {
-                    return;
+                if ka.permit_without_stream || received.active_streams.load(Acquire) > 0 {
+                    if !can_grow {
+                        let cur = received.bytes.load(Acquire);
+                        if cur != seen_snapshot {
+                            return QuietOutcome::Activity(cur);
+                        }
+                    }
+                    return QuietOutcome::Ping;
                 }
             }
         };
@@ -416,16 +497,15 @@ pub async fn run(
                 }
                 continue;
             }
-            cur = arrived => {
-                if !can_grow {
-                    // Data arrived while window is capped or fixed: reset the idle timer.
+            () = arrived => true,
+            outcome = quiet => match outcome {
+                QuietOutcome::Activity(cur) => {
                     seen = cur;
                     last_activity = Instant::now();
                     continue;
                 }
-                true
-            }
-            () = quiet => false,
+                QuietOutcome::Ping => false,
+            },
         };
         let before = seen;
         let sent = Instant::now();
@@ -442,7 +522,7 @@ pub async fn run(
         if !answered {
             return;
         }
-        seen = received.bytes.load(Relaxed);
+        seen = received.bytes.load(Acquire);
         last_activity = Instant::now();
         if measuring {
             let cap = received.budget().ceiling(window, limit);
@@ -805,5 +885,257 @@ mod tests {
         );
         let regrown = estimator.sample_capped(u64::from(cap_500), RTT, STREAM_WINDOW_LIMIT);
         assert!(regrown.is_some_and(|w| w > cap_500));
+    }
+
+    #[tokio::test]
+    async fn steady_state_traffic_does_not_arm_waiting_or_send_keepalive_ping() {
+        let (client, mut peer) = tokio::io::duplex(1 << 16);
+        let peer = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut sink = [0; 1024];
+            while peer.read(&mut sink).await.is_ok_and(|size| size != 0) {}
+        });
+        let (_sender, mut connection) = h2::client::Builder::new()
+            .handshake::<_, bytes::Bytes>(client)
+            .await
+            .unwrap();
+        let ping_pong = connection.ping_pong().unwrap();
+        let received = Arc::new(Received::default());
+        let (grown, _window) = watch::channel(STREAM_WINDOW_LIMIT);
+        let keepalive = Keepalive {
+            idle: Duration::from_millis(60),
+            timeout: Duration::from_millis(50),
+            permit_without_stream: true,
+        };
+        let dead = run(
+            ping_pong,
+            received.clone(),
+            STREAM_WINDOW_LIMIT,
+            STREAM_WINDOW_LIMIT,
+            grown,
+            Some(keepalive),
+            false,
+        );
+        tokio::pin!(dead);
+        // Active traffic over >3x keepalive.idle must keep the connection alive
+        // without ever arming `received.waiting`.
+        for _ in 0..20 {
+            received.add(16 << 10);
+            assert!(
+                !received.waiting.load(Relaxed),
+                "steady-state keepalive must not arm per-frame data wakeup"
+            );
+            tokio::select! {
+                () = &mut dead => panic!("keepalive ping fired while traffic was flowing"),
+                _ = &mut connection => panic!("the connection ended by itself"),
+                () = tokio::time::sleep(Duration::from_millis(12)) => {}
+            }
+        }
+        // Once traffic stops, keepalive detects silence and exits after timeout.
+        tokio::select! {
+            () = &mut dead => {}
+            _ = &mut connection => panic!("the connection ended by itself"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("still waiting after silence"),
+        }
+        peer.abort();
+    }
+
+    #[test]
+    fn cached_ceiling_and_lock_free_pressure_hysteresis_match_formula() {
+        let budget = WindowBudget::new(PROCESS_WINDOW_BUDGET);
+        let received = Arc::new(Received::with_budget(budget.clone()));
+        let mut pressure = budget.subscribe();
+        assert_eq!(*pressure.borrow_and_update(), STREAM_WINDOW_LIMIT);
+
+        let expected = |streams: usize, base: u32, limit: u32| -> u32 {
+            let s = streams.max(1);
+            if s >= GROWTH_STREAM_CUTOFF {
+                return base.min(limit);
+            }
+            let bonus = (PROCESS_WINDOW_BUDGET / s).min(u32::MAX as usize) as u32;
+            base.saturating_add(bonus).min(limit).max(base)
+        };
+
+        let mut guards = Vec::new();
+        for count in 0..=80 {
+            assert_eq!(
+                budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+                expected(count, H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+                "default ceiling mismatch at streams={count}"
+            );
+            assert_eq!(
+                budget.ceiling(128 << 10, 2 << 20),
+                expected(count, 128 << 10, 2 << 20),
+                "custom ceiling mismatch at streams={count}"
+            );
+            assert_eq!(
+                budget.ceiling(128 << 10, 64 << 10),
+                expected(count, 128 << 10, 64 << 10),
+                "limit<base ceiling mismatch at streams={count}"
+            );
+            if count == 4 {
+                assert!(
+                    !pressure.has_changed().unwrap(),
+                    "<=4 streams stays at STREAM_WINDOW_LIMIT without watch notifications"
+                );
+            }
+            if count == GROWTH_STREAM_CUTOFF {
+                assert!(pressure.has_changed().unwrap());
+                assert_eq!(*pressure.borrow_and_update(), 0);
+            }
+            if count > GROWTH_STREAM_CUTOFF {
+                assert!(
+                    !pressure.has_changed().unwrap(),
+                    "streams>{GROWTH_STREAM_CUTOFF} must not notify pressure watch"
+                );
+            }
+            guards.push(received.track_stream());
+        }
+        guards.clear();
+        assert!(pressure.has_changed().unwrap());
+        assert_eq!(*pressure.borrow_and_update(), STREAM_WINDOW_LIMIT);
+        assert_eq!(
+            budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+            STREAM_WINDOW_LIMIT
+        );
+    }
+
+    #[test]
+    fn window_budget_concurrent_open_close_converges_without_stale_state() {
+        let budget = WindowBudget::new(PROCESS_WINDOW_BUDGET);
+        let received = Arc::new(Received::with_budget(budget.clone()));
+        let mut pressure = budget.subscribe();
+
+        // Spawn threads hammering across GROWTH_STREAM_CUTOFF (64) simultaneously.
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let received = received.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut guards = Vec::with_capacity(12);
+                for i in 0..2_000 {
+                    let target = if (i + t) % 2 == 0 { 10 } else { 0 };
+                    while guards.len() < target {
+                        guards.push(received.track_stream());
+                    }
+                    while guards.len() > target {
+                        guards.pop();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // All guards dropped -> must converge to exact 0-stream state.
+        assert_eq!(budget.active_streams.0.load(Acquire), 0);
+        assert_eq!(
+            budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+            STREAM_WINDOW_LIMIT
+        );
+        assert_eq!(*pressure.borrow_and_update(), STREAM_WINDOW_LIMIT);
+
+        // Verify boundary convergence when holding exactly GROWTH_STREAM_CUTOFF and cutoff-1.
+        let mut held: Vec<_> = (0..GROWTH_STREAM_CUTOFF)
+            .map(|_| received.track_stream())
+            .collect();
+        assert_eq!(
+            budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+            H2_BASE_WINDOW
+        );
+        assert_eq!(*pressure.borrow_and_update(), 0);
+
+        held.pop();
+        let expected_63 = H2_BASE_WINDOW
+            .saturating_add((PROCESS_WINDOW_BUDGET / (GROWTH_STREAM_CUTOFF - 1)) as u32)
+            .min(STREAM_WINDOW_LIMIT);
+        assert_eq!(
+            budget.ceiling(H2_BASE_WINDOW, STREAM_WINDOW_LIMIT),
+            expected_63
+        );
+        assert!(*pressure.borrow_and_update() > 0);
+    }
+
+    #[tokio::test]
+    async fn arrived_dekker_wakeup_does_not_miss_concurrent_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut peer) = tokio::io::duplex(1 << 16);
+        let (ping_tx, mut ping_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let peer_task = tokio::spawn(async move {
+            // Read HTTP/2 client connection preface and send empty server SETTINGS.
+            let mut preface = [0u8; 24];
+            peer.read_exact(&mut preface).await.unwrap();
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut hdr = [0u8; 9];
+            let mut payload = Vec::new();
+            while peer.read_exact(&mut hdr).await.is_ok() {
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let frame_type = hdr[3];
+                let flags = hdr[4];
+                payload.resize(len, 0);
+                if len > 0 && peer.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if frame_type == 4 && (flags & 1) == 0 {
+                    // SETTINGS ACK
+                    let _ = peer.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await;
+                } else if frame_type == 6 && (flags & 1) == 0 && len == 8 {
+                    // PING ACK
+                    let mut ack = [0u8; 17];
+                    ack[..9].copy_from_slice(&[0, 0, 8, 6, 1, 0, 0, 0, 0]);
+                    ack[9..].copy_from_slice(&payload);
+                    if peer.write_all(&ack).await.is_err() {
+                        break;
+                    }
+                    let _ = ping_tx.send(());
+                }
+            }
+        });
+
+        let (_sender, mut connection) = h2::client::Builder::new()
+            .handshake::<_, bytes::Bytes>(client)
+            .await
+            .unwrap();
+        let ping_pong = connection.ping_pong().unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let received = Arc::new(Received::with_budget(WindowBudget::new(
+            PROCESS_WINDOW_BUDGET,
+        )));
+        let (grown_tx, _grown_rx) = watch::channel(H2_BASE_WINDOW);
+        let bdp_task = tokio::spawn(run(
+            ping_pong,
+            received.clone(),
+            H2_BASE_WINDOW,
+            STREAM_WINDOW_LIMIT,
+            grown_tx,
+            None,
+            true,
+        ));
+
+        // Repeatedly wait until `bdp::run` enters the Dekker wait state (`waiting == true`)
+        // and deliver 1 byte (never saturates Estimator); every wakeup must produce a PING.
+        for i in 0..200 {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !received.waiting.load(SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("bdp::run did not enter wait state at iteration {i}"));
+            received.add(1);
+            tokio::time::timeout(Duration::from_secs(2), ping_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("bdp::run missed Dekker wakeup at iteration {i}"))
+                .expect("peer task exited early");
+        }
+
+        bdp_task.abort();
+        conn_task.abort();
+        peer_task.abort();
     }
 }

@@ -4,7 +4,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -93,6 +93,9 @@ thread_local! {
     static LARGE_COPY_BUF_POOL: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
     /// Initialised buffers of [`RELAY_BUFFER_LEN`], kept so as not to zero them per read.
     static PLAIN_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    /// Empty scratch buffers with capacity `RELAY_BUFFER_LEN..=2 * RELAY_BUFFER_LEN`,
+    /// reused without zero-filling on idle pauses.
+    static SCRATCH_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn take_copy_buf(cap: usize) -> BytesMut {
@@ -158,6 +161,33 @@ pub fn give_buffer(buffer: Vec<u8>) {
     }
 }
 
+/// An empty scratch buffer with at least [`RELAY_BUFFER_LEN`] capacity for a
+/// caller that appends encoded bytes; return it with [`give_scratch_buf`]
+/// whenever it would sit idle.
+pub fn take_scratch_buf() -> Vec<u8> {
+    SCRATCH_BUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .map(|mut buf| {
+            buf.clear();
+            buf
+        })
+        .unwrap_or_else(|| Vec::with_capacity(RELAY_BUFFER_LEN))
+}
+
+/// Returns a scratch buffer from [`take_scratch_buf`] to its pool without zeroing it.
+pub fn give_scratch_buf(mut buffer: Vec<u8>) {
+    let cap = buffer.capacity();
+    if (RELAY_BUFFER_LEN..=RELAY_BUFFER_LEN * 2).contains(&cap) {
+        buffer.clear();
+        let _ = SCRATCH_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < LARGE_COPY_POOL_LIMIT {
+                pool.push(buffer);
+            }
+        });
+    }
+}
+
 pub async fn copy<R, W>(reader: &mut R, writer: &mut W) -> io::Result<u64>
 where
     R: AsyncRead + Unpin + ?Sized,
@@ -175,6 +205,31 @@ where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
+    copy_with_capacity_progress(reader, writer, capacity, None).await
+}
+
+pub async fn copy_progress<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    progress: Progress,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    copy_with_capacity_progress(reader, writer, COPY_BUFFER, Some(progress)).await
+}
+
+pub async fn copy_with_capacity_progress<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    capacity: usize,
+    progress: Option<Progress>,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
     Copy {
         reader,
         writer,
@@ -184,6 +239,7 @@ where
         total: 0,
         read_done: false,
         need_flush: false,
+        progress,
     }
     .await
 }
@@ -197,6 +253,7 @@ struct Copy<'a, R: ?Sized, W: ?Sized> {
     total: u64,
     read_done: bool,
     need_flush: bool,
+    progress: Option<Progress>,
 }
 
 impl<R: ?Sized, W: ?Sized> Drop for Copy<'_, R, W> {
@@ -214,27 +271,38 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        loop {
+        let mut burst: usize = 0;
+        let result = 'outer: loop {
             if let Some(buf) = this.buf.as_mut() {
                 while this.pos < buf.len() {
-                    let n = ready!(Pin::new(&mut *this.writer).poll_write(cx, &buf[this.pos..]))?;
-                    if n == 0 {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                    match Pin::new(&mut *this.writer).poll_write(cx, &buf[this.pos..]) {
+                        Poll::Ready(Ok(0)) => {
+                            break 'outer Poll::Ready(Err(io::Error::from(
+                                io::ErrorKind::WriteZero,
+                            )));
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            this.pos += n;
+                            this.total += n as u64;
+                            this.need_flush = true;
+                        }
+                        Poll::Ready(Err(err)) => break 'outer Poll::Ready(Err(err)),
+                        Poll::Pending => break 'outer Poll::Pending,
                     }
-                    this.pos += n;
-                    this.total += n as u64;
-                    this.need_flush = true;
                 }
                 buf.clear();
                 this.pos = 0;
             }
             if this.read_done {
                 if this.need_flush {
-                    ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
-                    this.need_flush = false;
+                    match Pin::new(&mut *this.writer).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => this.need_flush = false,
+                        Poll::Ready(Err(err)) => break 'outer Poll::Ready(Err(err)),
+                        Poll::Pending => break 'outer Poll::Pending,
+                    }
                 }
                 release_copy_buf(&mut this.buf);
-                return Poll::Ready(Ok(this.total));
+                break 'outer Poll::Ready(Ok(this.total));
             }
             let cap = this.capacity;
             let buf = this.buf.get_or_insert_with(|| take_copy_buf(cap));
@@ -257,24 +325,34 @@ where
                             buf.set_len(filled);
                         }
                         this.pos = 0;
+                        burst = burst.saturating_add(filled);
                     }
                 }
                 Poll::Ready(Err(err)) => {
                     release_copy_buf(&mut this.buf);
-                    return Poll::Ready(Err(err));
+                    break 'outer Poll::Ready(Err(err));
                 }
                 Poll::Pending => {
                     // Release idle copy buffer back to the thread-local pool whenever no data is waiting.
                     release_copy_buf(&mut this.buf);
                     this.pos = 0;
                     if this.need_flush {
-                        ready!(Pin::new(&mut *this.writer).poll_flush(cx))?;
-                        this.need_flush = false;
+                        match Pin::new(&mut *this.writer).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => this.need_flush = false,
+                            Poll::Ready(Err(err)) => break 'outer Poll::Ready(Err(err)),
+                            Poll::Pending => break 'outer Poll::Pending,
+                        }
                     }
-                    return Poll::Pending;
+                    break 'outer Poll::Pending;
                 }
             }
+        };
+        if burst != 0
+            && let Some(progress) = &this.progress
+        {
+            progress.add(burst);
         }
+        result
     }
 }
 
@@ -706,5 +784,19 @@ mod tests {
         join::<io::Error, _, _>(async { Ok(()) }, async { Ok(()) }, Progress::default())
             .await
             .expect("both halves completed");
+    }
+
+    #[test]
+    fn scratch_buf_pool_reuses_empty_capacity_without_zeroing() {
+        let mut buf = take_scratch_buf();
+        assert_eq!(buf.len(), 0);
+        assert!(buf.capacity() >= RELAY_BUFFER_LEN);
+        buf.extend_from_slice(b"hello");
+        let ptr = buf.as_ptr() as usize;
+        give_scratch_buf(buf);
+        let reused = take_scratch_buf();
+        assert_eq!(reused.len(), 0);
+        assert_eq!(reused.as_ptr() as usize, ptr);
+        give_scratch_buf(reused);
     }
 }

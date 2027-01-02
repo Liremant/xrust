@@ -8,6 +8,10 @@ fn main() -> anyhow::Result<()> {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
 
+    if let Some(result) = xrust::try_run_sync_cli() {
+        return result;
+    }
+
     let run_mode = is_run_mode(std::env::args().skip(1));
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -18,7 +22,7 @@ fn main() -> anyhow::Result<()> {
         Err(error) if run_mode => {
             // Go main/run.go: configuration/start errors exit with 23 so that
             // systemd's RestartPreventExitStatus=23 stops restart loops.
-            println!("Failed to start: {error:#}");
+            println!("{}", xrust::i18n::failed_to_start(&error));
             std::process::exit(23);
         }
         other => other,
@@ -28,30 +32,40 @@ fn main() -> anyhow::Result<()> {
 /// True when the CLI arguments select the run/-test/-dump modes (the default
 /// mode or an explicit `run`), as opposed to a utility subcommand.
 fn is_run_mode(args: impl IntoIterator<Item = String>) -> bool {
-    match args.into_iter().next() {
-        None => false,
-        Some(first) => !matches!(
-            first.as_str(),
-            "version"
-                | "-version"
-                | "--version"
-                | "-v"
-                | "help"
-                | "-h"
-                | "--help"
-                | "api"
-                | "tls"
-                | "uuid"
-                | "x25519"
-                | "wg"
-                | "ed25519"
-                | "mldsa65"
-                | "mlkem768"
-                | "vlessenc"
-                | "base64"
-                | "convert"
-        ),
-    }
+    let mut iter = args.into_iter();
+    let first = loop {
+        match iter.next() {
+            None => return false,
+            Some(arg) if matches!(arg.as_str(), "--lang" | "-lang") => {
+                let _ = iter.next();
+            }
+            Some(arg) if arg.starts_with("--lang=") || arg.starts_with("-lang=") => {}
+            Some(arg) => break arg,
+        }
+    };
+    !matches!(
+        first.as_str(),
+        "version"
+            | "-version"
+            | "--version"
+            | "-v"
+            | "help"
+            | "-h"
+            | "--help"
+            | "api"
+            | "tls"
+            | "uuid"
+            | "x25519"
+            | "wg"
+            | "ed25519"
+            | "mldsa65"
+            | "mlkem768"
+            | "vlessenc"
+            | "base64"
+            | "convert"
+            | "doctor"
+            | "probe"
+    )
 }
 
 #[cfg(test)]
@@ -71,6 +85,8 @@ mod tests {
         assert!(!is_run_mode(args(&["api", "stats"])));
         assert!(!is_run_mode(args(&["uuid"])));
         assert!(!is_run_mode(args(&["version"])));
+        assert!(!is_run_mode(args(&["doctor"])));
+        assert!(!is_run_mode(args(&["probe", "example.com:443"])));
         assert!(!is_run_mode(args(&[])));
     }
 }

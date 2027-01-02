@@ -520,7 +520,7 @@ fn read_input_bytes(path: &str) -> Result<Vec<u8>> {
     std::fs::read(path).with_context(|| format!("failed to read certificate file {path}"))
 }
 
-fn load_cert_ders(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn load_cert_ders(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     let pems = pem::parse_many(raw).unwrap_or_default();
     let mut ders = Vec::new();
     for block in pems {
@@ -563,24 +563,24 @@ fn friendly_pk_alg(oid: &str) -> String {
     }
 }
 
-struct CertSummary {
-    subject: String,
-    common_name: String,
-    issuer: String,
-    serial_hex: String,
-    not_before: String,
-    not_after: String,
-    is_valid_now: bool,
-    is_ca: bool,
-    sig_alg: String,
-    pk_alg: String,
-    dns_names: Vec<String>,
-    ip_sans: Vec<String>,
-    sha256: String,
-    der_len: usize,
+pub(crate) struct CertSummary {
+    pub(crate) subject: String,
+    pub(crate) common_name: String,
+    pub(crate) issuer: String,
+    pub(crate) serial_hex: String,
+    pub(crate) not_before: String,
+    pub(crate) not_after: String,
+    pub(crate) is_valid_now: bool,
+    pub(crate) is_ca: bool,
+    pub(crate) sig_alg: String,
+    pub(crate) pk_alg: String,
+    pub(crate) dns_names: Vec<String>,
+    pub(crate) ip_sans: Vec<String>,
+    pub(crate) sha256: String,
+    pub(crate) der_len: usize,
 }
 
-fn parse_cert_summary(der: &[u8]) -> Result<CertSummary> {
+pub(crate) fn parse_cert_summary(der: &[u8]) -> Result<CertSummary> {
     let (_, cert) = X509Certificate::from_der(der)
         .map_err(|e| anyhow!("failed to parse X.509 certificate: {e}"))?;
     let common_name = cert
@@ -839,16 +839,16 @@ impl ServerVerifier for NoVerifyProbe {
     }
 }
 
-struct PingOutcome {
-    tls_version: String,
-    is_tls13: bool,
-    cipher_suite: String,
-    kx_group: String,
-    is_pq_kx: bool,
-    alpn: String,
-    cert_count: usize,
-    chain_len: usize,
-    leaf: Option<CertSummary>,
+pub(crate) struct PingOutcome {
+    pub(crate) tls_version: String,
+    pub(crate) is_tls13: bool,
+    pub(crate) cipher_suite: String,
+    pub(crate) kx_group: String,
+    pub(crate) is_pq_kx: bool,
+    pub(crate) alpn: String,
+    pub(crate) cert_count: usize,
+    pub(crate) chain_len: usize,
+    pub(crate) leaf: Option<CertSummary>,
 }
 
 fn format_protocol_version(v: Option<ProtocolVersion>) -> (String, bool) {
@@ -860,7 +860,7 @@ fn format_protocol_version(v: Option<ProtocolVersion>) -> (String, bool) {
     }
 }
 
-async fn run_single_ping(
+pub(crate) async fn run_single_ping(
     addr: SocketAddr,
     sni: Option<&str>,
     alpn: &[Vec<u8>],

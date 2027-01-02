@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::brutal::{BrutalConfig, BrutalOpts};
-use super::h2mux::H2Carrier;
+use super::h2mux::{ActiveGuard, H2Carrier};
 use super::{HANDSHAKE, Session, Stream, brutal, engine, wire};
 use crate::backend::Tunnel;
 use crate::egress::put_socks_target;
@@ -186,6 +186,12 @@ fn brutal_request() -> Result<Vec<u8>> {
     Ok(request)
 }
 
+enum PickResult {
+    Smux(Stream),
+    H2Mux(Arc<H2Carrier>, ActiveGuard),
+    NeedNew(CancellationToken),
+}
+
 impl Client {
     pub(crate) fn needs_socket(&self) -> bool {
         self.brutal.is_some()
@@ -202,6 +208,22 @@ impl Client {
         *pool = Pool::default();
     }
 
+    fn try_pick_existing(&self, request: &[u8]) -> Result<PickResult> {
+        let mut pool = self.pool.lock().unwrap();
+        pool.entries.retain(|c| !c.is_closed());
+        let full = pool.entries.len() >= self.carriers;
+        if let Some(carrier) = pool.entries.iter_mut().min_by_key(|c| c.count())
+            && (full || carrier.count() < self.threshold)
+        {
+            match carrier {
+                Carrier::Smux { .. } => Ok(PickResult::Smux(carrier.open_smux(request)?)),
+                Carrier::H2Mux(h2) => Ok(PickResult::H2Mux(h2.clone(), h2.acquire_slot())),
+            }
+        } else {
+            Ok(PickResult::NeedNew(pool.reset.clone()))
+        }
+    }
+
     pub(crate) async fn open<F>(
         &self,
         target: &Target,
@@ -215,34 +237,32 @@ impl Client {
             target.port != 0 && !wire::sentinel(target),
             "invalid SMUX target"
         );
-        let mut request = vec![0, if udp { 3 } else { 0 }];
+        let mut request = Vec::with_capacity(32);
+        request.extend_from_slice(&[0, if udp { 3 } else { 0 }]);
         put_socks_target(&mut request, target)?;
-        // Serialize creation, not data transfer. The guard covers the first
-        // admission too, so concurrent opens see the real stream count.
+        // Fast path checks existing healthy carriers without contending on
+        // `self.opening`; slow path serializes carrier creation and double-checks
+        // the pool before dialing, dropping `opening` before `h2.open()`.
         timeout(HANDSHAKE, async {
-            let _guard = self.opening.lock().await;
-            let (existing_h2, reset) = {
-                let mut pool = self.pool.lock().unwrap();
-                pool.entries.retain(|c| !c.is_closed());
-                let full = pool.entries.len() >= self.carriers;
-                if let Some(carrier) = pool.entries.iter_mut().min_by_key(|c| c.count())
-                    && (full || carrier.count() < self.threshold)
-                {
-                    match carrier {
-                        Carrier::Smux { .. } => {
-                            let stream = carrier.open_smux(&request)?;
-                            return Ok(Box::new(stream) as Box<dyn Tunnel>);
-                        }
-                        Carrier::H2Mux(h2) => (Some(h2.clone()), pool.reset.clone()),
-                    }
-                } else {
-                    (None, pool.reset.clone())
+            match self.try_pick_existing(&request)? {
+                PickResult::Smux(stream) => return Ok(Box::new(stream) as Box<dyn Tunnel>),
+                PickResult::H2Mux(h2, slot) => {
+                    let stream = h2.open_with_slot(&request, slot).await?;
+                    return Ok(Box::new(stream) as Box<dyn Tunnel>);
                 }
-            };
-            if let Some(h2) = existing_h2 {
-                let stream = h2.open(&request).await?;
-                return Ok(Box::new(stream) as Box<dyn Tunnel>);
+                PickResult::NeedNew(_) => {}
             }
+
+            let guard = self.opening.lock().await;
+            let reset = match self.try_pick_existing(&request)? {
+                PickResult::Smux(stream) => return Ok(Box::new(stream) as Box<dyn Tunnel>),
+                PickResult::H2Mux(h2, slot) => {
+                    drop(guard);
+                    let stream = h2.open_with_slot(&request, slot).await?;
+                    return Ok(Box::new(stream) as Box<dyn Tunnel>);
+                }
+                PickResult::NeedNew(reset) => reset,
+            };
 
             match self.protocol {
                 Protocol::H2Mux => {

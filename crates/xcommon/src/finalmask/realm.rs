@@ -155,18 +155,31 @@ pub fn decode_punch_packet(
         "invalid punch packet: packet too long"
     );
     let salt = &packet[..PUNCH_SALT_LEN];
-    let mut plain = packet[PUNCH_SALT_LEN..].to_vec();
-    xor_punch_packet(c, &mut plain, &meta.obfs_key, salt);
+    let body = &packet[PUNCH_SALT_LEN..];
+    let mask = c.sha256(&[&meta.obfs_key, salt]);
 
-    ensure!(plain[..8] == PUNCH_MAGIC, "invalid punch packet: bad magic");
-    let packet_type = PunchPacketType::from_u8(plain[8])?;
+    // Check the 8-byte magic on the stack first so non-punch UDP datagrams exit
+    // immediately without allocating or XORing the rest of the packet.
+    let mut header = [0u8; PUNCH_HEADER_LEN];
+    for i in 0..8 {
+        header[i] = body[i] ^ mask[i];
+    }
     ensure!(
-        plain[9..PUNCH_HEADER_LEN] == meta.nonce,
+        header[..8] == PUNCH_MAGIC,
+        "invalid punch packet: bad magic"
+    );
+
+    for i in 8..PUNCH_HEADER_LEN {
+        header[i] = body[i] ^ mask[i];
+    }
+    let packet_type = PunchPacketType::from_u8(header[8])?;
+    ensure!(
+        header[9..PUNCH_HEADER_LEN] == meta.nonce,
         "invalid punch packet: nonce mismatch"
     );
     Ok(PunchPacket {
         packet_type,
-        padding_length: plain.len() - PUNCH_HEADER_LEN,
+        padding_length: body.len() - PUNCH_HEADER_LEN,
     })
 }
 

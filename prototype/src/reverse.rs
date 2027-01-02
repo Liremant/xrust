@@ -18,17 +18,24 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message as _;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, SimplexStream, WriteHalf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, SimplexStream,
+    WriteHalf,
+};
+use tokio::sync::mpsc::error::{SendError, TrySendError};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Instant, MissedTickBehavior, timeout};
+use tokio::time::{Instant, MissedTickBehavior, Sleep, timeout};
 use uuid::Uuid;
 
 use crate::backend::{Backend, Flow, Tunnel};
@@ -60,6 +67,8 @@ const UDP: u8 = 2;
 const CONTROL_SESSION_ID: u16 = 1;
 const MAX_SESSIONS: usize = 256;
 const MAX_CHUNK: usize = 8192;
+const READ_SLAB_CAPACITY: usize = 64 * 1024;
+const WRITE_SLAB_CAPACITY: usize = 32 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for one bridge -> portal dial (shutdown is also honoured while dialing).
 const BRIDGE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -134,58 +143,121 @@ struct RevFrame {
     options: u8,
     network: Option<u8>,
     target: Option<Target>,
-    payload: Option<Vec<u8>>,
+    payload: Option<Bytes>,
+}
+
+async fn read_exact_bytes_mut(
+    reader: &mut (impl AsyncRead + Unpin),
+    dst: &mut BytesMut,
+    len: usize,
+) -> std::io::Result<()> {
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = std::future::poll_fn(|cx| {
+            let spare = dst.spare_capacity_mut();
+            let to_read = remaining.min(spare.len());
+            let mut rb = ReadBuf::uninit(&mut spare[..to_read]);
+            match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+            }
+        })
+        .await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "early eof reading reverse Mux frame payload",
+            ));
+        }
+        // SAFETY: `poll_read` initialized `n` bytes at the start of `dst.spare_capacity_mut()`.
+        unsafe {
+            dst.advance_mut(n);
+        }
+        remaining -= n;
+    }
+    Ok(())
+}
+
+async fn read_some_bytes_mut(
+    reader: &mut (impl AsyncRead + Unpin),
+    dst: &mut BytesMut,
+    max_len: usize,
+) -> std::io::Result<usize> {
+    let n = std::future::poll_fn(|cx| {
+        let spare = dst.spare_capacity_mut();
+        let to_read = max_len.min(spare.len());
+        let mut rb = ReadBuf::uninit(&mut spare[..to_read]);
+        match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+        }
+    })
+    .await?;
+    if n > 0 {
+        // SAFETY: `poll_read` initialized `n` bytes at the start of `dst.spare_capacity_mut()`.
+        unsafe {
+            dst.advance_mut(n);
+        }
+    }
+    Ok(n)
 }
 
 impl RevFrame {
+    #[cfg(test)]
     async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<Self>> {
-        let high = match reader.read_u8().await {
-            Ok(byte) => byte,
+        let mut slab = BytesMut::new();
+        Self::read_with_slab(reader, &mut slab).await
+    }
+
+    async fn read_with_slab(
+        reader: &mut (impl AsyncRead + Unpin),
+        slab: &mut BytesMut,
+    ) -> Result<Option<Self>> {
+        let mut len_buf = [0u8; 2];
+        match reader.read_exact(&mut len_buf).await {
+            Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
             Err(error) => return Err(error.into()),
-        };
-        let length = usize::from(u16::from_be_bytes([high, reader.read_u8().await?]));
+        }
+        let length = usize::from(u16::from_be_bytes(len_buf));
         ensure!(
             (4..=512).contains(&length),
             "invalid reverse Mux metadata length: {length}"
         );
-        let mut storage = [0u8; 512];
-        reader.read_exact(&mut storage[..length]).await?;
-        let mut metadata = &storage[..length];
-        let id = metadata.read_u16().await?;
-        let status = metadata.read_u8().await?;
-        let options = metadata.read_u8().await?;
-        ensure!(
-            options & !(DATA | ERROR) == 0,
-            "invalid reverse Mux options"
-        );
 
-        let (network, target) = match status {
-            NEW => {
-                let network = metadata.read_u8().await?;
-                ensure!(
-                    matches!(network, TCP | UDP),
-                    "invalid reverse Mux network: {network}"
-                );
-                let target = read_target_allow_zero_port(&mut metadata).await?;
-                // Remaining metadata bytes (optional XUDP GlobalID or ReverseMux
-                // Inbound source/local addresses from Go Xray) are safely ignored.
-                (Some(network), Some(target))
-            }
-            KEEP if !metadata.is_empty() && metadata[0] == UDP => {
-                let _ = metadata.read_u8().await?;
-                let target = read_target_allow_zero_port(&mut metadata).await?;
-                (Some(UDP), Some(target))
-            }
-            KEEP | END | HEARTBEAT => (None, None),
-            _ => bail!("invalid reverse Mux status: {status}"),
+        let (id, status, options, network, target) = if length == 4 {
+            let mut hdr = [0u8; 4];
+            reader.read_exact(&mut hdr).await?;
+            let id = u16::from_be_bytes([hdr[0], hdr[1]]);
+            let status = hdr[2];
+            let options = hdr[3];
+            ensure!(
+                options & !(DATA | ERROR) == 0,
+                "invalid reverse Mux options"
+            );
+            ensure!(
+                matches!(status, KEEP | END | HEARTBEAT),
+                "invalid reverse Mux status: {status}"
+            );
+            (id, status, options, None, None)
+        } else {
+            Self::read_extended_header(reader, length).await?
         };
 
         let payload = if options & DATA != 0 {
             let payload_len = usize::from(reader.read_u16().await?);
-            let mut bytes = vec![0u8; payload_len];
-            reader.read_exact(&mut bytes).await?;
-            Some(bytes)
+            if payload_len == 0 {
+                Some(Bytes::new())
+            } else {
+                slab.clear();
+                if slab.capacity() < payload_len {
+                    slab.reserve(payload_len.max(READ_SLAB_CAPACITY));
+                }
+                read_exact_bytes_mut(reader, slab, payload_len).await?;
+                Some(slab.split_to(payload_len).freeze())
+            }
         } else {
             None
         };
@@ -199,6 +271,175 @@ impl RevFrame {
             payload,
         }))
     }
+
+    async fn read_extended_header(
+        reader: &mut (impl AsyncRead + Unpin),
+        length: usize,
+    ) -> Result<(u16, u8, u8, Option<u8>, Option<Target>)> {
+        if length <= 64 {
+            let mut storage = [0u8; 64];
+            reader.read_exact(&mut storage[..length]).await?;
+            Self::parse_extended_header(&storage[..length]).await
+        } else {
+            let mut storage = [0u8; 512];
+            reader.read_exact(&mut storage[..length]).await?;
+            Self::parse_extended_header(&storage[..length]).await
+        }
+    }
+
+    async fn parse_extended_header(
+        metadata: &[u8],
+    ) -> Result<(u16, u8, u8, Option<u8>, Option<Target>)> {
+        let id = u16::from_be_bytes([metadata[0], metadata[1]]);
+        let status = metadata[2];
+        let options = metadata[3];
+        ensure!(
+            options & !(DATA | ERROR) == 0,
+            "invalid reverse Mux options"
+        );
+        let mut rest = &metadata[4..];
+        let (network, target) = match status {
+            NEW => {
+                let network = rest.read_u8().await?;
+                ensure!(
+                    matches!(network, TCP | UDP),
+                    "invalid reverse Mux network: {network}"
+                );
+                let target = read_target_allow_zero_port(&mut rest).await?;
+                // Remaining metadata bytes (optional XUDP GlobalID or ReverseMux
+                // Inbound source/local addresses from Go Xray) are safely ignored.
+                (Some(network), Some(target))
+            }
+            KEEP if !rest.is_empty() && rest[0] == UDP => {
+                rest = &rest[1..];
+                let target = read_target_allow_zero_port(&mut rest).await?;
+                (Some(UDP), Some(target))
+            }
+            KEEP | END | HEARTBEAT => (None, None),
+            _ => bail!("invalid reverse Mux status: {status}"),
+        };
+        Ok((id, status, options, network, target))
+    }
+}
+
+enum OutboundFrame {
+    /// Pre-encoded frame stored in a reusable slab (`Bytes`).
+    Bytes(Bytes),
+    /// Inline 6-byte frame (e.g. `END`) — zero heap allocation.
+    Inline([u8; 6]),
+    /// UDP response frame encoded directly into the writer batch without an
+    /// intermediate `Vec<u8>` allocation per datagram.
+    UdpResponse { id: u16, packet: Packet },
+}
+
+impl OutboundFrame {
+    fn end(id: u16, error: bool) -> Self {
+        let [id_hi, id_lo] = id.to_be_bytes();
+        Self::Inline([0, 4, id_hi, id_lo, END, if error { ERROR } else { 0 }])
+    }
+
+    fn as_encoded(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes.as_ref()),
+            Self::Inline(arr) => Some(arr.as_slice()),
+            Self::UdpResponse { .. } => None,
+        }
+    }
+
+    fn append_to(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Bytes(bytes) => out.extend_from_slice(&bytes),
+            Self::Inline(arr) => out.extend_from_slice(&arr),
+            Self::UdpResponse { id, packet } => {
+                put_response(out, id, Some(&packet.target), Some(&packet.data), false);
+            }
+        }
+    }
+}
+
+async fn write_outbound_frames<W>(
+    writer: &mut W,
+    first: OutboundFrame,
+    queue: &mut mpsc::Receiver<OutboundFrame>,
+    batch: &mut Vec<u8>,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    crate::mux::write_queued(
+        writer,
+        first,
+        queue,
+        batch,
+        OutboundFrame::as_encoded,
+        OutboundFrame::append_to,
+    )
+    .await
+}
+
+fn put_target_bytes_mut(dst: &mut BytesMut, target: &Target) {
+    dst.put_u16(target.port);
+    match &target.host {
+        Host::Ip(IpAddr::V4(ip)) => {
+            dst.put_u8(1);
+            dst.put_slice(&ip.octets());
+        }
+        Host::Name(name) => {
+            dst.put_u8(2);
+            dst.put_u8(name.len() as u8);
+            dst.put_slice(name.as_bytes());
+        }
+        Host::Ip(IpAddr::V6(ip)) => {
+            dst.put_u8(3);
+            dst.put_slice(&ip.octets());
+        }
+    }
+}
+
+fn encode_keep_tcp_into_slab(slab: &mut BytesMut, id: u16, payload: &[u8]) -> OutboundFrame {
+    let total = 8 + payload.len();
+    slab.clear();
+    if slab.capacity() < total {
+        slab.reserve(total.max(WRITE_SLAB_CAPACITY));
+    }
+    slab.put_u16(4);
+    slab.put_u16(id);
+    slab.put_u8(KEEP);
+    slab.put_u8(DATA);
+    slab.put_u16(payload.len() as u16);
+    slab.put_slice(payload);
+    OutboundFrame::Bytes(slab.split_to(total).freeze())
+}
+
+fn encode_udp_into_slab(
+    slab: &mut BytesMut,
+    id: u16,
+    status: u8,
+    target: Option<&Target>,
+    payload: &[u8],
+) -> OutboundFrame {
+    let est =
+        32 + target.map_or(0, |t| match &t.host {
+            Host::Name(n) => n.len(),
+            _ => 18,
+        }) + payload.len();
+    slab.clear();
+    if slab.capacity() < est {
+        slab.reserve(est.max(WRITE_SLAB_CAPACITY));
+    }
+    slab.put_u16(0);
+    slab.put_u16(id);
+    slab.put_u8(status);
+    slab.put_u8(DATA);
+    if let Some(target) = target {
+        slab.put_u8(UDP);
+        put_target_bytes_mut(slab, target);
+    }
+    let meta_len = (slab.len() - 2) as u16;
+    slab[..2].copy_from_slice(&meta_len.to_be_bytes());
+    slab.put_u16(payload.len() as u16);
+    slab.put_slice(payload);
+    OutboundFrame::Bytes(slab.split().freeze())
 }
 
 fn encode_new_tcp(id: u16, target: &Target, payload: Option<&[u8]>) -> Vec<u8> {
@@ -235,17 +476,6 @@ fn encode_new_udp(id: u16, target: &Target, payload: Option<&[u8]>) -> Vec<u8> {
     frame
 }
 
-fn encode_keep_tcp(id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(8 + payload.len());
-    frame.extend_from_slice(&4u16.to_be_bytes());
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.push(KEEP);
-    frame.push(DATA);
-    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
-}
-
 fn encode_keep_udp(id: u16, target: Option<&Target>, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32 + payload.len());
     frame.extend_from_slice(&[0, 0]);
@@ -263,15 +493,34 @@ fn encode_keep_udp(id: u16, target: Option<&Target>, payload: &[u8]) -> Vec<u8> 
     frame
 }
 
-fn encode_end(id: u16, error: bool) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(6);
-    frame.extend_from_slice(&4u16.to_be_bytes());
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.push(END);
-    frame.push(if error { ERROR } else { 0 });
-    frame
+fn put_response(
+    out: &mut Vec<u8>,
+    id: u16,
+    target: Option<&Target>,
+    payload: Option<&[u8]>,
+    failed: bool,
+) {
+    let start = out.len();
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&id.to_be_bytes());
+    if payload.is_some() {
+        out.extend_from_slice(&[KEEP, DATA]);
+    } else {
+        out.extend_from_slice(&[END, if failed { ERROR } else { 0 }]);
+    }
+    if let Some(target) = target {
+        out.push(UDP);
+        put_target(out, target);
+    }
+    let meta_len = (out.len() - start - 2) as u16;
+    out[start..start + 2].copy_from_slice(&meta_len.to_be_bytes());
+    if let Some(data) = payload {
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+    }
 }
 
+#[cfg(test)]
 fn encode_response(
     id: u16,
     target: Option<&Target>,
@@ -279,23 +528,7 @@ fn encode_response(
     failed: bool,
 ) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32 + payload.map_or(0, <[u8]>::len));
-    frame.extend_from_slice(&[0, 0]);
-    frame.extend_from_slice(&id.to_be_bytes());
-    if payload.is_some() {
-        frame.extend_from_slice(&[KEEP, DATA]);
-    } else {
-        frame.extend_from_slice(&[END, if failed { ERROR } else { 0 }]);
-    }
-    if let Some(target) = target {
-        frame.push(UDP);
-        put_target(&mut frame, target);
-    }
-    let meta_len = (frame.len() - 2) as u16;
-    frame[..2].copy_from_slice(&meta_len.to_be_bytes());
-    if let Some(data) = payload {
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        frame.extend_from_slice(data);
-    }
+    put_response(&mut frame, id, target, payload, failed);
     frame
 }
 
@@ -469,7 +702,7 @@ impl StaticMuxPicker {
 }
 
 enum PortalSession {
-    Tcp(mpsc::Sender<Vec<u8>>),
+    Tcp(mpsc::Sender<Bytes>),
     Udp {
         tx: mpsc::Sender<Packet>,
         default_target: Target,
@@ -477,7 +710,7 @@ enum PortalSession {
 }
 
 struct PortalWorker {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<OutboundFrame>,
     sessions: Arc<StdMutex<HashMap<u16, PortalSession>>>,
     next_id: AtomicU16,
     active: Arc<AtomicUsize>,
@@ -491,8 +724,9 @@ impl PortalWorker {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::with_capacity(64 * 1024, reader);
+        let (tx, mut rx) = mpsc::channel::<OutboundFrame>(64);
         let sessions = Arc::new(StdMutex::new(HashMap::<u16, PortalSession>::new()));
         let active = Arc::new(AtomicUsize::new(0));
         let total = Arc::new(AtomicUsize::new(0));
@@ -516,14 +750,35 @@ impl PortalWorker {
             let active = active.clone();
             let closed = closed.clone();
             tokio::spawn(async move {
+                enum CachedPortalSession {
+                    Tcp(mpsc::WeakSender<Bytes>),
+                    Udp {
+                        tx: mpsc::WeakSender<Packet>,
+                        default_target: Target,
+                    },
+                }
+                enum Dispatch {
+                    Tcp(mpsc::Sender<Bytes>),
+                    Udp(mpsc::Sender<Packet>, Target),
+                }
+                // Cache the most recent session as a WeakSender so consecutive frames
+                // on the same stream avoid locking `sessions` while still letting
+                // `PortalWorker::close()` / `remove_session()` close the receiver
+                // immediately even when this task is parked in `RevFrame::read_with_slab`.
+                let mut last_session: Option<(u16, CachedPortalSession)> = None;
+                let mut read_slab = BytesMut::new();
+
                 loop {
-                    let frame = match RevFrame::read(&mut reader).await {
+                    let frame = match RevFrame::read_with_slab(&mut reader, &mut read_slab).await {
                         Ok(Some(f)) => f,
                         Ok(None) | Err(_) => break,
                     };
                     match frame.status {
                         HEARTBEAT => continue,
                         END => {
+                            if last_session.as_ref().is_some_and(|(id, _)| *id == frame.id) {
+                                last_session = None;
+                            }
                             let mut map = sessions.lock().unwrap();
                             if map.remove(&frame.id).is_some() {
                                 active.store(map.len(), Ordering::Relaxed);
@@ -533,22 +788,58 @@ impl PortalWorker {
                             let Some(data) = frame.payload else {
                                 continue;
                             };
-                            enum Dispatch {
-                                Tcp(mpsc::Sender<Vec<u8>>),
-                                Udp(mpsc::Sender<Packet>, Target),
+                            let mut frame_target = frame.target;
+                            let mut dispatch = None;
+                            let mut stale_cache = false;
+                            if let Some((cached_id, cached)) = last_session.as_ref()
+                                && *cached_id == frame.id
+                            {
+                                dispatch = match cached {
+                                    CachedPortalSession::Tcp(tx) => tx.upgrade().map(Dispatch::Tcp),
+                                    CachedPortalSession::Udp { tx, default_target } => {
+                                        tx.upgrade().map(|tx| {
+                                            let target = frame_target
+                                                .take()
+                                                .unwrap_or_else(|| default_target.clone());
+                                            Dispatch::Udp(tx, target)
+                                        })
+                                    }
+                                };
+                                stale_cache = dispatch.is_none();
                             }
-                            let dispatch = {
+                            if stale_cache {
+                                last_session = None;
+                            }
+                            if dispatch.is_none() {
+                                let mut new_cache = None;
                                 let map = sessions.lock().unwrap();
-                                match map.get(&frame.id) {
-                                    Some(PortalSession::Tcp(tx)) => Some(Dispatch::Tcp(tx.clone())),
+                                dispatch = match map.get(&frame.id) {
+                                    Some(PortalSession::Tcp(tx)) => {
+                                        new_cache = Some((
+                                            frame.id,
+                                            CachedPortalSession::Tcp(tx.downgrade()),
+                                        ));
+                                        Some(Dispatch::Tcp(tx.clone()))
+                                    }
                                     Some(PortalSession::Udp { tx, default_target }) => {
                                         let target =
-                                            frame.target.unwrap_or_else(|| default_target.clone());
+                                            frame_target.unwrap_or_else(|| default_target.clone());
+                                        new_cache = Some((
+                                            frame.id,
+                                            CachedPortalSession::Udp {
+                                                tx: tx.downgrade(),
+                                                default_target: default_target.clone(),
+                                            },
+                                        ));
                                         Some(Dispatch::Udp(tx.clone(), target))
                                     }
                                     None => None,
+                                };
+                                drop(map);
+                                if new_cache.is_some() {
+                                    last_session = new_cache;
                                 }
-                            };
+                            }
                             let send_failed = match dispatch {
                                 Some(Dispatch::Tcp(tx)) => tx.send(data).await.is_err(),
                                 Some(Dispatch::Udp(tx, target)) => {
@@ -557,6 +848,9 @@ impl PortalWorker {
                                 None => false,
                             };
                             if send_failed {
+                                if last_session.as_ref().is_some_and(|(id, _)| *id == frame.id) {
+                                    last_session = None;
+                                }
                                 let mut map = sessions.lock().unwrap();
                                 if map.remove(&frame.id).is_some() {
                                     active.store(map.len(), Ordering::Relaxed);
@@ -580,7 +874,8 @@ impl PortalWorker {
             let closed = closed.clone();
             tokio::spawn(async move {
                 let mut batch = Vec::new();
-                let idle = tokio::time::sleep(DRAIN_INACTIVITY);
+                let mut last_activity = Instant::now();
+                let idle = tokio::time::sleep_until(last_activity + DRAIN_INACTIVITY);
                 tokio::pin!(idle);
                 loop {
                     tokio::select! {
@@ -588,16 +883,20 @@ impl PortalWorker {
                             let Some(frame) = frame else {
                                 break;
                             };
-                            if crate::mux::write_frames(&mut writer, frame, &mut rx, &mut batch)
+                            if write_outbound_frames(&mut writer, frame, &mut rx, &mut batch)
                                 .await
                                 .is_err()
                             {
                                 break;
                             }
-                            idle.as_mut().reset(Instant::now() + DRAIN_INACTIVITY);
+                            last_activity = Instant::now();
                         }
                         _ = &mut idle => {
-                            break;
+                            if last_activity.elapsed() < DRAIN_INACTIVITY {
+                                idle.as_mut().reset(last_activity + DRAIN_INACTIVITY);
+                            } else {
+                                break;
+                            }
                         }
                     }
                 }
@@ -652,9 +951,17 @@ impl PortalWorker {
                         let encoded = ctl.encode_to_vec();
                         let frame = if first_frame {
                             first_frame = false;
-                            encode_new_udp(CONTROL_SESSION_ID, &control_target, Some(&encoded))
+                            OutboundFrame::Bytes(Bytes::from(encode_new_udp(
+                                CONTROL_SESSION_ID,
+                                &control_target,
+                                Some(&encoded),
+                            )))
                         } else {
-                            encode_keep_udp(CONTROL_SESSION_ID, None, &encoded)
+                            OutboundFrame::Bytes(Bytes::from(encode_keep_udp(
+                                CONTROL_SESSION_ID,
+                                None,
+                                &encoded,
+                            )))
                         };
                         if tx.send(frame).await.is_err() {
                             break;
@@ -662,7 +969,7 @@ impl PortalWorker {
                     }
 
                     if should_drain {
-                        let _ = tx.send(encode_end(CONTROL_SESSION_ID, false)).await;
+                        let _ = tx.send(OutboundFrame::end(CONTROL_SESSION_ID, false)).await;
                         break;
                     }
                 }
@@ -725,58 +1032,26 @@ impl PortalWorker {
     }
 
     async fn open_tcp(self: &Arc<Self>, target: &Target) -> Result<Box<dyn Tunnel>> {
-        let (rx_tx, mut rx_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (rx_tx, rx_rx) = mpsc::channel::<Bytes>(32);
         let id = self
             .allocate_session(PortalSession::Tcp(rx_tx))
             .context("reverse portal worker full or closed")?;
 
-        let new_frame = encode_new_tcp(id, target, None);
+        let new_frame = OutboundFrame::Bytes(Bytes::from(encode_new_tcp(id, target, None)));
         if self.tx.send(new_frame).await.is_err() {
             self.remove_session(id);
             bail!("reverse portal worker closed while sending NEW");
         }
 
-        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-        let (mut up_read, mut down_write) = tokio::io::split(server_side);
-        let worker = self.clone();
-        let tx = self.tx.clone();
-
-        tokio::spawn(async move {
-            let tx_up = tx.clone();
-            let upload = async move {
-                let mut buf = vec![0u8; MAX_CHUNK];
-                let mut clean_eof = false;
-                loop {
-                    match up_read.read(&mut buf).await {
-                        Ok(0) => {
-                            clean_eof = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            if tx_up.send(encode_keep_tcp(id, &buf[..n])).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let _ = tx_up.send(encode_end(id, !clean_eof)).await;
-            };
-
-            let download = async move {
-                while let Some(chunk) = rx_rx.recv().await {
-                    if down_write.write_all(&chunk).await.is_err() {
-                        break;
-                    }
-                }
-                let _ = down_write.shutdown().await;
-            };
-
-            tokio::join!(upload, download);
-            worker.remove_session(id);
-        });
-
-        Ok(Box::new(client_side))
+        Ok(Box::new(ReverseTcpStream {
+            worker: self.clone(),
+            id,
+            rx: rx_rx,
+            read_buf: Bytes::new(),
+            write_slab: BytesMut::new(),
+            reserve_fut: None,
+            write_closed: false,
+        }))
     }
 
     async fn open_udp(
@@ -795,9 +1070,195 @@ impl PortalWorker {
             worker: self.clone(),
             id,
             first: true,
+            write_slab: BytesMut::new(),
         };
         let receiver = ReverseUdpReceiver { rx: rx_rx };
         Ok((sender, receiver))
+    }
+}
+
+type ReserveFuture = Pin<
+    Box<
+        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<OutboundFrame>, SendError<()>>>
+            + Send
+            + 'static,
+    >,
+>;
+
+struct ReverseTcpStream {
+    worker: Arc<PortalWorker>,
+    id: u16,
+    rx: mpsc::Receiver<Bytes>,
+    read_buf: Bytes,
+    write_slab: BytesMut,
+    reserve_fut: Option<ReserveFuture>,
+    write_closed: bool,
+}
+
+impl ReverseTcpStream {
+    fn poll_send_with(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        make_frame: impl FnOnce(&mut BytesMut) -> OutboundFrame,
+    ) -> Poll<std::io::Result<()>> {
+        if self.worker.is_closed() {
+            self.reserve_fut = None;
+            return Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "reverse portal worker closed",
+            )));
+        }
+
+        if let Some(fut) = self.reserve_fut.as_mut() {
+            return match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(permit)) => {
+                    self.reserve_fut = None;
+                    let _ = permit.send(make_frame(&mut self.write_slab));
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(_)) => {
+                    self.reserve_fut = None;
+                    Poll::Ready(Err(std::io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "reverse portal worker closed",
+                    )))
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+
+        match self.worker.tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(make_frame(&mut self.write_slab));
+                Poll::Ready(Ok(()))
+            }
+            Err(TrySendError::Closed(())) => Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "reverse portal worker closed",
+            ))),
+            Err(TrySendError::Full(())) => {
+                let mut fut: ReserveFuture = Box::pin(self.worker.tx.clone().reserve_owned());
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(permit)) => {
+                        let _ = permit.send(make_frame(&mut self.write_slab));
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "reverse portal worker closed",
+                    ))),
+                    Poll::Pending => {
+                        self.reserve_fut = Some(fut);
+                        Poll::Pending
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for ReverseTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        loop {
+            if !this.read_buf.is_empty() {
+                let n = this.read_buf.len().min(buf.remaining());
+                buf.put_slice(&this.read_buf.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let n = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        this.read_buf = chunk.slice(n..);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ReverseTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.write_closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "reverse stream already shut down",
+            )));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let n = buf.len().min(MAX_CHUNK);
+        let id = this.id;
+        match this.poll_send_with(cx, |write_slab| {
+            encode_keep_tcp_into_slab(write_slab, id, &buf[..n])
+        }) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(n)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.write_closed {
+            return Poll::Ready(Ok(()));
+        }
+        let id = this.id;
+        match this.poll_send_with(cx, |_| OutboundFrame::end(id, false)) {
+            Poll::Ready(Ok(())) => {
+                this.write_closed = true;
+                this.write_slab = BytesMut::new();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_)) => {
+                this.write_closed = true;
+                this.write_slab = BytesMut::new();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for ReverseTcpStream {
+    fn drop(&mut self) {
+        self.worker.remove_session(self.id);
+        if !self.write_closed
+            && !self.worker.is_closed()
+            && let Err(TrySendError::Full(frame)) =
+                self.worker.tx.try_send(OutboundFrame::end(self.id, false))
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let tx = self.worker.tx.clone();
+            handle.spawn(async move {
+                let _ = tx.send(frame).await;
+            });
+        }
     }
 }
 
@@ -805,17 +1266,20 @@ pub struct ReverseUdpSender {
     worker: Arc<PortalWorker>,
     id: u16,
     first: bool,
+    write_slab: BytesMut,
 }
 
 impl ReverseUdpSender {
     pub async fn send(&mut self, target: &Target, payload: &[u8]) -> Result<()> {
         ensure!(payload.len() <= 65_507, "oversized UDP packet");
-        let frame = if self.first {
+        let status = if self.first {
             self.first = false;
-            encode_new_udp(self.id, target, Some(payload))
+            NEW
         } else {
-            encode_keep_udp(self.id, Some(target), payload)
+            KEEP
         };
+        let frame =
+            encode_udp_into_slab(&mut self.write_slab, self.id, status, Some(target), payload);
         self.worker
             .tx
             .send(frame)
@@ -828,7 +1292,7 @@ impl Drop for ReverseUdpSender {
     fn drop(&mut self) {
         self.worker.remove_session(self.id);
         if !self.first {
-            let _ = self.worker.tx.try_send(encode_end(self.id, false));
+            let _ = self.worker.tx.try_send(OutboundFrame::end(self.id, false));
         }
     }
 }
@@ -1014,15 +1478,70 @@ fn split_workers(workers: &mut Vec<Arc<BridgeWorker>>, draining: &mut Vec<Arc<Br
     draining.retain(|w| !w.is_closed());
 }
 
-/// Recomputes the number of live (non-control) sessions of a worker.
-fn recount_sessions(sessions: &HashMap<u16, BridgeSession>, active_connections: &AtomicUsize) {
-    active_connections.store(
-        sessions
-            .values()
-            .filter(|s| !matches!(s.input, Some(BridgeInput::Control)))
-            .count(),
-        Ordering::Relaxed,
-    );
+/// Session table for a bridge worker that tracks active (non-control) user
+/// sessions incrementally in O(1) instead of scanning all sessions on every
+/// lifecycle transition.
+struct BridgeSessions {
+    map: HashMap<u16, BridgeSession>,
+    active_user_sessions: usize,
+}
+
+impl BridgeSessions {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            active_user_sessions: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn get(&self, id: &u16) -> Option<&BridgeSession> {
+        self.map.get(id)
+    }
+
+    fn get_mut(&mut self, id: &u16) -> Option<&mut BridgeSession> {
+        self.map.get_mut(id)
+    }
+
+    fn insert(
+        &mut self,
+        id: u16,
+        session: BridgeSession,
+        active_connections: &AtomicUsize,
+    ) -> Option<BridgeSession> {
+        let new_is_user = !matches!(session.input, Some(BridgeInput::Control));
+        let old = self.map.insert(id, session);
+        let old_is_user = old
+            .as_ref()
+            .is_some_and(|s| !matches!(s.input, Some(BridgeInput::Control)));
+        match (old_is_user, new_is_user) {
+            (false, true) => {
+                self.active_user_sessions += 1;
+                active_connections.store(self.active_user_sessions, Ordering::Relaxed);
+            }
+            (true, false) => {
+                self.active_user_sessions -= 1;
+                active_connections.store(self.active_user_sessions, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        old
+    }
+
+    fn remove(&mut self, id: &u16, active_connections: &AtomicUsize) -> Option<BridgeSession> {
+        let removed = self.map.remove(id);
+        if removed
+            .as_ref()
+            .is_some_and(|s| !matches!(s.input, Some(BridgeInput::Control)))
+        {
+            self.active_user_sessions -= 1;
+            active_connections.store(self.active_user_sessions, Ordering::Relaxed);
+        }
+        removed
+    }
 }
 
 enum BridgeInput {
@@ -1035,13 +1554,49 @@ enum BridgeInput {
 }
 
 impl BridgeInput {
-    async fn send(&mut self, target: Option<Target>, data: Vec<u8>) -> Result<()> {
+    async fn send(
+        &mut self,
+        target: Option<Target>,
+        data: Bytes,
+        mut write_deadline: Pin<&mut Sleep>,
+    ) -> Result<()> {
         match self {
             Self::Control => Ok(()),
             Self::Tcp(stream) => {
                 ensure!(target.is_none(), "UDP target on a TCP reverse Mux stream");
-                timeout(WRITE_TIMEOUT, stream.write_all(&data)).await??;
-                Ok(())
+                let mut written = 0;
+                let mut armed = false;
+                std::future::poll_fn(|cx| {
+                    while written < data.len() {
+                        match Pin::new(&mut *stream).poll_write(cx, &data[written..]) {
+                            Poll::Ready(Ok(0)) => {
+                                return Poll::Ready(Err(anyhow::anyhow!(
+                                    "reverse TCP simplex write returned zero bytes"
+                                )));
+                            }
+                            Poll::Ready(Ok(n)) => {
+                                written += n;
+                            }
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
+                            Poll::Pending => {
+                                if !armed {
+                                    write_deadline
+                                        .as_mut()
+                                        .reset(Instant::now() + WRITE_TIMEOUT);
+                                    armed = true;
+                                }
+                                if write_deadline.as_mut().poll(cx).is_ready() {
+                                    return Poll::Ready(Err(anyhow::anyhow!(
+                                        "reverse TCP write timed out"
+                                    )));
+                                }
+                                return Poll::Pending;
+                            }
+                        }
+                    }
+                    Poll::Ready(Ok(()))
+                })
+                .await
             }
             Self::Udp {
                 packets,
@@ -1052,8 +1607,23 @@ impl BridgeInput {
                     target: target.unwrap_or_else(|| default.clone()),
                     data,
                 };
-                timeout(WRITE_TIMEOUT, packets.send(packet)).await??;
-                Ok(())
+                match packets.try_send(packet) {
+                    Ok(()) => Ok(()),
+                    Err(TrySendError::Closed(_)) => bail!("reverse UDP session closed"),
+                    Err(TrySendError::Full(packet)) => {
+                        write_deadline
+                            .as_mut()
+                            .reset(Instant::now() + WRITE_TIMEOUT);
+                        tokio::select! {
+                            biased;
+                            res = packets.send(packet) => {
+                                res?;
+                                Ok(())
+                            }
+                            _ = &mut write_deadline => bail!("reverse UDP write timed out"),
+                        }
+                    }
+                }
             }
         }
     }
@@ -1139,27 +1709,31 @@ async fn run_bridge_worker(
     inactivity_timeout: Duration,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let (replies, mut output) = mpsc::channel::<Vec<u8>>(64);
+    let (reader, mut writer) = crate::split_boxed_tunnel(stream);
+    let mut reader = BufReader::with_capacity(64 * 1024, reader);
+    let (replies, mut output) = mpsc::channel::<OutboundFrame>(64);
 
     let write_task = async {
         let mut batch = Vec::new();
         while let Some(frame) = output.recv().await {
-            crate::mux::write_frames(&mut writer, frame, &mut output, &mut batch).await?;
+            write_outbound_frames(&mut writer, frame, &mut output, &mut batch).await?;
         }
         Ok::<_, anyhow::Error>(())
     };
 
     let dispatch_task = async {
-        let mut sessions = HashMap::<u16, BridgeSession>::new();
+        let mut sessions = BridgeSessions::new();
         let mut workers = JoinSet::new();
+        let mut read_slab = BytesMut::new();
         let idle = tokio::time::sleep(inactivity_timeout);
         tokio::pin!(idle);
+        let write_deadline = tokio::time::sleep(WRITE_TIMEOUT);
+        tokio::pin!(write_deadline);
         // After the stop sender is dropped `changed()` fails immediately; disable the branch.
         let mut stop_open = true;
 
         loop {
-            let read_fut = RevFrame::read(&mut reader);
+            let read_fut = RevFrame::read_with_slab(&mut reader, &mut read_slab);
             tokio::pin!(read_fut);
             let frame = loop {
                 tokio::select! {
@@ -1182,11 +1756,9 @@ async fn run_bridge_worker(
                                 .and_then(|s| s.worker.as_ref())
                                 .is_some_and(|w| w.id() == task_id)
                             {
-                                sessions.remove(&id);
+                                sessions.remove(&id, &active_connections);
                             }
                         }
-                        // Aborted tasks (JoinError) and replaced sessions also change the count.
-                        recount_sessions(&sessions, &active_connections);
                     }
                     _ = &mut idle => {
                         return Ok(());
@@ -1208,22 +1780,22 @@ async fn run_bridge_worker(
             }
 
             if status == END {
-                if let Some(session) = sessions.get_mut(&id) {
-                    if matches!(session.input, Some(BridgeInput::Control)) {
-                        sessions.remove(&id);
-                        // Control stream closed cleanly while worker is open:
-                        // extend inactivity timer to 24h so draining sessions can finish.
-                        idle.as_mut().reset(Instant::now() + DRAIN_INACTIVITY);
-                        continue;
-                    }
+                if sessions
+                    .get(&id)
+                    .is_some_and(|s| matches!(s.input, Some(BridgeInput::Control)))
+                {
+                    sessions.remove(&id, &active_connections);
+                    // Control stream closed cleanly while worker is open:
+                    // extend inactivity timer to 24h so draining sessions can finish.
+                    idle.as_mut().reset(Instant::now() + DRAIN_INACTIVITY);
+                    continue;
                 }
                 if options & ERROR != 0 {
-                    if let Some(session) = sessions.remove(&id) {
+                    if let Some(session) = sessions.remove(&id, &active_connections) {
                         if let Some(handle) = session.worker {
                             handle.abort();
                         }
                     }
-                    recount_sessions(&sessions, &active_connections);
                 } else if let Some(session) = sessions.get_mut(&id) {
                     if let Some(BridgeInput::Tcp(mut s)) = session.input.take() {
                         let _ = s.shutdown().await;
@@ -1235,12 +1807,11 @@ async fn run_bridge_worker(
             }
 
             if status == NEW {
-                if let Some(old) = sessions.remove(&id) {
+                if let Some(old) = sessions.remove(&id, &active_connections) {
                     if let Some(handle) = old.worker {
                         handle.abort();
                     }
-                    recount_sessions(&sessions, &active_connections);
-                    let _ = replies.send(encode_response(id, None, None, true)).await;
+                    let _ = replies.send(OutboundFrame::end(id, true)).await;
                     continue;
                 }
                 let net = network.context("missing reverse Mux network")?;
@@ -1252,7 +1823,7 @@ async fn run_bridge_worker(
                 // its bytes must never be decoded as reverse.Control.
                 if id == CONTROL_SESSION_ID {
                     if net != UDP || !is_internal_domain(&dest) {
-                        let _ = replies.send(encode_response(id, None, None, true)).await;
+                        let _ = replies.send(OutboundFrame::end(id, true)).await;
                         continue;
                     }
                     sessions.insert(
@@ -1261,10 +1832,11 @@ async fn run_bridge_worker(
                             input: Some(BridgeInput::Control),
                             worker: None,
                         },
+                        &active_connections,
                     );
                 } else {
                     if sessions.len() >= MAX_SESSIONS {
-                        let _ = replies.send(encode_response(id, None, None, true)).await;
+                        let _ = replies.send(OutboundFrame::end(id, true)).await;
                         continue;
                     }
                     let session = spawn_bridge_session(
@@ -1277,15 +1849,14 @@ async fn run_bridge_worker(
                         net,
                         dest,
                     );
-                    sessions.insert(id, session);
-                    recount_sessions(&sessions, &active_connections);
+                    sessions.insert(id, session, &active_connections);
                 }
             }
 
             if let Some(data) = payload {
                 if let Some(session) = sessions.get_mut(&id) {
                     if matches!(session.input, Some(BridgeInput::Control)) {
-                        match Control::decode(data.as_slice()) {
+                        match Control::decode(data.as_ref()) {
                             Ok(ctl) => {
                                 state.store(ctl.state, Ordering::Release);
                                 idle.as_mut().reset(Instant::now() + inactivity_timeout);
@@ -1298,18 +1869,21 @@ async fn run_bridge_worker(
                         continue;
                     }
                     if let Some(input) = session.input.as_mut() {
-                        if input.send(target, data).await.is_ok() {
+                        if input
+                            .send(target, data, write_deadline.as_mut())
+                            .await
+                            .is_ok()
+                        {
                             continue;
                         }
                     }
                 }
-                if let Some(session) = sessions.remove(&id) {
+                if let Some(session) = sessions.remove(&id, &active_connections) {
                     if let Some(handle) = session.worker {
                         handle.abort();
                     }
                 }
-                recount_sessions(&sessions, &active_connections);
-                let _ = replies.send(encode_response(id, None, None, true)).await;
+                let _ = replies.send(OutboundFrame::end(id, true)).await;
             }
         }
     };
@@ -1326,7 +1900,7 @@ fn spawn_bridge_session(
     tag: &str,
     backend: &Arc<Backend>,
     traffic: &Arc<Traffic>,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<OutboundFrame>,
     id: u16,
     network: u8,
     target: Target,
@@ -1337,15 +1911,13 @@ fn spawn_bridge_session(
     let replies = replies.clone();
 
     let (input, worker) = if network == TCP {
-        let (read, write) = tokio::io::simplex(16 * 1024);
+        let (read, write) = tokio::io::simplex(64 * 1024);
         let worker = workers.spawn(async move {
             let result = Box::pin(bridge_tcp(
                 id, read, &tag, &backend, &traffic, &target, &replies,
             ))
             .await;
-            let _ = replies
-                .send(encode_response(id, None, None, result.is_err()))
-                .await;
+            let _ = replies.send(OutboundFrame::end(id, result.is_err())).await;
             id
         });
         (BridgeInput::Tcp(write), worker)
@@ -1354,9 +1926,7 @@ fn spawn_bridge_session(
         let worker = workers.spawn(async move {
             let result =
                 Box::pin(bridge_udp(id, receiver, &tag, &backend, &traffic, &replies)).await;
-            let _ = replies
-                .send(encode_response(id, None, None, result.is_err()))
-                .await;
+            let _ = replies.send(OutboundFrame::end(id, result.is_err())).await;
             id
         });
         (
@@ -1381,7 +1951,7 @@ async fn bridge_tcp(
     backend: &Backend,
     traffic: &Arc<Traffic>,
     target: &Target,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<OutboundFrame>,
 ) -> Result<()> {
     let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let flow = Flow {
@@ -1403,7 +1973,7 @@ async fn bridge_tcp(
     .await?;
 
     let idle = origin.meter().policy().conn_idle_timeout();
-    let (mut read, mut write) = tokio::io::split(origin);
+    let (mut read, mut write) = origin.into_split();
     let progress = crate::half_close::Progress::default();
     let upload = async {
         let mut reader = progress.reader(&mut input);
@@ -1412,16 +1982,25 @@ async fn bridge_tcp(
         Ok::<_, anyhow::Error>(())
     };
     let download = async {
-        let mut data = vec![0u8; MAX_CHUNK];
+        let mut slab = BytesMut::new();
         loop {
-            let size = read.read(&mut data).await?;
+            slab.clear();
+            if slab.capacity() < 8 + MAX_CHUNK {
+                slab.reserve((8 + MAX_CHUNK).max(WRITE_SLAB_CAPACITY));
+            }
+            slab.put_u16(4);
+            slab.put_u16(id);
+            slab.put_u8(KEEP);
+            slab.put_u8(DATA);
+            slab.put_u16(0);
+            let size = read_some_bytes_mut(&mut read, &mut slab, MAX_CHUNK).await?;
             if size == 0 {
                 return Ok(());
             }
+            slab[6..8].copy_from_slice(&(size as u16).to_be_bytes());
+            let frame = slab.split_to(8 + size).freeze();
             progress.add(size);
-            replies
-                .send(encode_response(id, None, Some(&data[..size]), false))
-                .await?;
+            replies.send(OutboundFrame::Bytes(frame)).await?;
         }
     };
     let relay = crate::half_close::join(upload, download, progress.clone());
@@ -1434,7 +2013,7 @@ async fn bridge_udp(
     tag: &str,
     backend: &Backend,
     traffic: &Arc<Traffic>,
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<OutboundFrame>,
 ) -> Result<()> {
     let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let sniffing = Sniffing::default();
@@ -1455,12 +2034,7 @@ async fn bridge_udp(
     let read = async {
         while let Some(packet) = receiver.recv().await {
             replies
-                .send(encode_response(
-                    id,
-                    Some(&packet.target),
-                    Some(&packet.data),
-                    false,
-                ))
+                .send(OutboundFrame::UdpResponse { id, packet })
                 .await?;
         }
         Ok::<_, anyhow::Error>(())
@@ -1530,15 +2104,17 @@ mod tests {
 
     #[test]
     fn recount_sessions_excludes_control_and_tracks_removals() {
-        let mut sessions = HashMap::new();
-        let counter = AtomicUsize::new(99);
+        let mut sessions = BridgeSessions::new();
+        let counter = AtomicUsize::new(0);
         sessions.insert(
             1u16,
             BridgeSession {
                 input: Some(BridgeInput::Control),
                 worker: None,
             },
+            &counter,
         );
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
         let (tx, _rx) = mpsc::channel(1);
         sessions.insert(
             2u16,
@@ -1549,12 +2125,89 @@ mod tests {
                 }),
                 worker: None,
             },
+            &counter,
         );
-        recount_sessions(&sessions, &counter);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
-        sessions.remove(&2);
-        recount_sessions(&sessions, &counter);
+        // Half-closing a user session keeps it counted until removed.
+        sessions.get_mut(&2).unwrap().input = None;
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        sessions.remove(&2, &counter);
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+        sessions.remove(&1, &counter);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn reverse_tcp_stream_partial_reads_backpressure_and_shutdown() {
+        let (mut bridge_end, portal_end) = tokio::io::duplex(64 * 1024);
+        let worker = PortalWorker::spawn(portal_end, 256, Duration::from_secs(60));
+        let target = Target::socket("127.0.0.1:8080".parse().unwrap());
+        let mut stream = worker.open_tcp(&target).await.unwrap();
+        assert_eq!(worker.active_connections(), 1);
+
+        async fn next_user_frame(reader: &mut (impl AsyncRead + Unpin)) -> RevFrame {
+            loop {
+                let frame = RevFrame::read(reader).await.unwrap().unwrap();
+                if frame.id != CONTROL_SESSION_ID {
+                    return frame;
+                }
+            }
+        }
+
+        // Expect NEW frame on bridge side (skipping any initial control heartbeat on id 1).
+        let frame = next_user_frame(&mut bridge_end).await;
+        assert_eq!(frame.status, NEW);
+        assert_eq!(frame.network, Some(TCP));
+        let id = frame.id;
+
+        // Write a payload larger than MAX_CHUNK (8192) to verify multi-frame chunking.
+        let payload = vec![0x5au8; MAX_CHUNK + 123];
+        stream.write_all(&payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let f1 = next_user_frame(&mut bridge_end).await;
+        assert_eq!(f1.id, id);
+        assert_eq!(f1.status, KEEP);
+        assert_eq!(f1.payload.as_deref(), Some(&payload[..MAX_CHUNK]));
+
+        let f2 = next_user_frame(&mut bridge_end).await;
+        assert_eq!(f2.id, id);
+        assert_eq!(f2.status, KEEP);
+        assert_eq!(f2.payload.as_deref(), Some(&payload[MAX_CHUNK..]));
+
+        let f3 = next_user_frame(&mut bridge_end).await;
+        assert_eq!(f3.id, id);
+        assert_eq!(f3.status, END);
+        assert_eq!(f3.options, 0);
+
+        // Bridge sends two response chunks + END; test small read buffer draining across chunks.
+        bridge_end
+            .write_all(&encode_response(id, None, Some(b"abcdef"), false))
+            .await
+            .unwrap();
+        bridge_end
+            .write_all(&encode_response(id, None, Some(b"ghij"), false))
+            .await
+            .unwrap();
+        bridge_end
+            .write_all(&encode_response(id, None, None, false))
+            .await
+            .unwrap();
+        bridge_end.flush().await.unwrap();
+
+        let mut small = [0u8; 4];
+        let mut received = Vec::new();
+        loop {
+            let n = stream.read(&mut small).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&small[..n]);
+        }
+        assert_eq!(received, b"abcdefghij");
+        drop(stream);
+        assert_eq!(worker.active_connections(), 0);
+        worker.close();
     }
 
     fn xray_bin() -> String {
