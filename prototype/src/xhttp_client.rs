@@ -95,6 +95,9 @@ impl SeqBuf {
 /// requests, avoiding repeated formatting and header parsing on every POST.
 struct RequestTemplate {
     base_url: String,
+    /// Prebuilt `"{base_url}?x_padding=" + "X".repeat(max_pad)` buffer and its
+    /// prefix length for default `!padding_obfs && !tokenish` Referer headers.
+    default_referer: Option<(Bytes, usize)>,
     static_headers: Vec<(HeaderName, HeaderValue)>,
     padding_header_name: Option<HeaderName>,
     session_header_name: Option<HeaderName>,
@@ -105,6 +108,20 @@ impl RequestTemplate {
     fn new(target: &Target<'_>) -> Result<Self> {
         let config = target.config;
         let base_url = format!("{}://{}{}", target.scheme, target.authority, config.path);
+        let default_referer = if !config.padding_obfs && !config.tokenish {
+            let prefix_len = base_url.len() + "?x_padding=".len();
+            let max_pad = config.padding.to.max(config.padding.from) as usize;
+            let mut buf = BytesMut::with_capacity(prefix_len + max_pad);
+            buf.extend_from_slice(base_url.as_bytes());
+            buf.extend_from_slice(b"?x_padding=");
+            buf.put_bytes(b'X', max_pad);
+            let frozen = buf.freeze();
+            // Validate once up front so any invalid base_url bytes still error.
+            HeaderValue::from_maybe_shared(frozen.clone())?;
+            Some((frozen, prefix_len))
+        } else {
+            None
+        };
         let mut static_headers = Vec::with_capacity(config.headers.len() + 1);
         // Xray only fills in the default User-Agent when `headers` has none.
         if !config
@@ -139,6 +156,7 @@ impl RequestTemplate {
         };
         Ok(Self {
             base_url,
+            default_referer,
             static_headers,
             padding_header_name,
             session_header_name,
@@ -166,12 +184,26 @@ impl RequestTemplate {
         let mut cookies: Vec<HeaderValue> = Vec::new();
         let pad_len = config.padding.random();
         if !config.padding_obfs && !config.tokenish {
-            let mut referer =
-                BytesMut::with_capacity(self.base_url.len() + "?x_padding=".len() + pad_len);
-            referer.extend_from_slice(self.base_url.as_bytes());
-            referer.extend_from_slice(b"?x_padding=");
-            referer.put_bytes(b'X', pad_len);
-            pad_header = Some((REFERER, HeaderValue::from_maybe_shared(referer.freeze())?));
+            let value = if let Some((buf, prefix_len)) = &self.default_referer
+                && prefix_len + pad_len <= buf.len()
+            {
+                // SAFETY: `buf` is valid UTF-8 (`base_url` + "?x_padding=" + ASCII
+                // 'X' bytes) validated once in `RequestTemplate::new` via
+                // `HeaderValue::from_maybe_shared`. Every byte at index >=
+                // `prefix_len` is ASCII `b'X'`, so slicing at `prefix_len + pad_len`
+                // preserves both UTF-8 and HeaderValue validity.
+                unsafe {
+                    HeaderValue::from_maybe_shared_unchecked(buf.slice(..prefix_len + pad_len))
+                }
+            } else {
+                let mut referer =
+                    BytesMut::with_capacity(self.base_url.len() + "?x_padding=".len() + pad_len);
+                referer.extend_from_slice(self.base_url.as_bytes());
+                referer.extend_from_slice(b"?x_padding=");
+                referer.put_bytes(b'X', pad_len);
+                HeaderValue::from_maybe_shared(referer.freeze())?
+            };
+            pad_header = Some((REFERER, value));
         } else {
             let padding = config.padding_value(pad_len);
             if !config.padding_obfs {
@@ -975,6 +1007,35 @@ mod tests {
                 config.metadata(&parts.uri, &parts.headers),
                 ("abc".into(), "7".into())
             );
+        }
+    }
+
+    #[test]
+    fn default_referer_template_slices_exact_padding() {
+        let config = Config::parse(serde_json::json!({
+            "path": "/p",
+            "mode": "packet-up",
+            "xPaddingBytes": "100-200"
+        }))
+        .unwrap();
+        let target = Target {
+            config: &config,
+            scheme: "https",
+            authority: "a.test",
+            agent: "t",
+        };
+        let template = RequestTemplate::new(&target).unwrap();
+        for seq in 0..32u64 {
+            let req = template
+                .build_request(&config, &Method::POST, "sid", Some(seq), Vec::new())
+                .unwrap();
+            let referer = req.headers()[REFERER].to_str().unwrap();
+            let pad = referer
+                .strip_prefix("https://a.test/p/?x_padding=")
+                .unwrap();
+            assert!((100..=200).contains(&pad.len()), "{referer}");
+            assert!(pad.bytes().all(|b| b == b'X'));
+            assert!(config.padding_valid(req.uri(), req.headers()));
         }
     }
 }

@@ -284,6 +284,9 @@ pub(crate) fn forwarded_client_ip(headers: &http::HeaderMap, trusted: &[String])
 /// Read buffer taken from the pool while a socket has data.
 const READ_BUFFER: usize = 32 * 1024;
 const READ_POOL_LIMIT: usize = 8;
+/// Write spill buffer target capacity (one full frame: 4-byte header + WRITE_CHUNK = 64 KiB).
+const WRITE_BUFFER: usize = WRITE_CHUNK + 4;
+const WRITE_POOL_LIMIT: usize = 8;
 /// Largest frame and message accepted from a client (as configured before for tungstenite).
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
 const MAX_MESSAGE: u64 = 2 * 1024 * 1024;
@@ -301,6 +304,8 @@ const MAX_HEADER: usize = 14;
 thread_local! {
     static READ_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static WRITE_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn take_read_buffer() -> Vec<u8> {
@@ -315,6 +320,31 @@ fn release_read_buffer(buffer: &mut Vec<u8>) {
         let _ = READ_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < READ_POOL_LIMIT {
+                pool.push(old);
+            }
+        });
+    }
+}
+
+fn take_write_buffer(min_cap: usize) -> Vec<u8> {
+    let mut buf = WRITE_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Vec::with_capacity(min_cap.max(WRITE_BUFFER)));
+    buf.clear();
+    if buf.capacity() < min_cap {
+        buf.reserve(min_cap);
+    }
+    buf
+}
+
+fn release_write_buffer(buffer: &mut Vec<u8>) {
+    let mut old = std::mem::take(buffer);
+    let cap = old.capacity();
+    if cap > 0 && cap <= WRITE_BUFFER * 2 {
+        old.clear();
+        let _ = WRITE_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < WRITE_POOL_LIMIT {
                 pool.push(old);
             }
         });
@@ -573,6 +603,16 @@ impl<S> ServerWs<S> {
             + self.pong.as_ref().map_or(0, Vec::capacity)
     }
 
+    /// Ensures `self.spill` holds a pooled buffer with at least `needed` spare bytes.
+    fn ensure_spill_buffer(&mut self, needed: usize) {
+        if self.spill.capacity() == 0 {
+            self.spill = take_write_buffer(needed);
+            self.spill_pos = 0;
+        } else {
+            self.spill.reserve(needed);
+        }
+    }
+
     /// Gives the read buffer back to the pool; a partial header moves to `stash`.
     fn park_read_buffer(&mut self) {
         let left = self.rend - self.rpos;
@@ -738,6 +778,7 @@ impl<S> ServerWs<S> {
 impl<S> Drop for ServerWs<S> {
     fn drop(&mut self) {
         release_read_buffer(&mut self.rbuf);
+        release_write_buffer(&mut self.spill);
     }
 }
 
@@ -754,8 +795,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
             ))?;
             self.spill_pos += n;
         }
-        if !self.spill.is_empty() {
-            self.spill = Vec::new();
+        if !self.spill.is_empty() || self.spill.capacity() > 0 {
+            release_write_buffer(&mut self.spill);
             self.spill_pos = 0;
         }
         if self.frame_left > 0 {
@@ -773,6 +814,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                 Poll::Ready(Ok(n)) if n == frame.len() => wrote = true,
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Ok(n)) => {
+                    self.ensure_spill_buffer(frame.len() - n);
                     self.spill.extend_from_slice(&frame[n..]);
                     return self.poll_drain(cx);
                 }
@@ -1059,8 +1101,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
         let header_len = data_header(&mut header, size);
         let header = &header[..header_len];
         if !self.inner.is_write_vectored() {
-            // One write per frame: header and payload copied together.
-            self.spill.reserve_exact(header_len + size);
+            // One write per frame: header and payload copied together into a pooled buffer.
+            self.ensure_spill_buffer(header_len + size);
             self.spill.extend_from_slice(header);
             self.spill.extend_from_slice(payload);
             if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
@@ -1075,6 +1117,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
         }
         if written < header_len {
             // Rare: the header went out only partly. Keep the rest of the frame.
+            self.ensure_spill_buffer((header_len - written) + size);
             self.spill.extend_from_slice(&header[written..]);
             self.spill.extend_from_slice(payload);
             return Poll::Ready(Ok(size));
@@ -1088,6 +1131,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
                 }
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(_)) | Poll::Pending => {
+                    self.ensure_spill_buffer(size);
                     self.spill.extend_from_slice(payload);
                     return Poll::Ready(Ok(size));
                 }
@@ -2118,6 +2162,48 @@ mod server_tests {
         let echo = client.next().await.unwrap().unwrap();
         assert_eq!(echo, Message::binary(&b"early-ok"[..]));
         drop(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn non_vectored_writes_reuse_pooled_spill_buffer_and_drop_returns_it() {
+        // Clear any leftover buffers in this thread's WRITE_POOL.
+        WRITE_POOL.with(|pool| pool.borrow_mut().clear());
+
+        let mut io = ScriptIo::new(Vec::new(), 42);
+        io.vectored = false;
+        io.max_write = 100_000;
+        let mut ws = ServerWs::new(io, Bytes::new(), 0);
+
+        let payload = vec![0xABu8; 16 * 1024];
+        ws.write_all(&payload).await.unwrap();
+        ws.flush().await.unwrap();
+        assert_eq!(ws.held_capacity(), 0);
+
+        let first_ptr = WRITE_POOL.with(|pool| {
+            let pool = pool.borrow();
+            assert_eq!(pool.len(), 1);
+            pool[0].as_ptr() as usize
+        });
+
+        // A second non-vectored write should pop and return the exact same buffer.
+        ws.write_all(&payload).await.unwrap();
+        ws.flush().await.unwrap();
+        assert_eq!(ws.held_capacity(), 0);
+
+        let second_ptr = WRITE_POOL.with(|pool| {
+            let pool = pool.borrow();
+            assert_eq!(pool.len(), 1);
+            pool[0].as_ptr() as usize
+        });
+        assert_eq!(first_ptr, second_ptr);
+
+        // Verify Drop returns an undrained spill buffer back to WRITE_POOL.
+        WRITE_POOL.with(|pool| pool.borrow_mut().clear());
+        ws.ensure_spill_buffer(128);
+        ws.spill.extend_from_slice(b"partial");
+        drop(ws);
+        let pooled_after_drop = WRITE_POOL.with(|pool| pool.borrow().len());
+        assert_eq!(pooled_after_drop, 1);
     }
 
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;

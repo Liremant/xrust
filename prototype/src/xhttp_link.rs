@@ -564,7 +564,7 @@ impl Link {
             Self::H1 { dial, .. } => {
                 let mut sender = h1_connect(dial).await?;
                 let (upload, outgoing) = if body {
-                    let (sink, queue) = mpsc::channel(1);
+                    let (sink, queue) = mpsc::channel(16);
                     (Some(Upload::H1(sink)), Outgoing::Stream(queue))
                 } else {
                     (None, Outgoing::Full(None))
